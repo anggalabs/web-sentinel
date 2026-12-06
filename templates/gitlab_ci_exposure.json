@@ -1,0 +1,27 @@
+{
+  "id": "gitlab_ci_exposure",
+  "name": "Exposed GitLab CI/CD Configuration (.gitlab-ci.yml)",
+  "severity": "HIGH",
+  "category": "DevOps & Infrastructure",
+  "request": {
+    "method": "GET",
+    "path": "/.gitlab-ci.yml"
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [200]
+    },
+    {
+      "type": "word",
+      "condition": "or",
+      "words": [
+        "stages:",
+        "script:",
+        "before_script:"
+      ]
+    }
+  ],
+  "description": "Publicly readable .gitlab-ci.yml file may disclose internal build pipelines, runner tags, and deployment targets."
+}

@@ -6,7 +6,19 @@ import os
 
 DEFAULT_TIMEOUT = 5.0
 DEFAULT_THREADS = 15
-DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 WebSentinel/3.0"
+DEFAULT_DELAY = 0.0
+DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 WebSentinel/3.1"
+
+# WAF detection signatures (checked against lowercase headers and response body markers)
+WAF_SIGNATURES = {
+    "Cloudflare": {"headers": ["cf-ray", "cf-cache-status"], "values": ["cloudflare", "__cf_bm"]},
+    "AWS WAF / CloudFront": {"headers": ["x-amzn-waf-action", "x-amz-cf-id"], "values": ["awselb", "cloudfront"]},
+    "Akamai": {"headers": ["x-akamai-transformed", "akamai-grn"], "values": ["akamai"]},
+    "Imperva / Incapsula": {"headers": ["x-iinfo", "x-cdn"], "values": ["incap_ses", "visid_incap", "incapsula"]},
+    "Sucuri CloudProxy": {"headers": ["x-sucuri-id", "x-sucuri-cache"], "values": ["sucuri"]},
+    "F5 BIG-IP ASM": {"headers": ["x-wa-info"], "values": ["bigipserver", "the requested url was rejected"]},
+    "ModSecurity": {"headers": [], "values": ["mod_security", "modsecurity", "not acceptable!"]},
+}
 
 # Common ports for web applications and critical services
 TOP_WEB_PORTS = {

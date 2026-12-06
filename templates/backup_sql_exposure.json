@@ -1,0 +1,28 @@
+{
+  "id": "backup_sql_exposure",
+  "name": "Exposed SQL Database Backup (/backup.sql)",
+  "severity": "CRITICAL",
+  "category": "Database Exposure",
+  "request": {
+    "method": "GET",
+    "path": "/backup.sql"
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [200]
+    },
+    {
+      "type": "word",
+      "condition": "or",
+      "words": [
+        "CREATE TABLE",
+        "INSERT INTO",
+        "MySQL dump",
+        "PostgreSQL database dump"
+      ]
+    }
+  ],
+  "description": "Publicly downloadable SQL database dump file may expose schemas, PII, and credential hashes."
+}

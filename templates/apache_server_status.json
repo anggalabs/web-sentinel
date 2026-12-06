@@ -1,0 +1,26 @@
+{
+  "id": "apache_server_status",
+  "name": "Apache mod_status (/server-status) Exposure",
+  "severity": "MEDIUM",
+  "category": "Information Disclosure",
+  "request": {
+    "method": "GET",
+    "path": "/server-status"
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [200]
+    },
+    {
+      "type": "word",
+      "condition": "and",
+      "words": [
+        "Apache Server Status",
+        "Total accesses"
+      ]
+    }
+  ],
+  "description": "Apache server-status page is accessible without authentication, exposing active client requests, IPs, and URLs."
+}

@@ -1,17 +1,27 @@
 {
   "id": "open_redirect_check",
-  "name": "Potential Open Redirect Parameter",
+  "name": "Confirmed Open Redirect via Location Header",
   "severity": "MEDIUM",
   "category": "Input Validation",
   "request": {
     "method": "GET",
-    "path": "/redirect?url=https://example.com"
+    "path": "/redirect?url=https://ws-redirect-check.example"
   },
+  "matchers_condition": "and",
   "matchers": [
     {
       "type": "status",
-      "values": [301, 302, 307]
+      "values": [301, 302, 303, 307, 308]
+    },
+    {
+      "type": "header",
+      "header": "location",
+      "case_insensitive": true,
+      "regex": [
+        "^https?://ws-redirect-check\\.example",
+        "^//ws-redirect-check\\.example"
+      ]
     }
   ],
-  "description": "Endpoint redirects requests based on user-supplied URL parameter, which could be abused for phishing attacks."
+  "description": "Endpoint redirects requests directly to an untrusted external domain in the Location header."
 }

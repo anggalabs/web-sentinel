@@ -22,11 +22,12 @@ jobs:
         python3 -m py_compile sentinel.py
         python3 -m py_compile core/*.py
         python3 -m py_compile modules/*.py
+        python3 -m py_compile tests/*.py
 
     - name: Test Help & Argument Parsing
       run: |
         python3 sentinel.py --help
 
-    - name: Test Template Engine & Reporting
+    - name: Run Offline Unit & End-to-End Tests
       run: |
-        python3 sentinel.py -t example.com -m 6
+        python3 -m unittest discover -s tests -v

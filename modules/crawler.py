@@ -1,19 +1,28 @@
 """
 Web Spider & Crawler Module.
-Parses HTML and JavaScript code to discover hidden internal endpoints, forms, and API routes.
-Uses pure Python standard library (html.parser & re).
+Parses HTML, forms (<input>, <textarea>, <select>), and external JavaScript bundles
+to discover internal endpoints, query parameters, forms, and exposed SourceMaps (.js.map).
 """
 
 import re
+import json
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
-from core.http_client import PersistentSession
+from urllib.parse import urljoin, urlparse, parse_qs
+
+from core.config import DEFAULT_TIMEOUT
+from core.http_client import PersistentSession, managed_session, normalize_url
 from core.ui import print_info, print_success, print_warning, print_table, Colors
 
-JS_ENDPOINT_REGEX = re.compile(r"""(?i)["']((?:/api/|/v1/|/v2/|/graphql|/[a-zA-Z0-9_\-\.]+\.(?:json|php|action|do))[a-zA-Z0-9_\-\./\?&=]*)["']""")
+JS_ENDPOINT_REGEX = re.compile(
+    r"""(?i)["']((?:/api/|/v[0-9]+/|/graphql|/rest/|/auth/|/[a-zA-Z0-9_\-\.]+\.(?:json|php|action|do|jsp|asp|aspx))[a-zA-Z0-9_\-\./\?&=]*)["']"""
+)
+STATIC_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".mp4", ".webp")
+
 
 class LinkExtractor(HTMLParser):
-    def __init__(self, base_url):
+    """Extracts internal links, form inputs/textareas/selects, and script sources from HTML."""
+
+    def __init__(self, base_url: str):
         super().__init__()
         self.base_url = base_url
         self.links = set()
@@ -23,127 +32,212 @@ class LinkExtractor(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs_dict = dict(attrs)
-        
-        # 1. Links & Anchors
-        if tag in ["a", "link", "iframe"] and "href" in attrs_dict:
-            target = urljoin(self.base_url, attrs_dict["href"])
-            self.links.add(target)
-            
-        # 2. Form Actions & Inputs
+
+        if tag in ("a", "link") and attrs_dict.get("href"):
+            self.links.add(urljoin(self.base_url, attrs_dict["href"]))
+
+        elif tag == "iframe" and attrs_dict.get("src"):
+            self.links.add(urljoin(self.base_url, attrs_dict["src"]))
+
         elif tag == "form":
-            action = urljoin(self.base_url, attrs_dict.get("action", ""))
+            action = urljoin(self.base_url, attrs_dict.get("action", "") or "")
             method = attrs_dict.get("method", "GET").upper()
             self._current_form = {"action": action, "method": method, "inputs": []}
             self.forms.append(self._current_form)
-            
-        elif tag == "input" and self._current_form is not None:
+
+        elif tag in ("input", "textarea", "select") and self._current_form is not None:
             name = attrs_dict.get("name")
-            itype = attrs_dict.get("type", "text")
-            if name:
+            itype = attrs_dict.get("type", tag).lower()
+            if name and itype not in ("submit", "button", "reset", "image"):
                 self._current_form["inputs"].append({"name": name, "type": itype})
-                
-        # 3. JavaScript Assets
-        elif tag == "script" and "src" in attrs_dict:
-            src = urljoin(self.base_url, attrs_dict["src"])
-            self.scripts.add(src)
+
+        elif tag == "script" and attrs_dict.get("src"):
+            self.scripts.add(urljoin(self.base_url, attrs_dict["src"]))
 
     def handle_endtag(self, tag):
         if tag == "form":
             self._current_form = None
 
+
 def is_same_domain(url: str, target_domain: str) -> bool:
+    """Verify URL host belongs to target_domain or its subdomains."""
     parsed = urlparse(url)
-    return (parsed.hostname == target_domain) or (parsed.hostname and parsed.hostname.endswith("." + target_domain))
+    host = (parsed.hostname or "").lower()
+    target = (target_domain or "").lower()
+    if not host or not target:
+        return False
+    return host == target or host.endswith("." + target)
 
-def run_web_crawler(target_url: str, max_pages=30, proxy=None):
-    """
-    Crawls internal pages starting from target_url and extracts API routes, forms, and parameters.
-    """
-    if not target_url.startswith("http://") and not target_url.startswith("https://"):
-        target_url = "https://" + target_url
 
-    parsed_target = urlparse(target_url)
-    target_domain = parsed_target.hostname
+def _extract_query_params(url: str, params_set: set):
+    parsed = urlparse(url)
+    if parsed.query:
+        for param in parse_qs(parsed.query, keep_blank_values=True):
+            if param:
+                params_set.add(param)
 
-    print_info(f"Initiating Web Crawler on: {Colors.BOLD}{target_url}{Colors.RESET} (Limit: {max_pages} pages)")
-    
-    session = PersistentSession(timeout=5.0, proxy_url=proxy)
-    queue = [target_url]
-    visited = set()
-    
-    discovered_endpoints = set()
-    discovered_params = set()
-    discovered_forms = []
-    
-    while queue and len(visited) < max_pages:
-        current_url = queue.pop(0)
-        if current_url in visited:
+
+def _inspect_external_scripts(
+    session: PersistentSession,
+    script_urls: set,
+    target_domain: str,
+    discovered_endpoints: set,
+    max_scripts: int = 15,
+) -> list:
+    """Fetch in-scope external JS bundles to harvest API endpoints and check exposed .js.map files."""
+    exposed_sourcemaps = []
+    inspected = 0
+
+    for js_url in sorted(script_urls):
+        if inspected >= max_scripts:
+            break
+        if not is_same_domain(js_url, target_domain):
             continue
-        visited.add(current_url)
-        
-        try:
-            resp = session.request("GET", current_url)
-            if resp["status"] != 200:
-                continue
-                
-            body = resp["body"]
-            
-            # Extract query parameters from URL
-            p_parsed = urlparse(current_url)
-            if p_parsed.query:
-                discovered_endpoints.add(current_url)
-                for q in p_parsed.query.split("&"):
-                    if "=" in q:
-                        discovered_params.add(q.split("=")[0])
+        inspected += 1
 
-            # Parse HTML
-            extractor = LinkExtractor(current_url)
-            extractor.feed(body)
-            
-            # Record discovered forms
-            for form in extractor.forms:
-                discovered_forms.append(form)
-                discovered_endpoints.add(form["action"])
-                for inp in form["inputs"]:
-                    discovered_params.add(inp["name"])
-                    
-            # Parse JavaScript endpoints via regex
-            js_matches = JS_ENDPOINT_REGEX.findall(body)
-            for jm in js_matches:
-                full_api_route = urljoin(current_url, jm)
-                discovered_endpoints.add(full_api_route)
-                
-            # Queue new in-scope links
-            for link in extractor.links:
-                # Strip fragments
-                link_clean = link.split("#")[0]
-                if is_same_domain(link_clean, target_domain) and link_clean not in visited and link_clean not in queue:
-                    # Filter out static media extensions
-                    if not any(link_clean.lower().endswith(ext) for ext in [".png", ".jpg", ".jpeg", ".svg", ".css", ".ico", ".woff", ".pdf"]):
-                        queue.append(link_clean)
-                        discovered_endpoints.add(link_clean)
-                        
+        try:
+            resp = session.request("GET", js_url, follow_redirects=True)
+            if resp["status"] == 200:
+                for jm in JS_ENDPOINT_REGEX.findall(resp["body"]):
+                    discovered_endpoints.add(urljoin(js_url, jm))
         except Exception:
             pass
 
-    print_success(f"Crawling complete: Inspected {len(visited)} pages.")
-    print_info(f"Discovered {len(discovered_endpoints)} unique endpoints & {len(discovered_params)} parameters.")
-    
+        # Check if corresponding SourceMap (.js.map) is publicly exposed
+        if js_url.split("?")[0].endswith(".js"):
+            map_url = js_url.split("?")[0] + ".map"
+            try:
+                m_resp = session.request("GET", map_url, follow_redirects=False)
+                if m_resp["status"] == 200 and '"sources"' in m_resp["body"] and '"mappings"' in m_resp["body"]:
+                    data = json.loads(m_resp["body"])
+                    sources = data.get("sources", [])
+                    exposed_sourcemaps.append({
+                        "url": map_url,
+                        "sources_count": len(sources),
+                        "sample_sources": sources[:10],
+                    })
+                    print_warning(f"Exposed SourceMap found: {map_url} ({len(sources)} source files)")
+            except Exception:
+                pass
+
+    return exposed_sourcemaps
+
+
+def run_web_crawler(
+    target_url: str,
+    max_pages: int = 30,
+    proxy: str = None,
+    session: PersistentSession = None,
+    timeout: float = DEFAULT_TIMEOUT,
+):
+    """
+    Crawl internal pages starting from target_url, follow initial redirects,
+    inspect external JS files and SourceMaps, and extract endpoints, forms, and parameters.
+    """
+    target_url = normalize_url(target_url)
+    target_domain = urlparse(target_url).hostname
+
+    print_info(f"Initiating Web Crawler on: {Colors.BOLD}{target_url}{Colors.RESET} (Limit: {max_pages} pages)")
+
+    queue = [target_url]
+    visited = set()
+
+    discovered_endpoints = set()
+    parameterized_endpoints = set()
+    discovered_params = set()
+    discovered_forms = []
+    seen_form_keys = set()
+    discovered_scripts = set()
+
+    with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=True) as sess:
+        while queue and len(visited) < max_pages:
+            current_url = queue.pop(0)
+            if current_url in visited:
+                continue
+            visited.add(current_url)
+
+            try:
+                resp = sess.request("GET", current_url, follow_redirects=True)
+                final_url = resp.get("url", current_url)
+                if not is_same_domain(final_url, target_domain):
+                    continue
+                if resp["status"] >= 400:
+                    continue
+
+                body = resp["body"]
+                _extract_query_params(final_url, discovered_params)
+                if urlparse(final_url).query:
+                    parameterized_endpoints.add(final_url)
+                    discovered_endpoints.add(final_url)
+
+                extractor = LinkExtractor(final_url)
+                extractor.feed(body)
+
+                for form in extractor.forms:
+                    form_key = (form["action"], form["method"], tuple(i["name"] for i in form["inputs"]))
+                    if form_key not in seen_form_keys:
+                        seen_form_keys.add(form_key)
+                        discovered_forms.append(form)
+                    discovered_endpoints.add(form["action"])
+                    for inp in form["inputs"]:
+                        discovered_params.add(inp["name"])
+
+                for jm in JS_ENDPOINT_REGEX.findall(body):
+                    full_api_route = urljoin(final_url, jm)
+                    discovered_endpoints.add(full_api_route)
+                    if urlparse(full_api_route).query:
+                        parameterized_endpoints.add(full_api_route)
+                    _extract_query_params(full_api_route, discovered_params)
+
+                for sc in extractor.scripts:
+                    discovered_scripts.add(sc)
+
+                for link in extractor.links:
+                    link_clean = link.split("#")[0]
+                    if not is_same_domain(link_clean, target_domain):
+                        continue
+                    if link_clean.lower().split("?")[0].endswith(STATIC_EXTENSIONS):
+                        continue
+
+                    discovered_endpoints.add(link_clean)
+                    _extract_query_params(link_clean, discovered_params)
+                    if urlparse(link_clean).query:
+                        parameterized_endpoints.add(link_clean)
+
+                    if link_clean not in visited and link_clean not in queue:
+                        queue.append(link_clean)
+
+            except Exception:
+                pass
+
+        exposed_sourcemaps = _inspect_external_scripts(
+            sess, discovered_scripts, target_domain, discovered_endpoints
+        )
+
+    print_success(f"Crawling complete: Inspected {len(visited)} pages & {len(discovered_scripts)} JS references.")
+    print_info(
+        f"Discovered {len(discovered_endpoints)} endpoints, "
+        f"{len(discovered_forms)} forms & {len(discovered_params)} parameters."
+    )
+
     table_rows = []
-    for ep in list(discovered_endpoints)[:15]:
-        table_rows.append([ep[:65] + ("..." if len(ep) > 65 else "")])
-        
+    for ep in sorted(discovered_endpoints)[:15]:
+        table_rows.append([ep[:68] + ("..." if len(ep) > 68 else "")])
+
     if table_rows:
         print("\n")
         print_table(["Sample Discovered Endpoints / Routes"], table_rows)
-        
+
     if discovered_params:
-        print_info(f"Parameters identified for DAST testing: {Colors.CYAN}{', '.join(discovered_params)}{Colors.RESET}")
-        
+        print_info(f"Parameters identified for DAST testing: {Colors.CYAN}{', '.join(sorted(discovered_params))}{Colors.RESET}")
+
     return {
         "pages_visited": len(visited),
         "total_endpoints": len(discovered_endpoints),
-        "endpoints": list(discovered_endpoints),
-        "parameters": list(discovered_params),
-        "forms": discovered_forms
+        "endpoints": sorted(discovered_endpoints),
+        "parameterized_endpoints": sorted(parameterized_endpoints),
+        "parameters": sorted(discovered_params),
+        "forms": discovered_forms,
+        "scripts": sorted(discovered_scripts),
+        "exposed_sourcemaps": exposed_sourcemaps,
     }

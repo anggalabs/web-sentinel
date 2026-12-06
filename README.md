@@ -1,79 +1,85 @@
 # Web-Sentinel 🛡️
 
-**Web-Sentinel** adalah toolkit audit keamanan, pengintaian (*reconnaissance*), dan pemindai celah keamanan web (*DAST*) tingkat industri berbasis Python. Dirancang dengan arsitektur **Zero External Dependencies** (menggunakan Python Standard Library murni), tool ini dapat langsung dijalankan di Termux Android, Linux, macOS, dan Windows tanpa perlu instalasi `pip` tambahan.
+**Web-Sentinel** adalah toolkit audit keamanan, pengintaian (*reconnaissance*), dan pemindai celah keamanan web (*DAST*) berbasis Python dengan arsitektur **Zero External Dependencies** (Python Standard Library murni). Dapat langsung dijalankan di Termux Android, Linux, macOS, dan Windows tanpa instalasi `pip` tambahan.
 
 ---
 
 ## ⚡ Fitur Utama & Modul Lengkap
 
 1. **Subdomain Enumeration (Opsi 1):**
-   * Mengambil data subdomain dari *Certificate Transparency* (`crt.sh`) secara pasif.
-   * Melakukan validasi aktif (resolusi DNS) multi-threading untuk memvalidasi subdomain yang hidup.
+   * Pengumpulan pasif dari *Certificate Transparency* (`crt.sh`) dengan validasi batas subdomain yang ketat.
+   * Deteksi **Wildcard DNS** otomatis dan resolusi aktif multi-threading.
 
 2. **Open Ports & Service Scanner (Opsi 2):**
-   * Memindai port penting web dan infrastruktur (80, 443, 8080, 3306, 5432, 22, dll.).
-   * Mengambil *service banner* dari port yang terbuka.
+   * Memindai port web dan infrastruktur populer (21, 22, 80, 443, 3306, 5432, 6379, 8080, 9200, dll.).
+   * **Banner-First Probe:** membaca banner awal dari daemon (SSH/FTP/SMTP) sebelum mengirim probe protokol (HTTP/TLS/Redis).
 
-3. **Security Headers & Tech Stack Fingerprinting (Opsi 3):**
-   * Menganalisis *security headers* (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).
-   * Mendeteksi server dan framework yang digunakan (Nginx, Apache, Cloudflare, WordPress, Laravel, Next.js, Express, dll.).
+3. **Security Headers, WAF, Cookie Flags & Tech Versions (Opsi 3):**
+   * Audit *security headers* (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy).
+   * Deteksi **WAF** (Cloudflare, AWS WAF, Akamai, Imperva, Sucuri, F5 ASM, ModSecurity) serta flag cookie (`HttpOnly`, `Secure`, `SameSite`).
+   * Ekstraksi versi server banner dan pustaka JS frontend (`jquery`, `bootstrap`, dll.) untuk dihubungkan ke `OSV.dev`.
 
-4. **Web Spider & Crawler (Opsi 4) — *Baru!*:**
-   * Menganalisis dokumen HTML & script JavaScript untuk mengekstrak seluruh link internal, tag `<form action="...">`, parameter input, dan endpoint API tersembunyi (`/api/v1/...`).
+4. **Web Spider & Crawler (Opsi 4):**
+   * Mengikuti redirect awal secara terkontrol dan mem-parse HTML link, `<form>` (`<input>`, `<textarea>`, `<select>`), serta file **JavaScript eksternal**.
+   * Mengekstrak endpoint API tersembunyi dan memeriksa keterbukaan **SourceMap (`.js.map`)**.
 
-5. **Sensitive Files & Directory Fuzzer (Opsi 5) — *Accelerated & Custom Wordlist*:**
-   * Dioptimalkan dengan **HTTP Keep-Alive Connection Pooling** dan **Smart Heuristics** (otomatis memfilter ekstensi yang tidak relevan dengan tech stack).
-   * Mendukung berkas wordlist eksternal kustom (`-w /path/to/wordlist.txt`).
+5. **Sensitive Files & Directory Fuzzer (Opsi 5):**
+   * Dioptimalkan dengan **HTTP Keep-Alive Connection Pooling**, **Smart Heuristics**, dan **Soft-404 Baseline Calibration** untuk menekan *false positive*.
+   * Mendukung custom wordlist (`-w /path/to/wordlist.txt`).
 
 6. **Web Misconfiguration Audit (Opsi 6):**
-   * **CORS Audit:** Menguji refleksi origin liar dengan kredensial aktif (`Access-Control-Allow-Credentials`).
-   * **Clickjacking Audit:** Memeriksa keberadaan header pelindung framing (`X-Frame-Options` dan `frame-ancestors`).
+   * **CORS Audit:** uji refleksi origin liar & `Origin: null` beserta `Access-Control-Allow-Credentials`.
+   * **Clickjacking Audit:** cek header `X-Frame-Options` dan `CSP frame-ancestors`.
+   * **HTTP Methods:** uji `OPTIONS` / `TRACE` berisiko.
 
-7. **Critical & High Vulnerability Scanner (Opsi 7) — *Template Engine*:**
-   * Mendeteksi celah tingkat **Critical & High** menggunakan sistem template modular JSON/YAML (terinspirasi dari arsitektur *Nuclei*).
-   * Koleksi 12+ template mencakup: `.env` leak, `.git/config` & `.git/HEAD` exposure, Docker Registry v2, Elasticsearch indices, Firebase DB publik, GraphQL Introspection, WordPress REST user enum, dan Spring Boot Actuator.
+7. **Critical & High Vulnerability Scanner (Opsi 7 — Template Engine):**
+   * Sistem template JSON terinspirasi *Nuclei* dengan matcher `status`, `word`, `header`, `regex`, dan `negative`.
+   * Koleksi 15+ template mencakup `.env` leak, `.git/config`, `.git/HEAD`, `.gitlab-ci.yml`, `/backup.sql`, `/server-status`, Docker Registry v2, Elasticsearch, Firebase DB publik, GraphQL Introspection, Spring Boot Actuator, WordPress REST user enum, dan validasi `Location` Open Redirect.
 
-8. **Threat Intelligence & CVE Hunter (Opsi 8) — *Zero-Auth Cloud Intel*:**
-   * Terhubung dengan **Shodan InternetDB** (tanpa perlu API key) untuk memetakan seluruh port terbuka, software CPEs, dan riwayat CVE global pada IP target secara instan.
-   * Mengintegrasikan database **OSV.dev** untuk mencocokkan software framework target dengan basis data Known CVE.
+8. **Threat Intelligence & CVE Hunter (Opsi 8):**
+   * Integrasi **Shodan InternetDB** (tanpa API key) untuk port terbuka, CPEs, dan CVE historis pada IP target.
+   * Integrasi **OSV.dev** otomatis berdasarkan versi paket yang terdeteksi pada Modul 3.
 
-9. **Active DAST Injection Audit (Opsi 9) — *Baru!*:**
-   * **Reflected XSS Canary:** Menguji apakah input parameter di-escape dengan benar atau direfleksikan mentah ke respons HTML.
-   * **SQL Injection Error Anomaly:** Menguji injeksi pemutus sintaks pada parameter dan mencocokkan respons dengan regex error database (MySQL, PostgreSQL, MSSQL, Oracle, SQLite).
-   * **Local File Inclusion (LFI):** Menguji path traversal canary pada parameter file (`/etc/passwd`).
+9. **Active DAST Injection Audit (Opsi 9):**
+   * Terhubung langsung ke hasil **Crawler**: menguji endpoint berparameter asli dan HTML `<form>` (`GET` & `POST`), plus parameter fallback.
+   * Cek anomali **SQL Injection (Error-Based)**, **Reflected XSS Canary**, **Path Traversal / LFI**, dan **Open Redirect** via header `Location`.
 
-10. **Full Automated Pipeline (Opsi 10):**
-    * Menjalankan seluruh modul 1 sampai 9 secara berantai dan otomatis.
+10. **Authenticated Scan, Proxy & Kontrol Rate-Limit:**
+    * Mendukung `-H` (custom header berulang), `--cookie`, `--threads`, `--timeout`, `--delay`, serta `-p` (Burp Suite / OWASP ZAP HTTP & HTTPS CONNECT tunneling) di seluruh modul HTTP.
 
-11. **Upstream Proxy Support (Opsi 11) — *Burp Suite & ZAP Ready*:**
-    * Mendukung perutean traffic melalui HTTP proxy (`-p http://127.0.0.1:8080`) termasuk TLS CONNECT tunneling.
-
-12. **Export Laporan (Opsi 12):**
-    * Menyimpan hasil audit lengkap ke format **Markdown (.md)** dan **JSON (.json)** di folder `reports/`.
+11. **Executive Reports (Opsi 12 — Markdown, JSON & HTML):**
+    * Export otomatis atau manual ke format **Markdown (`.md`)**, **JSON (`.json`)**, dan **Executive HTML Report (`.html`)** lengkap dengan ringkasan severity dan filename bertimestamp di `-o/--output`.
 
 ---
 
 ## 💻 Cara Menggunakan
 
 ### 1. Mode Menu Interaktif
-Cukup ketik perintah global di mana saja di terminal Termux Anda:
 ```bash
 web-sentinel
 ```
 
 ### 2. Mode Command-Line Arguments (Otomasi)
 ```bash
-# Full Automated Scan (Pipeline Mode)
+# Full Automated Scan (Pipeline 1-9 + Laporan MD/JSON/HTML)
 web-sentinel -t target.com --all
 
-# Menggunakan Custom Wordlist (SecLists)
-web-sentinel -t target.com -m 5 -w /path/to/common.txt
+# Scan dengan Auth Cookie/Header + Rate Limit Delay + Custom Output
+web-sentinel -t https://target.com -m 3,4,5,7,9 -H "Authorization: Bearer TOKEN" --cookie "sid=abc" --delay 0.2 -o hasil_audit
 
-# Menghubungkan Traffic ke Burp Suite / OWASP ZAP Proxy
-web-sentinel -t target.com --all -p http://127.0.0.1:8080
+# Menggunakan Custom Wordlist + Burp Suite / OWASP ZAP Proxy
+web-sentinel -t target.com -m 5 -w /path/to/common.txt -p http://127.0.0.1:8080
 
-# Menjalankan Spidering + DAST Injection saja
-web-sentinel -t target.com -m 4,9
+# Export HTML Executive Report saja
+web-sentinel -t target.com -m 3,6,7 --format html
+```
+
+---
+
+## 🧪 Menjalankan Test Suite (Offline)
+Seluruh modul diuji secara offline menggunakan local mock HTTP server (`http.server`) tanpa butuh akses internet:
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
 ---
@@ -81,24 +87,25 @@ web-sentinel -t target.com -m 4,9
 ## 📁 Struktur Direktori
 ```text
 web-sentinel/
-├── sentinel.py              # CLI & Menu interaktif utama
-├── setup.py / pyproject.toml# Konfigurasi instalasi package
-├── .github/workflows/ci.yml # Automated CI pipeline testing
+├── sentinel.py               # CLI, pipeline correlation & menu interaktif
+├── setup.py / pyproject.toml # Konfigurasi instalasi package
+├── .github/workflows/ci.yml  # Automated CI syntax + unit test pipeline
 ├── core/
-│   ├── http_client.py       # Keep-Alive pool + Upstream Proxy tunneling
-│   ├── config.py            # Konfigurasi port, wordlist loader, timeout
-│   ├── ui.py                # ANSI colors & dynamic ASCII tables
-│   └── reporter.py          # Generator laporan Markdown & JSON
+│   ├── http_client.py        # Keep-Alive, Redirect, Rate-Limit, Headers & Proxy tunneling
+│   ├── config.py             # Konfigurasi port, WAF signatures, wordlist loader
+│   ├── ui.py                 # ANSI colors & dynamic ASCII tables
+│   └── reporter.py           # Generator laporan Markdown, JSON & Executive HTML
 ├── modules/
-│   ├── subdomains.py        # Pasif CT logs & DNS lookup
-│   ├── ports.py             # TCP port scanner & banner grabber
-│   ├── headers_tech.py      # Security headers & tech fingerprint
-│   ├── crawler.py           # Web spider: HTML/JS endpoints & forms extractor
-│   ├── fuzzer.py            # Keep-Alive fuzzer, wordlists, heuristics
-│   ├── misconfigs.py        # CORS & Clickjacking audit
-│   ├── templates_scanner.py # Template engine untuk celah Critical/High
-│   ├── threat_intel.py      # Shodan InternetDB & OSV.dev CVE hunter
-│   └── dast_scanner.py      # Active injection: XSS Canary, SQLi, LFI
-├── templates/               # Koleksi rule deteksi celah keamanan (12+ Templates)
-└── reports/                 # Laporan hasil scan (Markdown & JSON)
+│   ├── subdomains.py         # Pasif CT logs & wildcard-safe DNS resolution
+│   ├── ports.py              # Banner-first TCP port scanner
+│   ├── headers_tech.py       # Security headers, WAF, cookies & version extraction
+│   ├── crawler.py            # Web spider: HTML, forms, external JS & SourceMaps
+│   ├── fuzzer.py             # Keep-Alive fuzzer dengan Soft-404 calibration
+│   ├── misconfigs.py         # CORS, Clickjacking & HTTP methods audit
+│   ├── templates_scanner.py  # Template engine (status/word/header/regex/negative)
+│   ├── threat_intel.py       # Shodan InternetDB & OSV.dev CVE hunter
+│   └── dast_scanner.py       # Active DAST: SQLi, XSS Canary, LFI, Open Redirect (GET/POST)
+├── templates/                # Koleksi rule deteksi JSON (15 Templates)
+├── tests/                    # Offline unit & end-to-end tests
+└── reports/                  # Output laporan hasil scan
 ```

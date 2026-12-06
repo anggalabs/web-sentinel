@@ -1,105 +1,144 @@
 """
-Common Web Misconfigurations Module (CORS, Clickjacking, Insecure Transport).
+Common Web Misconfigurations Module (CORS, Clickjacking, Dangerous HTTP Methods).
+Uses PersistentSession so upstream proxy, cookies, and custom headers apply consistently.
 """
 
-import ssl
-import urllib.request
-from core.ui import print_info, print_success, print_warning, print_danger, print_table, Colors
-from core.config import DEFAULT_USER_AGENT, DEFAULT_TIMEOUT
+from core.ui import print_info, print_table, Colors
+from core.config import DEFAULT_TIMEOUT
+from core.http_client import PersistentSession, managed_session, normalize_url
 
-def test_cors(url: str, ctx: ssl.SSLContext) -> dict:
-    """Test for permissive or origin-reflecting CORS headers"""
-    test_origin = "https://evil-attacker.com"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": DEFAULT_USER_AGENT,
-            "Origin": test_origin
+
+def _check_cors_origin(session: PersistentSession, url: str, origin: str, label: str) -> dict:
+    """Test how the server reacts to a specific Origin header."""
+    try:
+        resp = session.request("GET", url, headers={"Origin": origin}, follow_redirects=True)
+        acao = resp["headers_lower"].get("access-control-allow-origin", "")
+        acac = resp["headers_lower"].get("access-control-allow-credentials", "")
+
+        if acao == origin and acac.lower() == "true":
+            return {
+                "vulnerable": True,
+                "severity": "HIGH",
+                "detail": f"{label} ({origin}) reflected with Access-Control-Allow-Credentials: true!",
+            }
+        if acao == "*":
+            return {
+                "vulnerable": False,
+                "severity": "INFO",
+                "detail": "Public wildcard (*) allowed (standard for public APIs without credentials).",
+            }
+        if acao == origin:
+            return {
+                "vulnerable": True,
+                "severity": "MEDIUM",
+                "detail": f"{label} ({origin}) reflected without explicit credentials flag.",
+            }
+    except Exception as e:
+        return {"vulnerable": False, "severity": "ERROR", "detail": str(e)}
+
+    return {"vulnerable": False, "severity": "SECURE", "detail": f"{label} not reflected."}
+
+
+def test_cors(session: PersistentSession, url: str) -> dict:
+    """Test for arbitrary origin reflection and null-origin CORS trust."""
+    evil_res = _check_cors_origin(session, url, "https://evil-attacker.com", "Arbitrary Origin")
+    if evil_res["vulnerable"]:
+        return evil_res
+
+    null_res = _check_cors_origin(session, url, "null", "Null Origin")
+    if null_res["vulnerable"]:
+        return null_res
+
+    return evil_res if evil_res["severity"] != "SECURE" else {
+        "vulnerable": False,
+        "severity": "SECURE",
+        "detail": "Arbitrary and null origins not reflected or CORS disabled.",
+    }
+
+
+def test_clickjacking(session: PersistentSession, url: str) -> dict:
+    """Test if target page lacks X-Frame-Options and CSP frame-ancestors protections."""
+    try:
+        resp = session.request("GET", url, follow_redirects=True)
+        xfo = resp["headers_lower"].get("x-frame-options", "").upper()
+        csp = resp["headers_lower"].get("content-security-policy", "").lower()
+
+        has_csp_frame = "frame-ancestors" in csp
+        has_xfo = any(tok in xfo for tok in ("DENY", "SAMEORIGIN"))
+
+        if not has_xfo and not has_csp_frame:
+            return {
+                "vulnerable": True,
+                "severity": "MEDIUM",
+                "detail": "Missing X-Frame-Options and CSP frame-ancestors. Site may be frameable.",
+            }
+        protection = f"XFO: {xfo}" if has_xfo else "CSP frame-ancestors"
+        return {
+            "vulnerable": False,
+            "severity": "SECURE",
+            "detail": f"Protected via {protection}.",
         }
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT, context=ctx) as resp:
-            acao = resp.headers.get("Access-Control-Allow-Origin", "")
-            acac = resp.headers.get("Access-Control-Allow-Credentials", "")
-            
-            if acao == test_origin and acac.lower() == "true":
-                return {
-                    "vulnerable": True,
-                    "severity": "HIGH",
-                    "detail": f"Arbitrary Origin reflection ({test_origin}) with credentials enabled!"
-                }
-            elif acao == "*":
-                return {
-                    "vulnerable": False,
-                    "severity": "INFO",
-                    "detail": "Public wildcard (*) allowed (Standard for public APIs without credentials)."
-                }
-            elif acao == test_origin:
-                return {
-                    "vulnerable": True,
-                    "severity": "MEDIUM",
-                    "detail": f"Origin reflected without explicit credentials flag."
-                }
-    except Exception as e:
-        return {"vulnerable": False, "severity": "ERROR", "detail": str(e)}
-        
-    return {"vulnerable": False, "severity": "SECURE", "detail": "Origin not reflected or CORS disabled."}
-
-def test_clickjacking(url: str, ctx: ssl.SSLContext) -> dict:
-    """Test if page can be framed (Clickjacking)"""
-    req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT, context=ctx) as resp:
-            xfo = resp.headers.get("X-Frame-Options", "").upper()
-            csp = resp.headers.get("Content-Security-Policy", "").lower()
-            
-            has_csp_frame = "frame-ancestors" in csp
-            has_xfo = xfo in ["DENY", "SAMEORIGIN"]
-            
-            if not has_xfo and not has_csp_frame:
-                return {
-                    "vulnerable": True,
-                    "severity": "MEDIUM",
-                    "detail": "Missing X-Frame-Options and CSP frame-ancestors. Site may be frameable."
-                }
-            else:
-                protection = f"XFO: {xfo}" if has_xfo else "CSP frame-ancestors"
-                return {
-                    "vulnerable": False,
-                    "severity": "SECURE",
-                    "detail": f"Protected via {protection}."
-                }
     except Exception as e:
         return {"vulnerable": False, "severity": "ERROR", "detail": str(e)}
 
-def run_misconfig_auditor(url: str):
-    """
-    Main runner for Web Misconfiguration Checks.
-    """
-    if not url.startswith("http://") and not url.startswith("https://"):
-        url = "https://" + url
 
+def test_http_methods(session: PersistentSession, url: str) -> dict:
+    """Check if dangerous HTTP methods (TRACE / PUT / DELETE) appear advertised or enabled."""
+    try:
+        opts = session.request("OPTIONS", url, follow_redirects=False)
+        allow_hdr = opts["headers_lower"].get("allow", "")
+        risky = [m for m in ("TRACE", "PUT", "DELETE") if m in allow_hdr.upper()]
+
+        trace_resp = session.request("TRACE", url, follow_redirects=False)
+        if trace_resp["status"] == 200 and "TRACE" in trace_resp["body"].upper():
+            return {
+                "vulnerable": True,
+                "severity": "MEDIUM",
+                "detail": "HTTP TRACE method enabled and echoes request (Cross-Site Tracing risk).",
+            }
+        if risky:
+            return {
+                "vulnerable": True,
+                "severity": "LOW",
+                "detail": f"OPTIONS advertises potentially risky methods: {', '.join(risky)}",
+            }
+    except Exception as e:
+        return {"vulnerable": False, "severity": "ERROR", "detail": str(e)}
+
+    return {"vulnerable": False, "severity": "SECURE", "detail": "No risky HTTP methods detected."}
+
+
+def run_misconfig_auditor(
+    url: str,
+    proxy: str = None,
+    session: PersistentSession = None,
+    timeout: float = DEFAULT_TIMEOUT,
+):
+    """Main runner for Web Misconfiguration Checks (CORS, Clickjacking, HTTP Methods)."""
+    url = normalize_url(url)
     print_info(f"Auditing common misconfigurations for: {Colors.BOLD}{url}{Colors.RESET}")
-    
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
 
-    print_info("Testing CORS (Cross-Origin Resource Sharing)...")
-    cors_res = test_cors(url, ctx)
-    
-    print_info("Testing Clickjacking frame protection...")
-    click_res = test_clickjacking(url, ctx)
+    with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=True) as sess:
+        print_info("Testing CORS (Arbitrary & Null Origin)...")
+        cors_res = test_cors(sess, url)
+
+        print_info("Testing Clickjacking frame protection...")
+        click_res = test_clickjacking(sess, url)
+
+        print_info("Testing dangerous HTTP methods (OPTIONS / TRACE)...")
+        methods_res = test_http_methods(sess, url)
 
     results_table = [
         ["CORS Reflection", cors_res["severity"], cors_res["detail"]],
-        ["Clickjacking Check", click_res["severity"], click_res["detail"]]
+        ["Clickjacking Check", click_res["severity"], click_res["detail"]],
+        ["HTTP Methods / TRACE", methods_res["severity"], methods_res["detail"]],
     ]
-    
+
     print("\n")
     print_table(["Test Name", "Verdict", "Observation"], results_table)
-    
+
     return {
         "cors": cors_res,
-        "clickjacking": click_res
+        "clickjacking": click_res,
+        "http_methods": methods_res,
     }
