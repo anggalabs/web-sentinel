@@ -15,9 +15,10 @@ import urllib.request
 from urllib.parse import urlparse, parse_qs
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from core.config import VERSION
 from core.ui import print_info, print_warning
 
-_UA = {"User-Agent": "WebSentinel/3.2", "Accept": "*/*"}
+_UA = {"User-Agent": f"WebSentinel/{VERSION}", "Accept": "*/*"}
 
 
 def _ssl_ctx():

@@ -64,6 +64,26 @@
 
 ---
 
+## 📦 Instalasi
+
+```bash
+# Dari PyPI (setelah rilis)
+pip install web-sentinel
+
+# Atau langsung dari source
+git clone https://github.com/anggalabs/web-sentinel.git
+cd web-sentinel
+pip install .
+```
+
+Tanpa instalasi pun bisa langsung dijalankan (zero dependency, Python ≥ 3.8):
+
+```bash
+python sentinel.py --help
+```
+
+---
+
 ## 💻 Cara Menggunakan
 
 ### 1. Mode Menu Interaktif

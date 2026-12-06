@@ -10,7 +10,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from core.ui import print_info, print_success, print_warning, print_table, Colors
-from core.config import BUILTIN_SUBDOMAINS, load_wordlist_file
+from core.config import BUILTIN_SUBDOMAINS, load_wordlist_file, VERSION
 
 
 def is_valid_subdomain(sub: str, domain: str) -> bool:
@@ -28,7 +28,7 @@ def fetch_crtsh_subdomains(domain: str) -> set:
     url = f"https://crt.sh/?q=%25.{domain}&output=json"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "WebSentinel/3.1", "Accept": "application/json"},
+        headers={"User-Agent": f"WebSentinel/{VERSION}", "Accept": "application/json"},
     )
 
     ctx = ssl.create_default_context()

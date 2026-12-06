@@ -13,6 +13,7 @@ import json
 import urllib.parse
 import urllib.request
 
+from core.config import VERSION
 from core.ui import print_info, print_warning
 
 
@@ -20,7 +21,7 @@ def _post_json(url: str, payload: dict, timeout: float = 10.0) -> bool:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url, data=data,
-        headers={"Content-Type": "application/json", "User-Agent": "WebSentinel/3.2"},
+        headers={"Content-Type": "application/json", "User-Agent": f"WebSentinel/{VERSION}"},
         method="POST",
     )
     try:
@@ -35,7 +36,7 @@ def _post_form(url: str, fields: dict, timeout: float = 10.0) -> bool:
     data = urllib.parse.urlencode(fields).encode("utf-8")
     req = urllib.request.Request(
         url, data=data,
-        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "WebSentinel/3.2"},
+        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": f"WebSentinel/{VERSION}"},
         method="POST",
     )
     try:

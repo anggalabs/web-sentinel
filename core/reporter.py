@@ -10,6 +10,7 @@ import json
 import html
 from datetime import datetime
 
+from core.config import VERSION
 from core.knowledge import enrich_finding
 
 ANSI_CLEANER = re.compile(r"\x1b\[[0-9;]*m")
@@ -439,7 +440,7 @@ class Reporter:
                 "tool": {"driver": {
                     "name": "Web-Sentinel",
                     "informationUri": "https://github.com/anggalabs/web-sentinel",
-                    "version": "3.2.0",
+                    "version": VERSION,
                     "rules": list(rules.values()),
                 }},
                 "results": results,

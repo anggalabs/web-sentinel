@@ -4,17 +4,38 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-sentinel"
-version = "3.1.0"
-description = "Modular Web Reconnaissance & Vulnerability Audit Toolkit in Pure Python"
+version = "3.2.0"
+description = "Modular Web Reconnaissance & Vulnerability Audit Toolkit in Pure Python (zero dependencies)"
 readme = "README.md"
 requires-python = ">=3.8"
-authors = [
-    { name = "Angga Pratama" }
-]
+license = { text = "MIT" }
+authors = [{ name = "Angga Pratama" }]
+keywords = ["security", "pentest", "recon", "dast", "vulnerability-scanner", "osint", "sarif"]
 classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.12",
     "Topic :: Security",
 ]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/anggalabs/web-sentinel"
+Repository = "https://github.com/anggalabs/web-sentinel"
+Issues = "https://github.com/anggalabs/web-sentinel/issues"
 
 [project.scripts]
 web-sentinel = "sentinel:main"
+
+[tool.setuptools]
+py-modules = ["sentinel"]
+packages = ["core", "modules", "webui", "templates"]
+
+[tool.setuptools.package-data]
+webui = ["static/*"]
+templates = ["*.json"]

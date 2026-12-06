@@ -1,0 +1,66 @@
+name: Release to PyPI
+
+# Publishes the package to PyPI when a version tag (e.g. v3.2.0) is pushed.
+# Uses PyPI Trusted Publishing (OIDC) — no API token/secret needed.
+#
+# One-time setup on PyPI (https://pypi.org/manage/account/publishing/):
+#   Project name: web-sentinel
+#   Owner: anggalabs   Repository: web-sentinel
+#   Workflow: release.yml   Environment: pypi
+# Until that is configured, publishing is skipped (build still runs and uploads artifacts).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run offline test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG=$(ls dist/*.whl | sed -E 's/.*web_sentinel-([0-9.]+)-.*/\1/')
+          echo "tag=$TAG package=$PKG"
+          test "$TAG" = "$PKG" || { echo "Tag $TAG != package version $PKG"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: pypi
+    permissions:
+      id-token: write  # required for Trusted Publishing (OIDC)
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
