@@ -121,6 +121,14 @@ class Reporter:
                     "location": sm.get("url", "-"),
                     "detail": f"Exposes {sm.get('sources_count', 0)} original source paths",
                 })
+            for sec in crawl.get("exposed_secrets", []):
+                findings.append({
+                    "severity": str(sec.get("severity", "MEDIUM")).upper(),
+                    "module": "Web Crawler",
+                    "title": f"Hardcoded Secret: {sec.get('type', 'Secret')}",
+                    "location": sec.get("source", "-"),
+                    "detail": f"{sec.get('evidence', '')} (confidence: {sec.get('confidence', 'medium')})",
+                })
 
         fuzz = modules.get("Directory Fuzzer", {})
         if isinstance(fuzz, dict):

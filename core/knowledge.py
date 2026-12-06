@@ -136,6 +136,17 @@ KB = {
         ),
         "references": [],
     },
+    "hardcoded secret": {
+        "cwe": "CWE-798",
+        "owasp": "A07:2021 Identification and Authentication Failures",
+        "remediation": (
+            "Jangan menaruh kredensial di kode frontend/JS. Pindahkan ke server, gunakan "
+            "variabel lingkungan atau secret manager, dan rotasi kunci yang sudah bocor."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html",
+        ],
+    },
     "cve": {
         "cwe": "CWE-1035",
         "owasp": "A06:2021 Vulnerable and Outdated Components",
@@ -157,6 +168,7 @@ _MATCH_ORDER = [
     ("cors", ("cors",)),
     ("clickjacking", ("clickjacking",)),
     ("http methods", ("http method", "trace method")),
+    ("hardcoded secret", ("hardcoded secret",)),
     ("sourcemap", ("sourcemap", "source map")),
     ("security headers", ("security header", "recommended security headers")),
     ("cookie", ("cookie",)),

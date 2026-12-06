@@ -152,7 +152,7 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
             print_header("MODUL 4: WEB SPIDER & CRAWLER")
         with ctx.build_session(follow_redirects=True) as sess:
             c_res = run_web_crawler(ctx.url, session=sess, timeout=ctx.timeout,
-                                    exclude=ctx.exclude or None)
+                                    exclude=ctx.exclude or None, threads=ctx.threads)
         ctx.discovered_params = c_res.get("parameters", [])
         ctx.discovered_endpoints = [e for e in c_res.get("parameterized_endpoints", []) if ctx.in_scope(e)]
         ctx.discovered_forms = [f for f in c_res.get("forms", []) if ctx.in_scope(f.get("action", ""))]
