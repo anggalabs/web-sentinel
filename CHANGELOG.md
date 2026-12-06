@@ -3,6 +3,12 @@
 All notable changes to Web-Sentinel are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [3.2.1] - 2026-12-07
+
+### Changed
+- Rewrote the README and project documentation in professional English (the PyPI project
+  page updates with this release, since package metadata is immutable per version).
+
 ## [3.2.0] - 2026-12-07
 
 ### Added
@@ -32,5 +38,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 ### Added
 - Unified Keep-Alive HTTP client, Soft-404 calibration, correlated crawler → DAST → CVE pipeline, HTML report, and the offline test suite.
 
+[3.2.1]: https://github.com/anggalabs/web-sentinel/releases/tag/v3.2.1
 [3.2.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v3.2.0
 [3.1.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v3.1.0

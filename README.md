@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-3.2.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-3.2.1-informational.svg)](CHANGELOG.md)
 
 </div>
 
