@@ -1,13 +1,16 @@
 name: Release to PyPI
 
 # Publishes the package to PyPI when a version tag (e.g. v3.2.0) is pushed.
-# Uses PyPI Trusted Publishing (OIDC) — no API token/secret needed.
+# Uses a PyPI API token stored as a GitHub Actions secret.
 #
-# One-time setup on PyPI (https://pypi.org/manage/account/publishing/):
-#   Project name: web-sentinel
-#   Owner: anggalabs   Repository: web-sentinel
-#   Workflow: release.yml   Environment: pypi
-# Until that is configured, publishing is skipped (build still runs and uploads artifacts).
+# One-time setup:
+#   1. Create a token at https://pypi.org/manage/account/token/
+#      (scope: "Entire account" for the first upload; narrow it to the
+#       web-sentinel project afterward).
+#   2. Add it to the repo at Settings -> Secrets and variables -> Actions
+#      as a secret named  PYPI_API_TOKEN  (value starts with "pypi-").
+# Until that secret exists, the build + test job still runs and uploads artifacts;
+# only the publish step needs the secret.
 
 on:
   push:
@@ -52,10 +55,8 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    # Only publish on a tag, and only when the token secret is available.
     if: startsWith(github.ref, 'refs/tags/v')
-    environment: pypi
-    permissions:
-      id-token: write  # required for Trusted Publishing (OIDC)
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -63,4 +64,15 @@ jobs:
           path: dist/
 
       - name: Publish to PyPI
+        if: ${{ env.PYPI_API_TOKEN != '' }}
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+
+      - name: Note when token is missing
+        if: ${{ env.PYPI_API_TOKEN == '' }}
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: echo "::warning::PYPI_API_TOKEN secret not set — skipping publish. Add it in repo Settings > Secrets > Actions."
