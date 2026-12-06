@@ -50,6 +50,11 @@
 11. **Executive Reports (Opsi 12 — Markdown, JSON & HTML):**
     * Export otomatis atau manual ke format **Markdown (`.md`)**, **JSON (`.json`)**, dan **Executive HTML Report (`.html`)** lengkap dengan ringkasan severity dan filename bertimestamp di `-o/--output`.
 
+12. **Web Dashboard Interaktif (`--web`):**
+    * UI berbasis browser (tetap **zero dependency**) untuk memilih modul via preset, memantau **konsol live**, menghentikan scan, dan menjelajah hasil.
+    * Temuan teragregasi dengan filter severity/modul, pencarian & sorting; tampilan khusus per modul; riwayat laporan dan katalog template.
+    * Aman secara default: bind ke `127.0.0.1`, validasi Host header (anti DNS-rebinding), proteksi CSRF, dan seluruh data hasil scan dirender sebagai teks.
+
 ---
 
 ## 💻 Cara Menggunakan
@@ -59,7 +64,17 @@
 web-sentinel
 ```
 
-### 2. Mode Command-Line Arguments (Otomasi)
+### 2. Mode Web Dashboard
+```bash
+web-sentinel --web                    # buka http://127.0.0.1:8765 di browser
+web-sentinel --web --port 9000 --no-browser -o hasil_audit
+```
+Pintasan keyboard: `N` scan baru · `S` pemindaian · `R` laporan · `T` template · `/` cari · `1`–`4` pindah tab · `?` bantuan.
+URL menyimpan tab & modul yang sedang dibuka, jadi tombol back, refresh, dan bookmark kembali ke tampilan yang sama.
+
+> Dashboard tidak memiliki autentikasi. Gunakan `--host 0.0.0.0` hanya di jaringan tepercaya.
+
+### 3. Mode Command-Line Arguments (Otomasi)
 ```bash
 # Full Automated Scan (Pipeline 1-9 + Laporan MD/JSON/HTML)
 web-sentinel -t target.com --all
@@ -105,6 +120,9 @@ web-sentinel/
 │   ├── templates_scanner.py  # Template engine (status/word/header/regex/negative)
 │   ├── threat_intel.py       # Shodan InternetDB & OSV.dev CVE hunter
 │   └── dast_scanner.py       # Active DAST: SQLi, XSS Canary, LFI, Open Redirect (GET/POST)
+├── webui/
+│   ├── server.py             # Web dashboard: HTTP API, job queue & live console capture
+│   └── static/               # SPA (index.html, app.js, style.css) tanpa CDN/eksternal
 ├── templates/                # Koleksi rule deteksi JSON (15 Templates)
 ├── tests/                    # Offline unit & end-to-end tests
 └── reports/                  # Output laporan hasil scan

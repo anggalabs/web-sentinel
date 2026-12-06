@@ -10,6 +10,8 @@ setup(
     url="https://github.com/anggalabs/web-sentinel",
     packages=find_packages(),
     py_modules=["sentinel"],
+    package_data={"webui": ["static/*"]},
+    include_package_data=True,
     entry_points={
         "console_scripts": [
             "web-sentinel=sentinel:main",

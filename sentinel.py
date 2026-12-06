@@ -278,7 +278,18 @@ def main():
     parser.add_argument("--delay", type=float, default=DEFAULT_DELAY, help="Jeda antar request HTTP dalam detik (rate-limit control)")
     parser.add_argument("-o", "--output", default="reports", help="Direktori output laporan (default: reports)")
     parser.add_argument("--format", choices=["all", "md", "json", "html"], default="all", help="Format export laporan (default: all)")
+    parser.add_argument("--web", action="store_true", help="Jalankan Web Dashboard interaktif di browser")
+    parser.add_argument("--host", default="127.0.0.1", help="Alamat bind Web Dashboard (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8765, help="Port Web Dashboard (default: 8765)")
+    parser.add_argument("--no-browser", action="store_true", help="Jangan buka browser otomatis saat --web")
     args = parser.parse_args()
+
+    if args.web:
+        from webui.server import serve
+
+        banner()
+        serve(host=args.host, port=args.port, output_dir=args.output, open_browser=not args.no_browser)
+        return
 
     if not args.target:
         interactive_menu(args)

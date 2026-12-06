@@ -22,6 +22,7 @@ jobs:
         python3 -m py_compile sentinel.py
         python3 -m py_compile core/*.py
         python3 -m py_compile modules/*.py
+        python3 -m py_compile webui/*.py
         python3 -m py_compile tests/*.py
 
     - name: Test Help & Argument Parsing
