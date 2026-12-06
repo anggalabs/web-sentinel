@@ -1,0 +1,29 @@
+{
+  "id": "laravel_debug_mode",
+  "name": "Laravel Debug Mode / Stack Trace Enabled",
+  "severity": "HIGH",
+  "category": "Misconfiguration",
+  "request": {
+    "method": "GET",
+    "path": "/_ignition/health-check"
+  },
+  "matchers_condition": "or",
+  "matchers": [
+    {
+      "type": "word",
+      "condition": "and",
+      "words": [
+        "\"can_execute_commands\"",
+        "ignition"
+      ]
+    },
+    {
+      "type": "word",
+      "words": [
+        "Whoops\\\\Exception",
+        "Illuminate\\\\Foundation"
+      ]
+    }
+  ],
+  "description": "Laravel Ignition / debug endpoint exposed; may allow RCE (CVE-2021-3129) and leaks stack traces."
+}

@@ -1,0 +1,27 @@
+{
+  "id": "ds_store_exposure",
+  "name": "Exposed macOS .DS_Store File",
+  "severity": "LOW",
+  "category": "Information Disclosure",
+  "request": {
+    "method": "GET",
+    "path": "/.DS_Store"
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [
+        200
+      ]
+    },
+    {
+      "type": "word",
+      "words": [
+        "Bud1",
+        "\u0000\u0000\u0000\u0001Bud1"
+      ]
+    }
+  ],
+  "description": "A .DS_Store file can leak directory and file names present on the server."
+}

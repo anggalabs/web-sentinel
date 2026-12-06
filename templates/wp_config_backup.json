@@ -1,0 +1,29 @@
+{
+  "id": "wp_config_backup",
+  "name": "WordPress wp-config Backup Exposed",
+  "severity": "CRITICAL",
+  "category": "Information Disclosure",
+  "request": {
+    "method": "GET",
+    "path": "/wp-config.php.bak"
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [
+        200
+      ]
+    },
+    {
+      "type": "word",
+      "condition": "or",
+      "words": [
+        "DB_PASSWORD",
+        "DB_NAME",
+        "AUTH_KEY"
+      ]
+    }
+  ],
+  "description": "A WordPress wp-config backup exposes database credentials and auth salts."
+}

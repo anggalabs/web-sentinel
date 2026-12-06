@@ -1,0 +1,41 @@
+{
+  "id": "jenkins_exposure",
+  "name": "Exposed Jenkins Dashboard",
+  "severity": "HIGH",
+  "category": "Misconfiguration",
+  "request": {
+    "method": "GET",
+    "path": "/",
+    "follow_redirects": true
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [
+        200,
+        403
+      ]
+    },
+    {
+      "type": "word",
+      "condition": "or",
+      "words": [
+        "X-Jenkins",
+        "Dashboard [Jenkins]",
+        "jenkins-session"
+      ]
+    }
+  ],
+  "extractors": [
+    {
+      "part": "header",
+      "regex": [
+        "X-Jenkins:\\s*([0-9.]+)"
+      ],
+      "group": 1,
+      "name": "jenkins_version"
+    }
+  ],
+  "description": "Jenkins instance reachable; anonymous access or old versions may allow code execution."
+}

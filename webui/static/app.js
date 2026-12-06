@@ -117,6 +117,22 @@
       SEVS.slice(0, 4).map((s) => el('span', { class: `c-${s} ${c[s] ? 'has' : ''}` }, c[s] || 0)));
   }
   function notice(kind, ...content) { return el('div', { class: `notice ${kind}` }, content); }
+  function refCell(f) {
+    const bits = [];
+    if (f.owasp) bits.push(el('span', { class: 'ref-tag' }, f.owasp));
+    if (f.cwe) bits.push(el('a', { class: 'ref-tag', href: `https://cwe.mitre.org/data/definitions/${(f.cwe.match(/\d+/) || [''])[0]}.html`, target: '_blank', rel: 'noopener noreferrer' }, f.cwe));
+    return bits.length ? el('span', { class: 'ref-wrap' }, bits) : el('span', { class: 'muted' }, '—');
+  }
+  function detailCell(f) {
+    const node = el('div', {}, el('span', {}, f.detail || '-'));
+    if (f.remediation) {
+      node.append(el('details', { class: 'remed-box' },
+        el('summary', {}, 'Perbaikan'),
+        el('div', { class: 'remed-body' }, f.remediation,
+          ...(f.references || []).map((u) => el('div', {}, extLink(u, u))))));
+    }
+    return node;
+  }
   function empty(text, sub, good = false) {
     return el('div', { class: `empty ${good ? 'good' : ''}` }, el('div', { class: 'big' }, good ? '✓' : '∅'), el('strong', {}, text), sub ? el('span', { class: 'small' }, sub) : null);
   }
@@ -249,7 +265,7 @@
   }
 
   function fileLinks(files) {
-    const order = [['html', 'HTML', 'external'], ['md', 'MD', 'download'], ['json', 'JSON', 'download']];
+    const order = [['html', 'HTML', 'external'], ['md', 'MD', 'download'], ['json', 'JSON', 'download'], ['sarif', 'SARIF', 'download']];
     return el('span', { class: 'file-links' }, order.filter(([ext]) => files[ext]).map(([ext, label, ico]) => ext === 'html'
       ? linkBtn(label, `/reports/${encodeURIComponent(files[ext])}`, { ico, target: '_blank', rel: 'noopener', title: 'Buka laporan HTML di tab baru' })
       : linkBtn(label, `/reports/${encodeURIComponent(files[ext])}?dl=1`, { ico, title: `Unduh ${label}` })));
@@ -365,16 +381,19 @@
       timeout: el('input', { type: 'number', id: 'f-timeout', min: 0.5, max: 120, step: 0.5, value: String(prefs.timeout ?? d.timeout) }),
       delay: el('input', { type: 'number', id: 'f-delay', min: 0, max: 30, step: 0.1, value: String(prefs.delay ?? d.delay) }),
       format: el('select', { id: 'f-format' },
-        [['all', 'Semua (MD, JSON, HTML)'], ['html', 'HTML saja'], ['json', 'JSON saja'], ['md', 'Markdown saja'], ['none', 'Jangan simpan']]
+        [['all', 'Semua (MD, JSON, HTML, SARIF)'], ['html', 'HTML saja'], ['json', 'JSON saja'], ['md', 'Markdown saja'], ['sarif', 'SARIF saja'], ['none', 'Jangan simpan']]
           .map(([v, l]) => el('option', { value: v, selected: (prefs.format ?? d.format) === v }, l))),
+      maxsub: el('input', { type: 'number', id: 'f-maxsub', min: 0, max: 25, value: String(prefs.maxsub ?? d.max_sub_scan ?? 5) }),
       proxy: el('input', { type: 'text', id: 'f-proxy', placeholder: 'http://127.0.0.1:8080', value: prefs.proxy || '', spellcheck: 'false' }),
       headers: el('textarea', { id: 'f-headers', rows: 3, placeholder: 'Authorization: Bearer eyJ...\nX-Api-Key: ...', spellcheck: 'false' }),
       cookie: el('input', { type: 'text', id: 'f-cookie', placeholder: 'PHPSESSID=abc; token=xyz', spellcheck: 'false', autocomplete: 'off' }),
       wordlist: el('input', { type: 'text', id: 'f-wordlist', placeholder: '/path/to/common.txt', value: prefs.wordlist || '', spellcheck: 'false' }),
+      exclude: el('textarea', { id: 'f-exclude', rows: 2, placeholder: '/logout\n/admin/delete*', spellcheck: 'false', value: prefs.exclude || '' }),
+      blind: el('input', { type: 'checkbox', id: 'f-blind', checked: prefs.blind !== false }),
     };
     const fld = (id, label, input, hint) => el('div', { class: 'field' }, el('label', { for: id }, label), input, hint ? el('div', { class: 'hint' }, hint) : null);
-    const advanced = el('details', { class: 'advanced', open: !!(prefs.proxy || prefs.wordlist) },
-      el('summary', {}, 'Opsi lanjutan', el('span', { class: 'muted small' }, '— threads, proxy, autentikasi, wordlist')),
+    const advanced = el('details', { class: 'advanced', open: !!(prefs.proxy || prefs.wordlist || prefs.exclude) },
+      el('summary', {}, 'Opsi lanjutan', el('span', { class: 'muted small' }, '— threads, proxy, scope, autentikasi, wordlist')),
       el('div', { class: 'advanced-body' },
         el('div', { class: 'fields-grid' },
           fld('f-threads', 'Threads', f.threads, 'Worker paralel'),
@@ -383,7 +402,12 @@
           fld('f-format', 'Format laporan', f.format)),
         el('div', { class: 'fields-grid' },
           fld('f-proxy', 'Upstream proxy', f.proxy, 'Burp Suite / OWASP ZAP'),
-          fld('f-wordlist', 'Custom wordlist', f.wordlist, 'Path lokal untuk modul Fuzzer (5)')),
+          fld('f-wordlist', 'Custom wordlist', f.wordlist, 'Path lokal untuk modul Fuzzer (5)'),
+          fld('f-maxsub', 'Deep-scan subdomain', f.maxsub, 'Maks. subdomain hidup yang di-scan (0 = mati)')),
+        fld('f-exclude', 'Scope exclude', f.exclude, 'Glob path/URL yang dilewati crawler & DAST. Satu per baris (mis. /logout).'),
+        el('label', { class: 'checkline', for: 'f-blind' }, f.blind,
+          el('span', {}, 'Aktifkan uji blind time-based (SQLi & command injection). ',
+            el('span', { class: 'muted' }, 'Lebih teliti tapi lebih lambat.'))),
         fld('f-headers', 'Header kustom', f.headers, 'Satu header per baris. Tidak disimpan di browser.'),
         fld('f-cookie', 'Session cookie', f.cookie, 'Untuk authenticated scan. Tidak disimpan di browser.')));
 
@@ -448,13 +472,14 @@
         modules: selected(),
         threads: f.threads.value, timeout: f.timeout.value, delay: f.delay.value, format: f.format.value,
         proxy: f.proxy.value.trim(), headers: f.headers.value, cookie: f.cookie.value.trim(), wordlist: f.wordlist.value.trim(),
+        exclude: f.exclude.value, no_blind: !f.blind.checked, max_sub_scan: f.maxsub.value,
         authorized: true,
       };
       submit.disabled = true;
       try {
         const job = await api('/api/jobs', { method: 'POST', body });
         const recent = [target, ...(prefs.recent || []).filter((t) => t !== target)].slice(0, 12);
-        savePrefs({ modules: body.modules, threads: body.threads, timeout: body.timeout, delay: body.delay, format: body.format, proxy: body.proxy, wordlist: body.wordlist, recent });
+        savePrefs({ modules: body.modules, threads: body.threads, timeout: body.timeout, delay: body.delay, format: body.format, proxy: body.proxy, wordlist: body.wordlist, exclude: f.exclude.value, blind: f.blind.checked, maxsub: f.maxsub.value, recent });
         toast(job.status === 'queued' && state.lastStatus?.running ? 'Scan masuk antrean' : 'Scan dimulai', 'ok');
         refreshStatus();
         location.hash = `#/scans/${job.id}`;
@@ -572,7 +597,9 @@
         dur ? el('span', {}, el('b', {}, 'Durasi '), dur) : null,
         el('span', {}, el('b', {}, 'Threads '), o.threads, ' · ', el('b', {}, 'Timeout '), `${o.timeout}s`, o.delay ? [' · ', el('b', {}, 'Delay '), `${o.delay}s`] : null),
         o.proxy ? el('span', {}, el('b', {}, 'Proxy '), o.proxy) : null,
-        o.auth_headers ? el('span', {}, el('b', {}, 'Auth '), `${o.auth_headers} header`) : null);
+        o.auth_headers ? el('span', {}, el('b', {}, 'Auth '), `${o.auth_headers} header`) : null,
+        (o.exclude && o.exclude.length) ? el('span', {}, el('b', {}, 'Exclude '), o.exclude.join(', ')) : null,
+        o.blind === false ? el('span', {}, el('b', {}, 'Blind '), 'mati') : null);
     }
 
     function drawStatic(j) {
@@ -837,7 +864,7 @@
     const info = el('span', { class: 'muted small' });
     const tableHost = el('div');
     const node = el('div', {}, el('div', { class: 'toolbar' }, chipsBar, modSel, search, info), tableHost);
-    const cols = [['severity', 'Severity'], ['title', 'Temuan'], ['module', 'Modul'], ['location', 'Lokasi'], ['detail', 'Detail']];
+    const cols = [['severity', 'Severity'], ['title', 'Temuan'], ['module', 'Modul'], ['owasp', 'OWASP / CWE'], ['location', 'Lokasi'], ['detail', 'Detail & Perbaikan']];
 
     function drawChips() {
       const counts = S.results.counts || {};
@@ -879,10 +906,11 @@
         el('td', {}, sevBadge(f.severity)),
         el('td', {}, el('strong', {}, f.title)),
         el('td', { class: 'nowrap' }, el('button', { type: 'button', class: 'link-btn', title: 'Buka hasil modul', onclick: () => openModule(f.module) }, f.module)),
+        el('td', { class: 'nowrap' }, refCell(f)),
         el('td', { class: 'loc' }, copyable(f.location)),
-        el('td', { class: 'wrap' }, f.detail)));
+        el('td', { class: 'wrap' }, detailCell(f))));
       kids(tableHost, el('div', { class: 'table-wrap' }, el('table', { class: 'data' }, el('thead', {}, head),
-        el('tbody', {}, body.length ? body : el('tr', {}, el('td', { colspan: 5, class: 'muted' }, 'Tidak ada temuan yang cocok dengan filter.'))))));
+        el('tbody', {}, body.length ? body : el('tr', {}, el('td', { colspan: 6, class: 'muted' }, 'Tidak ada temuan yang cocok dengan filter.'))))));
     }
 
     function refresh() {
@@ -981,12 +1009,28 @@
     'Subdomain Enumeration'(d) {
       const subs = (d.subdomains || []).map((s) => { const m = /^(.*?) \((.*)\)$/.exec(s); return m ? [m[1], m[2]] : [s, '']; });
       const wc = d.wildcard_ips || [];
+      const urls = d.historical_urls || [];
       return [
-        stats([['Subdomain aktif', d.total_active ?? subs.length], ['Wildcard IP', wc.length, wc.length ? 'warn' : null]]),
+        stats([['Subdomain aktif', d.total_active ?? subs.length], ['Wildcard IP', wc.length, wc.length ? 'warn' : null],
+          ['URL historis (Wayback)', urls.length]]),
         wc.length ? notice('warn', `Wildcard DNS terdeteksi (${wc.join(', ')}). Subdomain yang me-resolve ke IP ini sudah disaring.`) : null,
         section('Subdomain', subs.length, subs.length
           ? dataTable(['Subdomain', 'IP'], subs.map(([h, ip]) => [copyable(h), mono(ip)]), { filter: true, placeholder: 'Filter subdomain / IP…' })
           : empty('Tidak ada subdomain aktif ditemukan')),
+        urls.length ? section('URL historis dengan parameter (umpan DAST)', urls.length, listBox(urls, { placeholder: 'Filter URL…' })) : null,
+      ];
+    },
+
+    'Subdomain Deep Scan'(d) {
+      const fs = d.findings || [];
+      return [
+        stats([['Host dipindai', d.total_hosts ?? (d.hosts_scanned || []).length],
+          ['Temuan', d.total_findings ?? fs.length, fs.length ? 'bad' : 'good']]),
+        section('Host yang dipindai', (d.hosts_scanned || []).length, chips(d.hosts_scanned)),
+        section('Temuan per subdomain', fs.length, fs.length
+          ? dataTable(['Severity', 'Host', 'Temuan', 'Lokasi'], fs.map((f) => [sevBadge(f.severity),
+            el('strong', { class: 'mono' }, f.host || '-'), f.name || f.type || '-', copyable(f.url || '-')]), { filter: true })
+          : empty('Tidak ada temuan di subdomain', null, true)),
       ];
     },
 
@@ -1082,9 +1126,10 @@
       return [
         stats([['Template diuji', d.templates_tested], ['Kerentanan', d.vulnerabilities_found ?? fs.length, fs.length ? 'bad' : 'good']]),
         section('Template yang cocok', fs.length, fs.length
-          ? dataTable(['Severity', 'Kerentanan', 'Kategori', 'Path', 'HTTP'], fs.map((f) => [sevBadge(f.severity),
+          ? dataTable(['Severity', 'Kerentanan', 'Kategori', 'Path', 'HTTP', 'Diekstrak'], fs.map((f) => [sevBadge(f.severity),
             el('div', {}, el('strong', {}, f.name || f.id), f.description ? el('div', { class: 'muted small' }, f.description) : null),
-            f.category || '-', extLink(f.url, f.path), mono(f.status)]))
+            f.category || '-', extLink(f.url, f.path), mono(f.status),
+            (f.extracted && f.extracted.length) ? chips(f.extracted, 'warn') : el('span', { class: 'muted' }, '—')]))
           : empty('Tidak ada template yang cocok', 'Tidak ditemukan eksposur critical/high dari rule yang dimuat.', true)),
       ];
     },
@@ -1105,11 +1150,13 @@
     'DAST Injection Audit'(d) {
       const fs = d.findings || [];
       return [
-        stats([['Vektor diuji', d.vectors_tested], ['Parameter', (d.parameters_tested || []).length], ['Kerentanan', d.total_vulnerabilities ?? fs.length, fs.length ? 'bad' : 'good']]),
+        stats([['Vektor diuji', d.vectors_tested], ['Vektor blind', d.blind_tested ?? '-'], ['Parameter', (d.parameters_tested || []).length], ['Kerentanan', d.total_vulnerabilities ?? fs.length, fs.length ? 'bad' : 'good']]),
         section('Parameter yang diuji', (d.parameters_tested || []).length, chips(d.parameters_tested)),
         section('Temuan injeksi', fs.length, fs.length
-          ? dataTable(['Severity', 'Tipe', 'Method · Param', 'URL', 'Bukti'], fs.map((f) => [sevBadge(f.severity), el('strong', {}, f.type), el('span', { class: 'mono' }, `${f.method || '-'} · ${f.param || '-'}`), copyable(f.url), f.evidence || '-']))
-          : empty('Tidak ada injeksi terdeteksi', 'Tidak ada anomali SQLi, XSS, LFI, maupun open redirect pada vektor yang diuji.', true)),
+          ? dataTable(['Severity', 'Tipe', 'Keyakinan', 'Method · Param', 'URL', 'Bukti'], fs.map((f) => [sevBadge(f.severity), el('strong', {}, f.type),
+            el('span', { class: `chip ${f.confidence === 'confirmed' ? 'good' : ''}` }, f.confidence || 'likely'),
+            el('span', { class: 'mono' }, `${f.method || '-'} · ${f.param || '-'}`), copyable(f.url), f.evidence || '-']), { filter: true })
+          : empty('Tidak ada injeksi terdeteksi', 'Tidak ada anomali SQLi, XSS, LFI, SSTI, command injection, maupun open redirect.', true)),
       ];
     },
   };
@@ -1180,23 +1227,73 @@
   function viewReport(name, life) {
     const holder = el('div', { class: 'page' }, pageHead({ crumb: [el('a', { href: '#/reports' }, 'Laporan'), '›', el('span', {}, name)], title: 'Memuat…' }), el('div', { class: 'card' }, el('div', { class: 'skeleton' })));
     app.append(holder);
-    api(`/api/reports/${encodeURIComponent(name)}`).then((r) => {
+    const diffHost = el('div');
+    Promise.all([api(`/api/reports/${encodeURIComponent(name)}`), api('/api/reports').catch(() => ({ reports: [] }))]).then(([r, all]) => {
       if (!life.alive) return;
       const viewer = ResultsViewer({ route: life });
       state.viewer = viewer;
       viewer.update(r.results);
-      kids(holder, 
+      const others = (all.reports || []).filter((x) => x.files && x.files.json && x.files.json !== name);
+      kids(holder,
         pageHead({
           crumb: [el('a', { href: '#/reports' }, 'Laporan'), '›', el('span', {}, name)],
           title: el('span', { class: 'mono' }, r.target || name),
           sub: `Waktu scan: ${r.scan_time || '-'} · ${Object.keys(r.results.modules).length} modul`,
           actions: [fileLinks(r.files), btn('Scan ulang', { ico: 'refresh', onclick: () => { sessionStorage.setItem('ws.prefill', JSON.stringify({ target: r.target, modules: Object.keys(r.results.modules).map((k) => modByKey(k)?.id).filter(Boolean) })); location.hash = '#/new'; } })],
         }),
+        comparePanel(name, r, others, diffHost, life),
+        diffHost,
         viewer.node);
     }).catch((e) => {
       if (!life.alive) return;
       kids(holder, pageHead({ crumb: [el('a', { href: '#/reports' }, 'Laporan')], title: 'Laporan tidak bisa dibuka' }), notice('error', e.message));
     });
+  }
+
+  function comparePanel(name, current, others, diffHost, life) {
+    if (!others.length) return null;
+    // Prefer same-target baselines, newest first.
+    const sameTarget = others.filter((o) => o.target === current.target);
+    const list = (sameTarget.length ? sameTarget : others);
+    const sel = el('select', { 'aria-label': 'Pilih laporan pembanding' },
+      el('option', { value: '' }, 'Pilih baseline…'),
+      ...list.map((o) => el('option', { value: o.files.json }, `${o.target || o.base} · ${o.scan_time || o.base}`)));
+    const go = btn('Bandingkan', { kind: 'primary', size: 'sm', onclick: () => runDiff() });
+    async function runDiff() {
+      if (!sel.value) return;
+      kids(diffHost, el('div', { class: 'card' }, el('div', { class: 'skeleton' })));
+      try {
+        const res = await api(`/api/reports/${encodeURIComponent(name)}/diff?other=${encodeURIComponent(sel.value)}`);
+        if (life.alive) kids(diffHost, renderDiff(res));
+      } catch (e) {
+        if (life.alive) kids(diffHost, notice('error', e.message));
+      }
+    }
+    return el('div', { class: 'card' }, el('div', { class: 'toolbar' },
+      el('span', { class: 'field-label' }, 'Bandingkan dengan scan sebelumnya'), sel, go,
+      el('span', { class: 'muted small' }, 'Lihat temuan baru, yang sudah diperbaiki, dan yang memburuk.')));
+  }
+
+  function renderDiff(res) {
+    const d = res.diff, s = d.summary;
+    const groups = [
+      ['new', 'Baru', 'bad'], ['regressed', 'Memburuk', 'warn'],
+      ['fixed', 'Sudah diperbaiki', 'good'], ['unchanged', 'Tidak berubah', ''],
+    ];
+    const tbl = (items, showPrev) => dataTable(
+      ['Severity', 'Temuan', 'Modul', 'Lokasi'].concat(showPrev ? ['Sebelumnya'] : []),
+      items.map((f) => [sevBadge(f.severity), el('strong', {}, f.title), f.module, copyable(f.location)]
+        .concat(showPrev ? [sevBadge(f.previous_severity)] : [])), { filter: items.length > 6 });
+    return el('div', { class: 'card stack' },
+      el('div', { class: 'card-title' }, el('h3', {}, 'Hasil perbandingan'),
+        el('span', { class: 'muted small' }, `vs ${res.previous.scan_time || res.previous.name}`)),
+      el('div', { class: 'chips' },
+        el('span', { class: 'chip bad' }, `+${s.new} baru`),
+        el('span', { class: 'chip warn' }, `${s.regressed} memburuk`),
+        el('span', { class: 'chip good' }, `−${s.fixed} diperbaiki`),
+        el('span', { class: 'chip' }, `${s.unchanged} tetap`)),
+      ...groups.filter(([k]) => d[k].length).map(([k, label, tone]) =>
+        section(label, d[k].length, tbl(d[k], k === 'regressed'))));
   }
 
   // ================================================================== VIEW: templates

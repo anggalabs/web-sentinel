@@ -1,0 +1,30 @@
+{
+  "id": "actuator_heapdump",
+  "name": "Spring Boot Actuator Heap Dump Exposed",
+  "severity": "CRITICAL",
+  "category": "Information Disclosure",
+  "request": {
+    "method": "GET",
+    "path": "/actuator/heapdump"
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [
+        200
+      ]
+    },
+    {
+      "type": "header",
+      "header": "content-type",
+      "condition": "or",
+      "case_insensitive": true,
+      "words": [
+        "application/octet-stream",
+        "application/vnd"
+      ]
+    }
+  ],
+  "description": "Actuator heapdump endpoint exposes a full JVM memory dump (credentials, tokens, secrets)."
+}

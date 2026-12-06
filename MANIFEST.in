@@ -1,0 +1,3 @@
+include README.md LICENSE
+recursive-include templates *.json
+recursive-include webui/static *

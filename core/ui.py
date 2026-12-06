@@ -4,10 +4,27 @@ Requires zero third-party dependencies.
 """
 
 import sys
+import os
 import time
 import re
 
 ANSI_REGEX = re.compile(r'\x1b\[[0-9;]*m')
+
+
+def enable_unicode_output():
+    """Make stdout/stderr tolerate box-drawing & ANSI output on legacy consoles.
+
+    On Windows the default console/codepage (cp1252) raises UnicodeEncodeError on the
+    table glyphs used below, especially when output is piped to a file. Reconfiguring to
+    UTF-8 with errors='replace' keeps the tool from crashing anywhere."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 def visible_len(text):
     return len(ANSI_REGEX.sub('', str(text)))

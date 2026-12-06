@@ -10,6 +10,8 @@ import json
 import html
 from datetime import datetime
 
+from core.knowledge import enrich_finding
+
 ANSI_CLEANER = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -22,6 +24,12 @@ def strip_ansi(obj):
     if isinstance(obj, list):
         return [strip_ansi(elem) for elem in obj]
     return obj
+
+
+def _security_severity(sev: str) -> str:
+    """Map a severity band to a numeric GitHub security-severity (0-10)."""
+    return {"CRITICAL": "9.5", "HIGH": "8.0", "MEDIUM": "5.5", "LOW": "3.0", "INFO": "1.0"}.get(
+        str(sev or "INFO").upper(), "1.0")
 
 
 def esc(value) -> str:
@@ -113,16 +121,62 @@ class Reporter:
                     "detail": f"Exposes {sm.get('sources_count', 0)} original source paths",
                 })
 
+        fuzz = modules.get("Directory Fuzzer", {})
+        if isinstance(fuzz, dict):
+            for entry in fuzz.get("entries", []):
+                status = entry.get("status")
+                path = entry.get("path", "-")
+                # 200/redirect to a sensitive path is an exposure; 401/403 is informational.
+                if status in (401, 403):
+                    sev = "INFO"
+                    detail = f"Restricted (HTTP {status}) — path exists but requires auth."
+                else:
+                    sev = "MEDIUM"
+                    detail = f"Accessible sensitive path (HTTP {status})."
+                findings.append({
+                    "severity": sev,
+                    "module": "Directory Fuzzer",
+                    "title": f"Exposed Sensitive Path: {path}",
+                    "location": entry.get("url", path),
+                    "detail": detail,
+                })
+
+        subscan = modules.get("Subdomain Deep Scan", {})
+        if isinstance(subscan, dict):
+            for f in subscan.get("findings", []):
+                host = f.get("host", "")
+                findings.append({
+                    "severity": str(f.get("severity", "MEDIUM")).upper(),
+                    "module": "Subdomain Deep Scan",
+                    "title": f.get("name") or f.get("type") or "Finding",
+                    "location": f.get("url") or host or "-",
+                    "detail": (f"[{host}] " if host else "") + (f.get("evidence") or f.get("description") or "-"),
+                })
+
         intel = modules.get("Threat Intelligence & CVE Hunter", {})
         if isinstance(intel, dict):
-            for cve_entry in intel.get("cve_list", []):
-                findings.append({
-                    "severity": "HIGH",
-                    "module": "Threat Intelligence & CVE Hunter",
-                    "title": "Known CVE / Advisory",
-                    "location": intel.get("ip", self.target),
-                    "detail": cve_entry,
-                })
+            structured = intel.get("cve_findings")
+            if structured:  # richer entries carry real severity from OSV/Shodan
+                for cve in structured:
+                    findings.append({
+                        "severity": str(cve.get("severity", "MEDIUM")).upper(),
+                        "module": "Threat Intelligence & CVE Hunter",
+                        "title": f"Known CVE / Advisory: {cve.get('cve', '-')}",
+                        "location": cve.get("source") or intel.get("ip", self.target),
+                        "detail": cve.get("detail", "-"),
+                    })
+            else:
+                for cve_entry in intel.get("cve_list", []):
+                    findings.append({
+                        "severity": "MEDIUM",
+                        "module": "Threat Intelligence & CVE Hunter",
+                        "title": "Known CVE / Advisory",
+                        "location": intel.get("ip", self.target),
+                        "detail": cve_entry,
+                    })
+
+        for f in findings:
+            enrich_finding(f)
 
         sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
         findings.sort(key=lambda x: sev_order.get(x["severity"], 5))
@@ -176,12 +230,26 @@ class Reporter:
 
         if findings:
             md_lines.append("## Aggregated Findings")
-            md_lines.append("| Severity | Module | Finding | Location | Detail |")
-            md_lines.append("| :--- | :--- | :--- | :--- | :--- |")
+            md_lines.append("| Severity | Module | Finding | OWASP / CWE | Location | Detail |")
+            md_lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
             for f in findings:
+                ref = " / ".join(x for x in (f.get("owasp"), f.get("cwe")) if x) or "-"
                 md_lines.append(
-                    f"| **{f['severity']}** | {f['module']} | {f['title']} | `{f['location']}` | {f['detail']} |"
+                    f"| **{f['severity']}** | {f['module']} | {f['title']} | {ref} "
+                    f"| `{f['location']}` | {f['detail']} |"
                 )
+            md_lines.append("")
+            md_lines.append("### Remediation Guidance")
+            seen_remed = set()
+            for f in findings:
+                remed = f.get("remediation")
+                if not remed or remed in seen_remed:
+                    continue
+                seen_remed.add(remed)
+                ref = " / ".join(x for x in (f.get("owasp"), f.get("cwe")) if x)
+                md_lines.append(f"- **{f['title']}**{f' ({ref})' if ref else ''}: {remed}")
+                for link in f.get("references", []):
+                    md_lines.append(f"  - {link}")
             md_lines.append("")
 
         md_lines.extend(["---", ""])
@@ -221,19 +289,34 @@ class Reporter:
         sev_rows = []
         for f in findings:
             sev = f["severity"]
+            ref_bits = []
+            if f.get("owasp"):
+                ref_bits.append(f"<span class='ref'>{esc(f['owasp'])}</span>")
+            if f.get("cwe"):
+                ref_bits.append(f"<span class='ref'>{esc(f['cwe'])}</span>")
+            ref_html = "<br>".join(ref_bits) or "-"
+            remed = esc(f.get("remediation") or "-")
+            links = "".join(
+                f"<a href='{esc(u)}' target='_blank' rel='noopener noreferrer'>ref</a> "
+                for u in f.get("references", [])
+            )
+            detail_html = esc(f["detail"])
+            if f.get("remediation"):
+                detail_html += f"<div class='remed'><strong>Perbaikan:</strong> {remed} {links}</div>"
             sev_rows.append(
                 "<tr>"
                 f"<td><span class='badge sev-{esc(sev.lower())}'>{esc(sev)}</span></td>"
                 f"<td>{esc(f['module'])}</td>"
                 f"<td><strong>{esc(f['title'])}</strong></td>"
+                f"<td>{ref_html}</td>"
                 f"<td><code>{esc(f['location'])}</code></td>"
-                f"<td>{esc(f['detail'])}</td>"
+                f"<td>{detail_html}</td>"
                 "</tr>"
             )
 
         findings_html = (
             "<table><thead><tr><th>Severity</th><th>Module</th><th>Finding</th>"
-            "<th>Location</th><th>Detail</th></tr></thead>"
+            "<th>OWASP / CWE</th><th>Location</th><th>Detail &amp; Remediation</th></tr></thead>"
             f"<tbody>{''.join(sev_rows)}</tbody></table>"
             if sev_rows
             else "<p class='empty'>No security findings flagged across executed modules.</p>"
@@ -280,6 +363,9 @@ class Reporter:
   .module-card summary {{ cursor:pointer; font-weight:600; color:#38bdf8; }}
   pre {{ background:#0b1220; padding:12px; border-radius:6px; overflow-x:auto; white-space:pre-wrap; word-break:break-word; font-size:0.82rem; }}
   .empty {{ color:var(--muted); font-style:italic; }}
+  .ref {{ display:inline-block; font-size:0.72rem; background:#0b1220; color:#cbd5e1; padding:1px 6px; border-radius:4px; white-space:nowrap; }}
+  .remed {{ margin-top:6px; font-size:0.82rem; color:#cbd5e1; border-left:2px solid #334155; padding-left:8px; }}
+  .remed a {{ color:#7dd3fc; margin-right:4px; }}
   @media print {{
     body {{ background:#ffffff; color:#0f172a; padding:0; }}
     header, .card, table, .module-card {{ background:#ffffff; border-color:#cbd5e1; color:#0f172a; }}
@@ -311,4 +397,55 @@ class Reporter:
 """
         with open(filepath, "w", encoding="utf-8") as f:
             f.write(html_doc)
+        return filepath
+
+    def save_sarif(self, output_dir: str = "reports", filename_prefix: str = None) -> str:
+        """Write findings as SARIF 2.1.0 so GitHub code scanning / CI can ingest them."""
+        filepath = self._build_filepath(output_dir, "sarif", filename_prefix)
+        findings = self.extract_security_findings()
+        sarif_level = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning",
+                       "LOW": "note", "INFO": "note"}
+
+        rules = {}
+        results = []
+        for f in findings:
+            rule_id = (f.get("cwe") or f.get("module") or "finding").replace(" ", "-")
+            if rule_id not in rules:
+                rules[rule_id] = {
+                    "id": rule_id,
+                    "name": f.get("title", rule_id)[:120],
+                    "shortDescription": {"text": (f.get("owasp") or f.get("title") or rule_id)[:200]},
+                    "fullDescription": {"text": (f.get("remediation") or f.get("title") or "")[:1000]},
+                    "helpUri": (f.get("references") or [""])[0],
+                    "properties": {"security-severity": _security_severity(f.get("severity"))},
+                }
+            results.append({
+                "ruleId": rule_id,
+                "level": sarif_level.get(f.get("severity", "INFO"), "note"),
+                "message": {"text": f"{f.get('title', 'Finding')}: {f.get('detail', '')}".strip()},
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": f.get("location") or self.target}
+                    }
+                }],
+                "properties": {"severity": f.get("severity"), "module": f.get("module"),
+                               "owasp": f.get("owasp"), "cwe": f.get("cwe")},
+            })
+
+        sarif = {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {"driver": {
+                    "name": "Web-Sentinel",
+                    "informationUri": "https://github.com/anggalabs/web-sentinel",
+                    "version": "3.2.0",
+                    "rules": list(rules.values()),
+                }},
+                "results": results,
+                "properties": {"target": self.target, "scanTime": self.timestamp},
+            }],
+        }
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(sarif, f, indent=2)
         return filepath

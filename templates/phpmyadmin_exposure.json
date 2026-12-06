@@ -1,0 +1,30 @@
+{
+  "id": "phpmyadmin_exposure",
+  "name": "Exposed phpMyAdmin Panel",
+  "severity": "MEDIUM",
+  "category": "Misconfiguration",
+  "request": {
+    "method": "GET",
+    "path": "/phpmyadmin/",
+    "follow_redirects": true
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [
+        200
+      ]
+    },
+    {
+      "type": "word",
+      "condition": "or",
+      "words": [
+        "phpMyAdmin",
+        "pma_username",
+        "pmahomme"
+      ]
+    }
+  ],
+  "description": "phpMyAdmin database admin interface is publicly reachable."
+}

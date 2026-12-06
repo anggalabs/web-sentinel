@@ -1,0 +1,29 @@
+{
+  "id": "grafana_exposure",
+  "name": "Exposed Grafana Login",
+  "severity": "MEDIUM",
+  "category": "Misconfiguration",
+  "request": {
+    "method": "GET",
+    "path": "/login"
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [
+        200
+      ]
+    },
+    {
+      "type": "word",
+      "condition": "or",
+      "words": [
+        "grafana-app",
+        "Grafana Labs",
+        "grafanaBootData"
+      ]
+    }
+  ],
+  "description": "Grafana login exposed; check for default creds (admin/admin) and CVE-2021-43798 path traversal."
+}

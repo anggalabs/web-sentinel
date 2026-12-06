@@ -1,0 +1,28 @@
+{
+  "id": "ssh_private_key",
+  "name": "Exposed SSH Private Key",
+  "severity": "CRITICAL",
+  "category": "Information Disclosure",
+  "request": {
+    "method": "GET",
+    "path": "/.ssh/id_rsa"
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [
+        200
+      ]
+    },
+    {
+      "type": "word",
+      "words": [
+        "BEGIN RSA PRIVATE KEY",
+        "BEGIN OPENSSH PRIVATE KEY",
+        "BEGIN PRIVATE KEY"
+      ]
+    }
+  ],
+  "description": "A private SSH key is downloadable from the web root."
+}

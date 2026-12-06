@@ -1,0 +1,28 @@
+{
+  "id": "prometheus_metrics",
+  "name": "Exposed Prometheus Metrics",
+  "severity": "LOW",
+  "category": "Information Disclosure",
+  "request": {
+    "method": "GET",
+    "path": "/metrics"
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [
+        200
+      ]
+    },
+    {
+      "type": "word",
+      "condition": "and",
+      "words": [
+        "# HELP",
+        "# TYPE"
+      ]
+    }
+  ],
+  "description": "Prometheus-style metrics endpoint exposed; may leak internal hostnames and app internals."
+}

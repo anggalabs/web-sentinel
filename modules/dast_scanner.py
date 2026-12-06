@@ -9,6 +9,7 @@ using non-destructive canary reflection and error anomaly checks:
 """
 
 import re
+import time
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 from core.config import DEFAULT_TIMEOUT
@@ -30,6 +31,49 @@ REDIRECT_CANARY = "https://ws-redirect-check.example"
 
 LFI_PARAM_HINTS = ("file", "path", "page", "doc", "view", "include", "template", "dir", "load")
 REDIRECT_PARAM_HINTS = ("url", "redirect", "next", "return", "dest", "goto", "continue", "redir", "target")
+
+# --- Blind / inference payloads ---------------------------------------------------------
+# Delay (seconds) a time-based payload asks the backend to sleep. Kept small to stay
+# non-destructive; detection re-confirms before reporting to avoid false positives from
+# network jitter.
+SLEEP_SECONDS = 5
+
+# Time-based SQLi, one payload per common engine. {s} is the sleep duration.
+SQLI_TIME_PAYLOADS = [
+    "1' AND SLEEP({s})-- -",                      # MySQL
+    "1' AND (SELECT 1 FROM PG_SLEEP({s}))-- -",    # PostgreSQL
+    "1'; WAITFOR DELAY '0:0:{s}'-- -",             # MSSQL
+    "1 AND SLEEP({s})",                            # MySQL numeric
+]
+
+# Boolean-based blind SQLi: a TRUE pair and a FALSE pair should produce clearly different
+# responses when the parameter reaches a SQL query.
+SQLI_BOOL_TRUE = "1' AND '1'='1"
+SQLI_BOOL_FALSE = "1' AND '1'='2"
+
+# SSTI: distinct arithmetic so a coincidental "49" in the page cannot cause a false hit.
+SSTI_PROBES = [
+    ("{{71*71}}", "5041"),      # Jinja2 / Twig
+    ("${72*72}", "5184"),       # FreeMarker / JSP EL
+    ("#{73*73}", "5329"),       # Ruby / some EL
+    ("{73*73}", "5329"),
+]
+
+# Time-based OS command injection (sleep only — no data access or state change).
+CMDI_TIME_PAYLOADS = [
+    "; sleep {s}",
+    "| sleep {s}",
+    "`sleep {s}`",
+    "$(sleep {s})",
+    "& ping -n {s} 127.0.0.1",   # Windows fallback (~1s per count)
+]
+
+
+def _timed_send(session, vector, payload, follow_redirects=True):
+    """Send a vector payload and return (resp, elapsed_seconds, desc)."""
+    start = time.monotonic()
+    resp, desc = _send_vector(session, vector, payload, follow_redirects=follow_redirects)
+    return resp, time.monotonic() - start, desc
 
 
 def inject_param(target_url: str, param_name: str, payload: str) -> str:
@@ -146,11 +190,129 @@ def test_vector_open_redirect(session: PersistentSession, vector: dict):
     return None
 
 
+def test_vector_sqli_time(session: PersistentSession, vector: dict):
+    """Time-based blind SQLi: payload delays the response, confirmed by a re-test.
+
+    A single slow response can be jitter, so we only report when BOTH the initial injection
+    and a confirmation injection are slow while a benign request stays fast."""
+    try:
+        base_resp, base_time, _ = _timed_send(session, vector, "1")
+        if base_time > SLEEP_SECONDS * 0.6:
+            return None  # baseline already slow → timing signal unreliable
+        threshold = max(base_time + SLEEP_SECONDS * 0.6, SLEEP_SECONDS * 0.6)
+
+        for tpl in SQLI_TIME_PAYLOADS:
+            payload = tpl.format(s=SLEEP_SECONDS)
+            _, elapsed, desc = _timed_send(session, vector, payload)
+            if elapsed < threshold:
+                continue
+            # Confirmation: repeat once; a real injection delays consistently.
+            _, confirm, _ = _timed_send(session, vector, payload)
+            if confirm >= threshold:
+                return {
+                    "vulnerable": True,
+                    "type": "SQL Injection (Blind Time-Based)",
+                    "severity": "CRITICAL",
+                    "method": vector["method"],
+                    "param": vector["param"],
+                    "evidence": f"Response delayed ~{elapsed:.1f}s/{confirm:.1f}s vs baseline {base_time:.1f}s",
+                    "url": desc,
+                    "confidence": "confirmed",
+                }
+    except Exception:
+        pass
+    return None
+
+
+def test_vector_sqli_boolean(session: PersistentSession, vector: dict):
+    """Boolean-based blind SQLi: TRUE vs FALSE conditions yield materially different pages."""
+    try:
+        true_resp, _ = _send_vector(session, vector, SQLI_BOOL_TRUE)
+        false_resp, _ = _send_vector(session, vector, SQLI_BOOL_FALSE)
+        if true_resp["status"] >= 500 or false_resp["status"] >= 500:
+            return None
+        len_true, len_false = len(true_resp["body"]), len(false_resp["body"])
+        larger = max(len_true, len_false) or 1
+        diff_ratio = abs(len_true - len_false) / larger
+        status_differs = true_resp["status"] != false_resp["status"]
+        # TRUE should resemble a normal page; FALSE should differ noticeably.
+        if (status_differs or diff_ratio >= 0.30) and true_resp["status"] < 400:
+            # Confirm the difference is condition-driven, not random, by repeating FALSE.
+            false2, _ = _send_vector(session, vector, SQLI_BOOL_FALSE)
+            if abs(len(false2["body"]) - len_false) / (max(len_false, 1)) <= 0.1:
+                return {
+                    "vulnerable": True,
+                    "type": "SQL Injection (Blind Boolean-Based)",
+                    "severity": "HIGH",
+                    "method": vector["method"],
+                    "param": vector["param"],
+                    "evidence": f"TRUE/FALSE responses differ (status {true_resp['status']}/{false_resp['status']}, "
+                                f"len {len_true}/{len_false})",
+                    "url": inject_param(vector['url'], vector['param'], SQLI_BOOL_TRUE) if vector['method'] == 'GET' else vector['url'],
+                    "confidence": "likely",
+                }
+    except Exception:
+        pass
+    return None
+
+
+def test_vector_ssti(session: PersistentSession, vector: dict):
+    """Server-Side Template Injection: arithmetic payload evaluates server-side."""
+    try:
+        for payload, expected in SSTI_PROBES:
+            resp, desc = _send_vector(session, vector, payload)
+            if expected in resp["body"] and payload not in resp["body"]:
+                # The literal payload is gone but its evaluated result is present → executed.
+                return {
+                    "vulnerable": True,
+                    "type": "Server-Side Template Injection (SSTI)",
+                    "severity": "CRITICAL",
+                    "method": vector["method"],
+                    "param": vector["param"],
+                    "evidence": f"Template expression '{payload}' evaluated to '{expected}' in response",
+                    "url": desc,
+                    "confidence": "confirmed",
+                }
+    except Exception:
+        pass
+    return None
+
+
+def test_vector_cmd_injection(session: PersistentSession, vector: dict):
+    """Time-based OS command injection (sleep only, non-destructive, re-confirmed)."""
+    try:
+        _, base_time, _ = _timed_send(session, vector, "1")
+        if base_time > SLEEP_SECONDS * 0.6:
+            return None
+        threshold = max(base_time + SLEEP_SECONDS * 0.6, SLEEP_SECONDS * 0.6)
+        for tpl in CMDI_TIME_PAYLOADS:
+            payload = tpl.format(s=SLEEP_SECONDS)
+            _, elapsed, desc = _timed_send(session, vector, payload)
+            if elapsed < threshold:
+                continue
+            _, confirm, _ = _timed_send(session, vector, payload)
+            if confirm >= threshold:
+                return {
+                    "vulnerable": True,
+                    "type": "OS Command Injection (Time-Based)",
+                    "severity": "CRITICAL",
+                    "method": vector["method"],
+                    "param": vector["param"],
+                    "evidence": f"Command delay ~{elapsed:.1f}s/{confirm:.1f}s vs baseline {base_time:.1f}s",
+                    "url": desc,
+                    "confidence": "confirmed",
+                }
+    except Exception:
+        pass
+    return None
+
+
 def _build_audit_vectors(
     target_url: str,
     discovered_params: list = None,
     discovered_endpoints: list = None,
     discovered_forms: list = None,
+    extra_urls: list = None,
 ) -> list:
     """Build deduplicated list of (method, url, param, sibling_fields) audit vectors."""
     vectors = []
@@ -168,8 +330,8 @@ def _build_audit_vectors(
                 "sibling_fields": siblings or {},
             })
 
-    # 1. Real parameterized endpoints discovered by crawler
-    for ep in (discovered_endpoints or [])[:20]:
+    # 1. Real parameterized endpoints discovered by crawler (+ historical URLs from Wayback)
+    for ep in list(discovered_endpoints or [])[:20] + list(extra_urls or [])[:40]:
         qs = parse_qs(urlparse(ep).query, keep_blank_values=True)
         for param in qs:
             add_vector("GET", ep, param)
@@ -198,39 +360,74 @@ def _build_audit_vectors(
     return vectors
 
 
+# Fast, single-request-ish checks run on every vector.
+FAST_CHECKS = (
+    test_vector_sqli, test_vector_xss, test_vector_lfi, test_vector_open_redirect,
+    test_vector_sqli_boolean, test_vector_ssti,
+)
+# Time-based checks are slow (each sleeps the backend) and re-confirm, so they run only
+# on a capped number of distinct vectors unless disabled.
+BLIND_CHECKS = (test_vector_sqli_time, test_vector_cmd_injection)
+
+
 def run_dast_audit(
     target_url: str,
     discovered_params: list = None,
     discovered_endpoints: list = None,
     discovered_forms: list = None,
+    extra_urls: list = None,
     proxy: str = None,
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
+    enable_blind: bool = True,
+    blind_vector_limit: int = 12,
 ):
-    """Main runner for DAST active vulnerability audit across discovered endpoints & forms."""
+    """Main runner for DAST active vulnerability audit across discovered endpoints & forms.
+
+    Fast checks (error-based SQLi, XSS, LFI, open redirect, boolean SQLi, SSTI) run on all
+    vectors. Blind time-based checks (SQLi/command injection) are slower and re-confirm, so
+    they run on at most `blind_vector_limit` distinct vectors and can be turned off."""
     target_url = normalize_url(target_url)
     print_info(f"Initiating Active DAST Injection Audit on: {Colors.BOLD}{target_url}{Colors.RESET}")
 
-    vectors = _build_audit_vectors(target_url, discovered_params, discovered_endpoints, discovered_forms)
-    print_info(
-        f"Testing {len(vectors)} parameter vectors (endpoints + forms) across SQLi, XSS, LFI, and Open Redirect..."
-    )
+    vectors = _build_audit_vectors(target_url, discovered_params, discovered_endpoints,
+                                   discovered_forms, extra_urls)
+    types_label = "SQLi (error/boolean/time), XSS, LFI, Open Redirect, SSTI, Command Injection"
+    print_info(f"Testing {len(vectors)} parameter vectors across {types_label}...")
 
     findings = []
+    found_keys = set()  # (type, method, param) dedup so one param isn't reported twice
 
-    checks = (test_vector_sqli, test_vector_xss, test_vector_lfi, test_vector_open_redirect)
-    with managed_session(session, timeout=timeout, proxy_url=proxy) as sess:
+    def record(res):
+        key = (res["type"], res["method"], res["param"])
+        if key in found_keys:
+            return
+        found_keys.add(key)
+        findings.append(res)
+        sev = res["severity"]
+        msg = f"[{sev}] {res['type']} ({res['method']} param '{res['param']}') -> {res['url']}"
+        (print_danger if sev == "CRITICAL" else print_warning)(msg)
+
+    # Need timing isolation for blind checks → no artificial request delay skew; the
+    # session's own rate-limit still applies.
+    blind_budget = blind_vector_limit if enable_blind else 0
+    blind_seen_params = set()
+
+    with managed_session(session, timeout=max(timeout, SLEEP_SECONDS + 3), proxy_url=proxy) as sess:
         for vector in vectors:
-            for check_fn in checks:
+            for check_fn in FAST_CHECKS:
                 res = check_fn(sess, vector)
                 if res:
-                    findings.append(res)
-                    sev = res["severity"]
-                    msg = f"[{sev}] {res['type']} ({res['method']} param '{res['param']}') -> {res['url']}"
-                    if sev == "CRITICAL":
-                        print_danger(msg)
-                    else:
-                        print_warning(msg)
+                    record(res)
+
+            # Run blind checks on a bounded set of distinct params to keep runtime sane.
+            if blind_budget > 0 and vector["param"] not in blind_seen_params:
+                blind_seen_params.add(vector["param"])
+                blind_budget -= 1
+                for check_fn in BLIND_CHECKS:
+                    res = check_fn(sess, vector)
+                    if res:
+                        record(res)
 
     sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
     findings.sort(key=lambda x: sev_order.get(x["severity"], 4))
@@ -241,10 +438,11 @@ def run_dast_audit(
         rows = [[f["severity"], f["method"], f["type"], f["param"], f["evidence"][:42]] for f in findings]
         print_table(["Severity", "Method", "Vulnerability Type", "Parameter", "Evidence"], rows)
     else:
-        print_success("No direct reflection, redirect, traversal, or SQL error anomalies observed.")
+        print_success("No direct reflection, redirect, traversal, SQL/template/command anomalies observed.")
 
     return {
         "vectors_tested": len(vectors),
+        "blind_tested": len(blind_seen_params),
         "parameters_tested": sorted({v["param"] for v in vectors}),
         "total_vulnerabilities": len(findings),
         "findings": findings,

@@ -42,7 +42,7 @@ UI_VERSION = "1.0.0"
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 TEMPLATES_DIR = os.path.join(ROOT_DIR, "templates")
 
-SAFE_REPORT_NAME = re.compile(r"^[A-Za-z0-9._\-]+\.(json|md|html)$")
+SAFE_REPORT_NAME = re.compile(r"^[A-Za-z0-9._\-]+\.(json|md|html|sarif)$")
 SAFE_STATIC_NAME = re.compile(r"^[A-Za-z0-9._\-]+\.(html|css|js|svg)$")
 TARGET_REGEX = re.compile(r"^(https?://)?[A-Za-z0-9.\-_\[\]:]+(/\S*)?$")
 
@@ -56,6 +56,7 @@ REPORT_TYPES = {
     ".json": "application/json; charset=utf-8",
     ".md": "text/markdown; charset=utf-8",
     ".html": "text/html; charset=utf-8",
+    ".sarif": "application/json; charset=utf-8",
 }
 
 APP_CSP = (
@@ -82,9 +83,10 @@ MODULES = [
     {"id": "7", "key": "Template Vulnerability Audit", "name": "Critical/High Template Scanner", "short": "Templates",
      "kind": "active", "desc": "Rule JSON: .env, .git, actuator, GraphQL, Firebase, dll."},
     {"id": "8", "key": "Threat Intelligence & CVE Hunter", "name": "Threat Intel & CVE Hunter", "short": "Threat Intel",
-     "kind": "passive", "desc": "Shodan InternetDB + OSV.dev dari versi paket terdeteksi.", "depends": ["3"]},
+     "kind": "passive", "desc": "Shodan InternetDB + OSV.dev (severity dari skor CVSS asli).", "depends": ["3"]},
     {"id": "9", "key": "DAST Injection Audit", "name": "Active DAST Injection", "short": "DAST",
-     "kind": "intrusive", "desc": "SQLi, XSS canary, LFI & open redirect pada form/parameter.", "depends": ["4"]},
+     "kind": "intrusive", "desc": "SQLi (error/boolean/time), XSS, LFI, open redirect, SSTI & command injection.",
+     "depends": ["4"]},
 ]
 MODULE_IDS = [m["id"] for m in MODULES]
 MODULE_BY_ID = {m["id"]: m for m in MODULES}
@@ -98,7 +100,7 @@ PRESETS = [
      "desc": "Seluruh modul 1-9 dengan korelasi hasil antar modul."},
 ]
 
-REPORT_FORMATS = ("all", "json", "html", "md", "none")
+REPORT_FORMATS = ("all", "json", "html", "md", "sarif", "none")
 FINAL_STATES = ("done", "cancelled", "error")
 
 
@@ -243,6 +245,9 @@ class ScanJob:
                 "format": self.options.get("format"),
                 "proxy": self.options.get("proxy"),
                 "wordlist": self.options.get("wordlist"),
+                "exclude": list(self.options.get("exclude") or []),
+                "blind": not self.options.get("no_blind"),
+                "max_sub_scan": self.options.get("max_sub_scan", 5),
                 "auth_headers": len(self.options.get("headers") or []) + (1 if self.options.get("cookie") else 0),
             },
         }
@@ -348,6 +353,9 @@ class JobManager:
                 delay=opts["delay"],
                 output_dir=self.output_dir,
                 report_format=opts["format"],
+                exclude=list(opts.get("exclude") or []),
+                enable_blind=not opts.get("no_blind"),
+                max_sub_scan=opts.get("max_sub_scan", 5),
             )
             print_info(f"Web-Sentinel UI: scan dimulai untuk {Colors.BOLD}{url}{Colors.RESET} "
                        f"(modul {', '.join(job.modules)})")
@@ -364,6 +372,15 @@ class JobManager:
                     print_warning(f"Modul {mid} gagal: {type(exc).__name__}: {exc}")
                     print(traceback.format_exc(limit=4))
                 job.completed.append(mid)
+                job.snapshot_results(ctx.reporter)
+
+            # Deep-scan live subdomains if module 1 ran and found any.
+            if not job.cancel_event.is_set() and "1" in job.completed and ctx.discovered_subdomains:
+                job.current = "subscan"
+                try:
+                    sentinel.deep_scan_subdomains(ctx)
+                except Exception as exc:
+                    print_warning(f"Subdomain deep scan gagal: {type(exc).__name__}: {exc}")
                 job.snapshot_results(ctx.reporter)
 
             job.current = None
@@ -455,6 +472,22 @@ def parse_scan_request(payload: dict):
     if wordlist:
         wordlist = os.path.expanduser(wordlist)
 
+    exclude_raw = payload.get("exclude") or []
+    if isinstance(exclude_raw, str):
+        exclude_raw = exclude_raw.splitlines()
+    exclude = []
+    for pat in exclude_raw:
+        pat = str(pat).strip()
+        if pat and "\n" not in pat and "\r" not in pat:
+            exclude.append(pat)
+
+    no_blind = bool(payload.get("no_blind"))
+    try:
+        max_sub_scan = int(payload.get("max_sub_scan", 5))
+    except (TypeError, ValueError):
+        max_sub_scan = 5
+    max_sub_scan = max(0, min(max_sub_scan, 25))
+
     if not payload.get("authorized"):
         raise ValueError("Konfirmasi bahwa kamu memiliki izin untuk menguji target ini.")
 
@@ -467,6 +500,9 @@ def parse_scan_request(payload: dict):
         "headers": clean_headers,
         "cookie": cookie,
         "wordlist": wordlist,
+        "exclude": exclude,
+        "no_blind": no_blind,
+        "max_sub_scan": max_sub_scan,
     }
     return target, modules, options
 
@@ -540,10 +576,11 @@ class ReportStore:
         items.sort(key=lambda x: x["mtime"], reverse=True)
         return items
 
-    def detail(self, name: str):
+    def _findings_for(self, name: str):
+        """Return (data, findings) for a .json report, or (None, None)."""
         path = self.safe_path(name)
         if not path or not name.endswith(".json"):
-            return None
+            return None, None
         data = self._load(path)
         reporter = Reporter(target=data.get("target", "-"))
         reporter.report_data = {
@@ -551,10 +588,16 @@ class ReportStore:
             "scan_time": data.get("scan_time"),
             "modules": data.get("modules") or {},
         }
-        findings = reporter.extract_security_findings()
+        return data, reporter.extract_security_findings()
+
+    def detail(self, name: str):
+        data, findings = self._findings_for(name)
+        if data is None:
+            return None
+        reporter = Reporter(target=data.get("target", "-"))
         base = name[:-5]
         files = {}
-        for ext in ("json", "md", "html"):
+        for ext in ("json", "md", "html", "sarif"):
             if self.safe_path(f"{base}.{ext}"):
                 files[ext] = f"{base}.{ext}"
         return {
@@ -563,10 +606,25 @@ class ReportStore:
             "scan_time": data.get("scan_time"),
             "files": files,
             "results": {
-                "modules": reporter.report_data["modules"],
+                "modules": data.get("modules") or {},
                 "findings": findings,
                 "counts": reporter.summarize_severities(findings),
             },
+        }
+
+    def diff(self, name: str, other: str):
+        """Compare two .json reports and return their findings delta."""
+        from core.diff import diff_findings
+        base_data, base_findings = self._findings_for(name)
+        other_data, other_findings = self._findings_for(other)
+        if base_data is None or other_data is None:
+            return None
+        # `name` is the newer/current report, `other` is the baseline being compared against.
+        delta = diff_findings(other_findings, base_findings)
+        return {
+            "current": {"name": name, "target": base_data.get("target"), "scan_time": base_data.get("scan_time")},
+            "previous": {"name": other, "target": other_data.get("target"), "scan_time": other_data.get("scan_time")},
+            "diff": delta,
         }
 
 
@@ -685,7 +743,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "presets": PRESETS,
                     "formats": list(REPORT_FORMATS),
                     "defaults": {"threads": DEFAULT_THREADS, "timeout": DEFAULT_TIMEOUT,
-                                 "delay": DEFAULT_DELAY, "format": "all"},
+                                 "delay": DEFAULT_DELAY, "format": "all", "max_sub_scan": 5,
+                                 "blind": True},
                     "reports_dir": self.server.reports.output_dir,
                 })
             if path == "/api/status":
@@ -703,6 +762,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if path == "/api/reports":
                 return self._json(200, {"reports": self.server.reports.list(),
                                         "dir": self.server.reports.output_dir})
+            m = re.match(r"^/api/reports/([^/]+)/diff$", path)
+            if m:
+                other = qs.get("other", [""])[0]
+                if not other:
+                    return self._error(400, "Parameter 'other' (laporan pembanding) wajib diisi.")
+                result = self.server.reports.diff(unquote(m.group(1)), unquote(other))
+                if not result:
+                    return self._error(404, "Salah satu laporan tidak ditemukan atau bukan .json.")
+                return self._json(200, result)
             m = re.match(r"^/api/reports/([^/]+)$", path)
             if m:
                 detail = self.server.reports.detail(unquote(m.group(1)))

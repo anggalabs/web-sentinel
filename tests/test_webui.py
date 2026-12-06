@@ -149,7 +149,8 @@ class WebDashboardTests(unittest.TestCase):
         self.assertNotIn("results", again)
         self.assertEqual(again["log"]["lines"], [])
 
-        self.assertEqual(len(job["saved_files"]), 3)
+        self.assertEqual(len(job["saved_files"]), 4)  # md, json, html, sarif
+        self.assertTrue(any(n.endswith(".sarif") for n in job["saved_files"]))
         json_name = next(n for n in job["saved_files"] if n.endswith(".json"))
         html_name = next(n for n in job["saved_files"] if n.endswith(".html"))
 
@@ -178,6 +179,44 @@ class WebDashboardTests(unittest.TestCase):
         self.assertEqual(job["status"], "cancelled")
         self.assertLess(len(job["completed"]), 6)
         self.assertEqual(job["saved_files"], [])
+
+    def test_report_diff_endpoint(self):
+        # Write two crafted JSON reports and compare them via the diff endpoint.
+        def write_report(fname, findings):
+            payload = {
+                "target": "diff.example", "scan_time": "2026-01-01 00:00:00",
+                "modules": {"DAST Injection Audit": {"findings": findings}},
+                "summary": {"aggregated_findings": findings},
+            }
+            with open(os.path.join(self.tmpdir.name, fname), "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+
+        write_report("report_prev.json", [
+            {"type": "Reflected Cross-Site Scripting (XSS)", "severity": "HIGH",
+             "url": "http://diff.example/a", "param": "q", "method": "GET", "evidence": "x"},
+        ])
+        write_report("report_curr.json", [
+            {"type": "SQL Injection (Error-Based)", "severity": "CRITICAL",
+             "url": "http://diff.example/b", "param": "id", "method": "GET", "evidence": "y"},
+        ])
+        status, data = self.get_json("/api/reports/report_curr.json/diff?other=report_prev.json")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["diff"]["summary"]["new"], 1)    # SQLi is new
+        self.assertEqual(data["diff"]["summary"]["fixed"], 1)  # XSS is gone
+
+        resp, _ = self.request("GET", "/api/reports/report_curr.json/diff")
+        self.assertEqual(resp.status, 400)  # missing 'other'
+
+    def test_sarif_download(self):
+        body = self.scan_body(["3", "7"], format="sarif")
+        resp, raw = self.request("POST", "/api/jobs", body=body)
+        self.assertEqual(resp.status, 201, raw)
+        job = self.wait_for(json.loads(raw)["id"])
+        self.assertEqual(job["status"], "done")
+        sarif_name = next(n for n in job["saved_files"] if n.endswith(".sarif"))
+        resp, raw = self.request("GET", f"/reports/{sarif_name}")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(raw)["version"], "2.1.0")
 
 
 if __name__ == "__main__":

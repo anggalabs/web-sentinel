@@ -73,10 +73,11 @@ def resolve_subdomain(subdomain: str):
         return None
 
 
-def run_subdomain_scanner(domain: str, wordlist=None, threads: int = 15):
+def run_subdomain_scanner(domain: str, wordlist=None, threads: int = 15, passive_sources: bool = True):
     """
     Main runner for subdomain enumeration.
-    Combines passive CT logs, wildcard DNS filtering, and multi-threaded DNS brute-force.
+    Combines passive CT logs, extra OSINT sources (Wayback/OTX/HackerTarget/RapidDNS),
+    wildcard DNS filtering, and multi-threaded DNS brute-force.
     """
     print_info(f"Starting Subdomain Discovery for: {Colors.BOLD}{domain}{Colors.RESET}")
 
@@ -91,6 +92,21 @@ def run_subdomain_scanner(domain: str, wordlist=None, threads: int = 15):
         print_success(f"Discovered {len(found_passive)} subdomains from CT logs.")
     else:
         print_info("No subdomains found in CT logs or query skipped.")
+
+    historical_urls = []
+    if passive_sources:
+        try:
+            from modules.osint_sources import gather_passive
+            extra = gather_passive(domain)
+            new_subs = extra["subdomains"] - found_passive
+            if new_subs:
+                print_success(f"Discovered {len(new_subs)} additional subdomains from OSINT sources.")
+            found_passive |= extra["subdomains"]
+            historical_urls = extra["urls"]
+            if historical_urls:
+                print_success(f"Collected {len(historical_urls)} historical URLs from Wayback (for DAST).")
+        except Exception as e:
+            print_warning(f"Passive OSINT sources skipped: {e}")
 
     candidate_set = set(found_passive)
     if isinstance(wordlist, str):
@@ -124,4 +140,6 @@ def run_subdomain_scanner(domain: str, wordlist=None, threads: int = 15):
         "wildcard_ips": sorted(wildcard_ips),
         "total_active": len(active_results),
         "subdomains": [f"{sub} ({ip})" for sub, ip in active_results],
+        "active_hosts": [sub for sub, ip in active_results],
+        "historical_urls": historical_urls,
     }

@@ -319,12 +319,16 @@ class WebSentinelTestSuite(unittest.TestCase):
                 "--format",
                 "all",
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            # Decode child output as UTF-8: Web-Sentinel forces UTF-8 stdout (box glyphs,
+            # emoji), which a cp1252 default would fail to decode on Windows.
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=60)
+            self.assertEqual(proc.returncode, 0, msg=(proc.stderr or "") + (proc.stdout or ""))
             files = os.listdir(tmpdir)
             self.assertTrue(any(f.endswith(".md") for f in files))
             self.assertTrue(any(f.endswith(".json") for f in files))
             self.assertTrue(any(f.endswith(".html") for f in files))
+            self.assertTrue(any(f.endswith(".sarif") for f in files))
 
 
 if __name__ == "__main__":

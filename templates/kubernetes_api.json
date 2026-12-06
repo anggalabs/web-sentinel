@@ -1,0 +1,45 @@
+{
+  "id": "kubernetes_api",
+  "name": "Exposed Kubernetes API Server",
+  "severity": "HIGH",
+  "category": "DevOps & Infrastructure",
+  "request": {
+    "method": "GET",
+    "path": "/version"
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [
+        200
+      ]
+    },
+    {
+      "type": "word",
+      "condition": "and",
+      "words": [
+        "\"gitVersion\"",
+        "\"platform\""
+      ]
+    },
+    {
+      "type": "word",
+      "words": [
+        "kubernetes",
+        "k8s"
+      ]
+    }
+  ],
+  "extractors": [
+    {
+      "part": "body",
+      "regex": [
+        "\"gitVersion\"\\s*:\\s*\"([^\"]+)\""
+      ],
+      "group": 1,
+      "name": "k8s_version"
+    }
+  ],
+  "description": "Kubernetes API server responds to unauthenticated /version requests."
+}

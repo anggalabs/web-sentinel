@@ -330,6 +330,13 @@ table.data td code, .code-inline {
   font-size: 12px; color: #7dd3fc; background: var(--bg); padding: 1px 6px; border-radius: 4px; word-break: break-all;
 }
 
+.ref-wrap { display: inline-flex; flex-direction: column; gap: 3px; }
+.ref-tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--border); color: var(--text-2); white-space: nowrap; }
+a.ref-tag:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
+.remed-box { margin-top: 6px; }
+.remed-box summary { cursor: pointer; font-size: 12px; color: var(--accent); }
+.remed-box .remed-body { margin-top: 5px; padding-left: 8px; border-left: 2px solid var(--border-strong); color: var(--text-2); font-size: 12.5px; display: flex; flex-direction: column; gap: 3px; }
+
 .copyable { display: inline-flex; align-items: flex-start; gap: 6px; max-width: 100%; }
 .copy-btn {
   flex: none; opacity: 0; background: none; border: 0; padding: 0 2px; cursor: pointer; color: var(--muted); font-size: 12px;

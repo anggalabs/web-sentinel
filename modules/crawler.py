@@ -123,16 +123,30 @@ def _inspect_external_scripts(
     return exposed_sourcemaps
 
 
+def _is_excluded(url: str, exclude: list) -> bool:
+    """True if url path/URL matches any --exclude glob (keeps crawler out of logout etc.)."""
+    if not exclude:
+        return False
+    import fnmatch
+    path = urlparse(url).path or "/"
+    for pat in exclude:
+        if fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(url, pat) or pat.strip("/*") in path:
+            return True
+    return False
+
+
 def run_web_crawler(
     target_url: str,
     max_pages: int = 30,
     proxy: str = None,
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
+    exclude: list = None,
 ):
     """
     Crawl internal pages starting from target_url, follow initial redirects,
     inspect external JS files and SourceMaps, and extract endpoints, forms, and parameters.
+    Links matching any `exclude` glob (e.g. /logout, /admin/delete*) are never requested.
     """
     target_url = normalize_url(target_url)
     target_domain = urlparse(target_url).hostname
@@ -152,6 +166,8 @@ def run_web_crawler(
     with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=True) as sess:
         while queue and len(visited) < max_pages:
             current_url = queue.pop(0)
+            if _is_excluded(current_url, exclude):
+                continue
             if current_url in visited:
                 continue
             visited.add(current_url)
@@ -197,6 +213,8 @@ def run_web_crawler(
                     if not is_same_domain(link_clean, target_domain):
                         continue
                     if link_clean.lower().split("?")[0].endswith(STATIC_EXTENSIONS):
+                        continue
+                    if _is_excluded(link_clean, exclude):
                         continue
 
                     discovered_endpoints.add(link_clean)

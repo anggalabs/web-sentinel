@@ -8,6 +8,7 @@ Rate-Limit Delay, Web Spidering, Active DAST Audit, and HTML/MD/JSON Reporting.
 
 import os
 import sys
+import fnmatch
 import argparse
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
@@ -18,8 +19,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from core.config import DEFAULT_TIMEOUT, DEFAULT_THREADS, DEFAULT_DELAY
 from core.http_client import PersistentSession, normalize_url, parse_cli_headers
 from core.reporter import Reporter
+from core.notify import Notifier
 from core.ui import (
     banner,
+    enable_unicode_output,
     print_header,
     print_info,
     print_success,
@@ -61,11 +64,16 @@ class ScanContext:
     delay: float = DEFAULT_DELAY
     output_dir: str = "reports"
     report_format: str = "all"
+    exclude: list = field(default_factory=list)
+    enable_blind: bool = True
+    max_sub_scan: int = 5
     detected_tech: list = field(default_factory=list)
     detected_packages: dict = field(default_factory=dict)
     discovered_params: list = field(default_factory=list)
     discovered_endpoints: list = field(default_factory=list)
     discovered_forms: list = field(default_factory=list)
+    discovered_subdomains: list = field(default_factory=list)
+    historical_urls: list = field(default_factory=list)
 
     def build_session(self, follow_redirects: bool = False) -> PersistentSession:
         return PersistentSession(
@@ -75,6 +83,17 @@ class ScanContext:
             delay=self.delay,
             follow_redirects=follow_redirects,
         )
+
+    def in_scope(self, url: str) -> bool:
+        """False if url matches any --exclude glob (checked against path and full URL)."""
+        if not self.exclude:
+            return True
+        parsed = urlparse(url)
+        path = parsed.path or "/"
+        for pat in self.exclude:
+            if fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(url, pat) or pat.strip("/*") in path:
+                return False
+        return True
 
 
 def build_context(target_raw: str, args) -> ScanContext:
@@ -93,6 +112,9 @@ def build_context(target_raw: str, args) -> ScanContext:
         delay=args.delay,
         output_dir=args.output,
         report_format=args.format,
+        exclude=list(getattr(args, "exclude", []) or []),
+        enable_blind=not getattr(args, "no_blind", False),
+        max_sub_scan=getattr(args, "max_sub_scan", 5),
     )
 
 
@@ -103,6 +125,10 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
             print_header("MODUL 1: SUBDOMAIN ENUMERATION")
         res = run_subdomain_scanner(ctx.domain, threads=ctx.threads)
         ctx.reporter.add_result("Subdomain Enumeration", res)
+        # Correlate: feed live subdomains and historical URLs into later modules.
+        ctx.discovered_subdomains = res.get("active_hosts", [])
+        if res.get("historical_urls"):
+            ctx.historical_urls = res["historical_urls"]
 
     elif mod_id == "2":
         if show_header:
@@ -125,10 +151,11 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
         if show_header:
             print_header("MODUL 4: WEB SPIDER & CRAWLER")
         with ctx.build_session(follow_redirects=True) as sess:
-            c_res = run_web_crawler(ctx.url, session=sess, timeout=ctx.timeout)
+            c_res = run_web_crawler(ctx.url, session=sess, timeout=ctx.timeout,
+                                    exclude=ctx.exclude or None)
         ctx.discovered_params = c_res.get("parameters", [])
-        ctx.discovered_endpoints = c_res.get("parameterized_endpoints", [])
-        ctx.discovered_forms = c_res.get("forms", [])
+        ctx.discovered_endpoints = [e for e in c_res.get("parameterized_endpoints", []) if ctx.in_scope(e)]
+        ctx.discovered_forms = [f for f in c_res.get("forms", []) if ctx.in_scope(f.get("action", ""))]
         ctx.reporter.add_result("Web Crawler", c_res)
 
     elif mod_id == "5":
@@ -174,16 +201,66 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
     elif mod_id == "9":
         if show_header:
             print_header("MODUL 9: ACTIVE DAST INJECTION AUDIT")
+        extra_urls = [u for u in ctx.historical_urls if ctx.in_scope(u)]
         with ctx.build_session(follow_redirects=True) as sess:
             res = run_dast_audit(
                 ctx.url,
                 discovered_params=ctx.discovered_params,
                 discovered_endpoints=ctx.discovered_endpoints,
                 discovered_forms=ctx.discovered_forms,
+                extra_urls=extra_urls,
                 session=sess,
                 timeout=ctx.timeout,
+                enable_blind=ctx.enable_blind,
             )
         ctx.reporter.add_result("DAST Injection Audit", res)
+
+
+def deep_scan_subdomains(ctx: ScanContext):
+    """Run a bounded Template + Headers audit against discovered live subdomains.
+
+    Only the first ctx.max_sub_scan hosts are scanned (0 disables) so a domain with many
+    subdomains doesn't blow up runtime. Findings are aggregated under a dedicated module."""
+    hosts = [h for h in ctx.discovered_subdomains if h and h != ctx.domain]
+    limit = max(0, int(ctx.max_sub_scan or 0))
+    if not hosts or limit == 0:
+        return
+    hosts = hosts[:limit]
+    print_header(f"SUBDOMAIN DEEP SCAN ({len(hosts)} host, Template + Headers)")
+
+    all_findings = []
+    scanned = []
+    for host in hosts:
+        sub_url = normalize_url(host)
+        print_info(f"Scanning subdomain: {Colors.BOLD}{host}{Colors.RESET}")
+        scanned.append(host)
+        try:
+            with ctx.build_session(follow_redirects=False) as sess:
+                tpl = run_template_scanner(sub_url, threads=ctx.threads, session=sess, timeout=ctx.timeout)
+            for f in tpl.get("findings", []):
+                all_findings.append({**f, "host": host, "url": f.get("url", sub_url)})
+        except Exception as e:
+            print_warning(f"Template scan gagal untuk {host}: {e}")
+        try:
+            with ctx.build_session(follow_redirects=True) as sess:
+                hdr = analyze_headers_and_tech(sub_url, session=sess, timeout=ctx.timeout)
+            if hdr.get("missing_headers_count", 0) > 0:
+                missing = [k for k, v in hdr.get("headers_audit", {}).items() if v == "MISSING"]
+                all_findings.append({
+                    "name": f"Missing {len(missing)} Security Headers", "severity": "LOW",
+                    "category": "Security Headers", "host": host,
+                    "url": hdr.get("final_url", sub_url), "description": ", ".join(missing),
+                })
+        except Exception as e:
+            print_warning(f"Header scan gagal untuk {host}: {e}")
+
+    ctx.reporter.add_result("Subdomain Deep Scan", {
+        "hosts_scanned": scanned,
+        "total_hosts": len(scanned),
+        "total_findings": len(all_findings),
+        "findings": all_findings,
+    })
+    print_success(f"Subdomain deep scan selesai: {len(all_findings)} temuan dari {len(scanned)} host.")
 
 
 def export_reports(ctx: ScanContext) -> list:
@@ -196,7 +273,22 @@ def export_reports(ctx: ScanContext) -> list:
         saved.append(ctx.reporter.save_json(output_dir=ctx.output_dir))
     if fmt in ("all", "html"):
         saved.append(ctx.reporter.save_html(output_dir=ctx.output_dir))
+    if fmt in ("all", "sarif"):
+        saved.append(ctx.reporter.save_sarif(output_dir=ctx.output_dir))
     return saved
+
+
+def fail_on_triggered(ctx: ScanContext, fail_on: str) -> bool:
+    """True if any finding meets/exceeds the --fail-on severity threshold."""
+    if not fail_on or fail_on.lower() == "none":
+        return False
+    rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    threshold = rank.get(fail_on.lower(), 0)
+    counts = ctx.reporter.summarize_severities()
+    for sev, n in counts.items():
+        if n > 0 and rank.get(sev.lower(), 9) <= threshold:
+            return True
+    return False
 
 
 def interactive_menu(args):
@@ -267,22 +359,30 @@ def main():
         description="Web-Sentinel: Industry-Grade Web Recon & Vulnerability Toolkit"
     )
     parser.add_argument("-t", "--target", help="Target domain atau URL (contoh: example.com)")
+    parser.add_argument("-l", "--list", dest="target_list", help="File berisi daftar target (satu per baris) untuk scan massal")
     parser.add_argument("--all", action="store_true", help="Jalankan seluruh modul 1-9 secara otomatis")
     parser.add_argument("-m", "--modules", help="Pilih modul spesifik (contoh: 1,2 atau 4,9)")
     parser.add_argument("-w", "--wordlist", help="Path ke custom wordlist untuk directory fuzzing")
     parser.add_argument("-p", "--proxy", help="Upstream HTTP Proxy URL (contoh: http://127.0.0.1:8080)")
     parser.add_argument("-H", "--header", action="append", default=[], help="Custom HTTP header (bisa berulang, mis. -H 'Authorization: Bearer ...')")
     parser.add_argument("--cookie", help="Session cookie string untuk authenticated audit")
+    parser.add_argument("--exclude", action="append", default=[], help="Glob path/URL yang tidak boleh disentuh crawler & DAST (mis. --exclude '/logout' --exclude '/admin/delete*')")
+    parser.add_argument("--no-blind", action="store_true", help="Matikan uji blind time-based (SQLi/command injection) di DAST agar lebih cepat")
+    parser.add_argument("--max-sub-scan", type=int, default=5, help="Maksimum subdomain hidup yang ikut di-scan Template+Headers (0 = matikan, default: 5)")
     parser.add_argument("--threads", type=int, default=DEFAULT_THREADS, help=f"Jumlah worker threads (default: {DEFAULT_THREADS})")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help=f"HTTP timeout dalam detik (default: {DEFAULT_TIMEOUT})")
     parser.add_argument("--delay", type=float, default=DEFAULT_DELAY, help="Jeda antar request HTTP dalam detik (rate-limit control)")
     parser.add_argument("-o", "--output", default="reports", help="Direktori output laporan (default: reports)")
-    parser.add_argument("--format", choices=["all", "md", "json", "html"], default="all", help="Format export laporan (default: all)")
+    parser.add_argument("--format", choices=["all", "md", "json", "html", "sarif"], default="all", help="Format export laporan (default: all)")
+    parser.add_argument("--fail-on", choices=["none", "critical", "high", "medium", "low"], default="none", help="Exit code != 0 bila ada temuan >= severity ini (untuk CI/CD)")
+    parser.add_argument("--notify", action="append", default=[], choices=["telegram", "discord", "all"], help="Kirim ringkasan hasil ke channel (bisa berulang)")
     parser.add_argument("--web", action="store_true", help="Jalankan Web Dashboard interaktif di browser")
     parser.add_argument("--host", default="127.0.0.1", help="Alamat bind Web Dashboard (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Port Web Dashboard (default: 8765)")
     parser.add_argument("--no-browser", action="store_true", help="Jangan buka browser otomatis saat --web")
     args = parser.parse_args()
+
+    enable_unicode_output()
 
     if args.web:
         from webui.server import serve
@@ -291,20 +391,63 @@ def main():
         serve(host=args.host, port=args.port, output_dir=args.output, open_browser=not args.no_browser)
         return
 
-    if not args.target:
+    targets = load_targets(args)
+    if not targets:
         interactive_menu(args)
         return
 
     banner()
-    ctx = build_context(args.target, args)
     selected = [m.strip() for m in args.modules.split(",") if m.strip()] if args.modules else []
+    notifier = Notifier(channels=args.notify)
+    worst_fail = False
 
-    for mid in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
-        if args.all or mid in selected:
-            execute_module(mid, ctx, show_header=True)
+    for idx, target_raw in enumerate(targets, 1):
+        if len(targets) > 1:
+            print_header(f"TARGET {idx}/{len(targets)}: {target_raw}")
+        ctx = build_context(target_raw, args)
 
-    saved = export_reports(ctx)
-    print_success(f"Audit selesai. Laporan tersimpan di: {', '.join(saved)}")
+        for mid in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
+            if args.all or mid in selected:
+                execute_module(mid, ctx, show_header=True)
+
+        if (args.all or "1" in selected) and ctx.discovered_subdomains:
+            deep_scan_subdomains(ctx)
+
+        saved = export_reports(ctx)
+        print_success(f"Audit selesai untuk {ctx.domain}. Laporan: {', '.join(saved)}")
+
+        if notifier.enabled():
+            findings = ctx.reporter.extract_security_findings()
+            counts = ctx.reporter.summarize_severities(findings)
+            links = [os.path.abspath(p) for p in saved]
+            notifier.send_scan_summary(ctx.domain, counts, findings, report_links=links)
+
+        if fail_on_triggered(ctx, args.fail_on):
+            worst_fail = True
+
+    if worst_fail:
+        print_danger(f"Ambang --fail-on '{args.fail_on}' terpenuhi. Keluar dengan kode 2.")
+        sys.exit(2)
+
+
+def load_targets(args) -> list:
+    """Resolve the target list from -t and/or -l (file). Returns [] for interactive mode."""
+    targets = []
+    if args.target:
+        targets.append(args.target.strip())
+    if args.target_list:
+        try:
+            with open(os.path.expanduser(args.target_list), "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        targets.append(line)
+        except OSError as e:
+            print_danger(f"Gagal membaca file target '{args.target_list}': {e}")
+            sys.exit(1)
+    # de-duplicate while preserving order
+    seen = set()
+    return [t for t in targets if not (t in seen or seen.add(t))]
 
 
 if __name__ == "__main__":

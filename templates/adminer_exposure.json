@@ -1,0 +1,29 @@
+{
+  "id": "adminer_exposure",
+  "name": "Exposed Adminer Database Tool",
+  "severity": "MEDIUM",
+  "category": "Misconfiguration",
+  "request": {
+    "method": "GET",
+    "path": "/adminer.php"
+  },
+  "matchers_condition": "and",
+  "matchers": [
+    {
+      "type": "status",
+      "values": [
+        200
+      ]
+    },
+    {
+      "type": "word",
+      "condition": "or",
+      "words": [
+        "Adminer",
+        "adminer.org",
+        "Login - Adminer"
+      ]
+    }
+  ],
+  "description": "Adminer single-file DB management tool is publicly reachable."
+}

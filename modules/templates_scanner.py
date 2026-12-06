@@ -6,6 +6,7 @@ Supports status, word, regex, header/location, and negative matchers.
 
 import os
 import re
+import sys
 import json
 from urllib.parse import urljoin
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -15,11 +16,27 @@ from core.http_client import PersistentSession, managed_session, normalize_url
 from core.ui import print_info, print_warning, print_danger, print_success, print_table, Colors
 
 
+def _resolve_templates_dir() -> str:
+    """Find the templates/ directory across source checkout and pip-installed layouts."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(os.path.dirname(here), "templates"),  # source checkout: ../templates
+        os.path.join(here, "templates"),                   # packaged alongside modules/
+        os.path.join(sys.prefix, "templates"),             # data_files install
+    ]
+    env_dir = os.environ.get("WEBSENTINEL_TEMPLATES_DIR")
+    if env_dir:
+        candidates.insert(0, env_dir)
+    for cand in candidates:
+        if os.path.isdir(cand) and any(f.endswith(".json") for f in os.listdir(cand)):
+            return cand
+    return candidates[0]
+
+
 def load_templates(templates_dir: str = None) -> list:
     """Load all detection template definitions from the templates folder."""
     if not templates_dir:
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        templates_dir = os.path.join(base_dir, "templates")
+        templates_dir = _resolve_templates_dir()
 
     templates = []
     if not os.path.exists(templates_dir):
@@ -93,6 +110,36 @@ def _eval_single_matcher(resp: dict, matcher: dict) -> bool:
     return matched
 
 
+def _run_extractors(resp: dict, extractors: list) -> list:
+    """Pull values out of a matched response (e.g. version strings, tokens).
+
+    Each extractor: {"part": body|header|all, "regex": [...], "group": 1, "name": "..."}.
+    Returns a capped, deduplicated list of '{name}: {value}' strings for the report."""
+    out = []
+    for ex in extractors or []:
+        target_text = _extract_target_text(resp, ex)
+        group = ex.get("group", 0)
+        name = ex.get("name", "value")
+        flags = re.I if ex.get("case_insensitive") else 0
+        for pattern in ex.get("regex", []):
+            try:
+                for m in re.finditer(pattern, target_text, flags):
+                    try:
+                        val = m.group(group)
+                    except (IndexError, re.error):
+                        val = m.group(0)
+                    val = (val or "").strip()
+                    if val:
+                        entry = f"{name}: {val}" if name else val
+                        if entry not in out:
+                            out.append(entry)
+                    if len(out) >= 10:
+                        return out
+            except re.error:
+                continue
+    return out
+
+
 def evaluate_template(session: PersistentSession, base_url: str, template: dict):
     """Execute template HTTP request and evaluate matchers."""
     req_meta = template.get("request", {})
@@ -121,7 +168,7 @@ def evaluate_template(session: PersistentSession, base_url: str, template: dict)
     is_hit = all(results) if cond == "and" else any(results)
 
     if is_hit:
-        return {
+        finding = {
             "id": template.get("id"),
             "name": template.get("name"),
             "severity": template.get("severity", "MEDIUM"),
@@ -131,6 +178,10 @@ def evaluate_template(session: PersistentSession, base_url: str, template: dict)
             "status": resp["status"],
             "description": template.get("description", ""),
         }
+        extracted = _run_extractors(resp, template.get("extractors", []))
+        if extracted:
+            finding["extracted"] = extracted
+        return finding
     return None
 
 
