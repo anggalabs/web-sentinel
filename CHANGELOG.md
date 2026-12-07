@@ -3,6 +3,15 @@
 All notable changes to Web-Sentinel are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [5.1.0] - 2026-12-08
+
+### Added
+- **Out-of-Band (OAST) Engine (`core/oast.py`, `--oast-listen`, `--oast-url`, `--oast-poll-url`)**: Pure-stdlib HTTP callback listener and external OAST polling integrated into DAST (Blind SSRF, Blind XXE) and Template Engine v3 (`{{oast-url}}`, `type: oast` matcher).
+- **DAST SSRF & REST Path Vectors (`modules/dast_scanner.py`)**: Added Cloud IMDSv1 SSRF detection, OAST Blind SSRF/XXE probes, and REST `{param}` path-segment injection support.
+- **OpenAPI YAML Support (`modules/api_audit.py`)**: Discovers and parses `/openapi.yaml` & `/swagger.yaml` specs via `core/yaml_lite.py`, extracting path-parameter vectors, resource templates, and write operations.
+- **Resilient Auth Macros (`core/auth.py`, `core/http_client.py`)**: Added pre-login anti-CSRF token extraction (`pre_login_url`) and automatic HTTP `401` session refresh/retry (`refresh_url` or login macro re-execution).
+- **Module 12 Advanced AuthZ & Active JWT Proof (`modules/auth_audit.py`)**: Added active JWT verification (`alg:none` forgery & tampered-signature replay on auth-enforcing endpoints), untrusted `jwk`/`jku`/`x5u` header detection, cross-account BOLA/IDOR auditing (with JSON collection ID harvesting), and opt-in BFLA write-method checks (`--authz-write-probes`).
+
 ## [5.0.0] - 2026-12-08
 
 ### Added
@@ -72,6 +81,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 ### Added
 - Unified Keep-Alive HTTP client, Soft-404 calibration, correlated crawler → DAST → CVE pipeline, HTML report, and the offline test suite.
 
+[5.1.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v5.1.0
 [5.0.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v5.0.0
 [4.0.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v4.0.0
 [3.2.1]: https://github.com/anggalabs/web-sentinel/releases/tag/v3.2.1

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-sentinel"
-version = "5.0.0"
+version = "5.1.0"
 description = "Industry-Grade Modular Web/API Security Audit & Recon Platform (Zero-Dependency Core + Optional Extras)"
 readme = "README.md"
 requires-python = ">=3.8"

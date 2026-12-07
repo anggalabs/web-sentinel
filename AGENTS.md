@@ -7,7 +7,7 @@ This file carries persistent architectural context, invariants, and workflow con
 ## 1. Project Overview & Positioning
 
 - **Repository**: `https://github.com/anggalabs/web-sentinel`
-- **PyPI Package**: `web-sentinel` (latest published: **`v5.0.0`**)
+- **PyPI Package**: `web-sentinel` (latest published: **`v5.1.0`**)
 - **Container Image**: `ghcr.io/anggalabs/web-sentinel`
 - **Positioning**: Industry-grade modular Web/API Security Audit & Reconnaissance Platform serving **both Pentesters/Bug Bounty Hunters and AppSec/DevSecOps CI teams**.
 - **User Preferences**:
@@ -28,10 +28,10 @@ This file carries persistent architectural context, invariants, and workflow con
 
 ---
 
-## 3. Codebase Map (v5.0.0)
+## 3. Codebase Map (v5.1.0)
 
 ### Entry Point
-- `sentinel.py` — CLI entry point, `ScanContext`, Modules 1–12 pipeline, interactive menu, `--config`, `--ignore`, `--resume`, `--plugins-dir`, `--update-templates`, `--validate-templates`, `--watch`, `--web`.
+- `sentinel.py` — CLI entry point, `ScanContext`, Modules 1–12 pipeline, interactive menu, `--config`, `--ignore`, `--resume`, `--plugins-dir`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--watch`, `--web`.
 
 ### Core Engine (`core/`)
 - `core/config.py` — `VERSION` (keep in sync with `pyproject.toml`), default timeouts/threads, ports, WAF signatures, wordlists.
@@ -39,7 +39,8 @@ This file carries persistent architectural context, invariants, and workflow con
 - `core/http_client.py` — `PersistentSession` (keep-alive pool, bounded `max_bytes` reads, 429/503 `Retry-After` adaptive throttling, thread-safe Cookie Jar, `HttpTelemetry`, optional HTTP/2 via `httpx`, cooperative `cancel_event`) + `build_curl_reproducer()` (redacts `Authorization`/`Cookie`/`X-Api-Key`).
 - `core/concurrency.py` — `ScanThreadPool` (propagates per-thread log sinks for concurrent Web UI scans) & `ScanCancelled`.
 - `core/scope.py` — Unified URL scope & `--exclude` glob/prefix matcher.
-- `core/auth.py` — Declarative Auth Profile Engine (`headers`, `basic`, `bearer`, `form_login`, `json_login` macros with JSON token extraction, session verification, and JWT harvesting).
+- `core/auth.py` — Declarative Auth Profile Engine (`headers`, `basic`, `bearer`, `form_login`, `json_login` macros with pre-login anti-CSRF token extraction, automatic `401` session refresh, JSON token extraction, session verification, and JWT harvesting).
+- `core/oast.py` — Pure-stdlib Out-of-Band (OAST) client & local callback HTTP listener (`OastClient`) for Blind SSRF, Blind XXE, and `{{oast-url}}` template confirmation.
 - `core/storage.py` — Thread-safe SQLite (`websentinel.db`, WAL mode) storing `scans`, `findings`, `triage`, `schedules`, and `checkpoints` + `compute_risk_score()`.
 - `core/checkpoint.py` — Serializes/restores correlated `ScanContext` state and partial `Reporter` outputs for `--resume`.
 - `core/plugin_loader.py` — Official `AuditPlugin` SDK discovering plugins via `--plugins-dir` and `web_sentinel.plugins` entry points.
@@ -55,15 +56,15 @@ This file carries persistent architectural context, invariants, and workflow con
 1. `modules/subdomains.py` + `modules/osint_sources.py` — Passive OSINT (`crt.sh`, Wayback, OTX, HackerTarget, RapidDNS) + wildcard-safe DNS.
 2. `modules/ports.py` — Banner-first multi-threaded TCP port scanner.
 3. `modules/headers_tech.py` — Security headers presence & policy quality (`PASS`/`WEAK`/`MISSING`), WAF, cookie flags, JS libraries & server banner versions.
-4. `modules/crawler.py` + `modules/param_miner.py` + `modules/api_audit.py` + `modules/spa_crawler.py` — Concurrent BFS crawler (`robots.txt`/`sitemap.xml`), secrets, passive anti-CSRF check, multi-endpoint param mining, OpenAPI/Swagger security coverage + JSON DAST vectors, GraphQL deep audit (introspection, field suggestions, batching), and optional Playwright SPA rendering + DOM sink checks.
+4. `modules/crawler.py` + `modules/param_miner.py` + `modules/api_audit.py` + `modules/spa_crawler.py` — Concurrent BFS crawler (`robots.txt`/`sitemap.xml`), secrets, passive anti-CSRF check, multi-endpoint param mining, OpenAPI/Swagger (JSON + YAML) security coverage + path/JSON DAST vectors + resource templates, GraphQL deep audit (introspection, field suggestions, batching), and optional Playwright SPA rendering + DOM sink checks.
 5. `modules/fuzzer.py` — Soft-404-calibrated directory/file fuzzer.
 6. `modules/misconfigs.py` — CORS, clickjacking, risky HTTP methods (`OPTIONS`/`TRACE`) with PoC `curl`.
-7. `modules/templates_scanner.py` — Template Engine v3 loading **60 bundled rules** (35 `.json` + 25 Nuclei-compatible `.yaml` in `templates/`), multi-step chained requests, variables, extractors, size/duration matchers, `--tags`/`--severity`, `--update-templates`, and `validate_template()`.
+7. `modules/templates_scanner.py` — Template Engine v3 loading **60 bundled rules** (35 `.json` + 25 Nuclei-compatible `.yaml` in `templates/`), multi-step chained requests, variables (`{{oast-url}}`), extractors, size/duration/`oast` matchers, `--tags`/`--severity`, `--update-templates`, and `validate_template()`.
 8. `modules/threat_intel.py` — Shodan InternetDB + OSV.dev CVE lookup (JS packages + server `banner_versions`) with CVSS-derived severity.
-9. `modules/dast_scanner.py` — Concurrent fast checks + sequential timing-isolated blind checks across GET, POST form, and JSON API body vectors.
+9. `modules/dast_scanner.py` — Concurrent fast checks + sequential timing-isolated blind checks + Cloud IMDS & OAST Blind SSRF/XXE across GET, POST form, REST path, and JSON API body vectors.
 10. `modules/tls_audit.py` — TLS certificate expiry, chain/self-signed, SAN hostname match, deprecated protocols/ciphers, SAN subdomain extraction.
 11. `modules/dns_audit.py` — DoH-based SPF, DMARC, CAA, NS redundancy, and passive dangling CNAME hygiene on discovered subdomains.
-12. `modules/auth_audit.py` — Passive JWT hygiene audit (`alg:none`, missing/expired/long `exp`, sensitive claims) + multi-context differential access-control replay.
+12. `modules/auth_audit.py` — Passive JWT hygiene (`alg:none`, `jwk`/`jku`/`x5u`, `exp`, sensitive claims), active JWT `alg:none`/tampered-sig verification, cross-account BOLA/IDOR, differential access-control replay, and optional BFLA write probes.
 
 ### Web Dashboard (`webui/`)
 - `webui/server.py` — Pure-stdlib `ThreadingHTTPServer`, concurrent `JobManager` with thread-scoped `StdoutRouter`, SSE live stream (`/api/jobs/<id>/stream`), SQLite history/trends/triage/schedules/checkpoints APIs, JSON+YAML Template Playground APIs, optional `--auth-token`.
@@ -91,19 +92,24 @@ This file carries persistent architectural context, invariants, and workflow con
 
 ## 5. Standard Verification & Release Commands
 
-### Run Full Local Verification (Offline)
+### Run Full Local Verification (Cross-Platform: Windows & Termux)
 ```bash
-python3 -m py_compile sentinel.py core/*.py modules/*.py webui/*.py tests/*.py
-python3 sentinel.py --version
-python3 sentinel.py --validate-templates
-python3 -W error::ResourceWarning -m unittest discover -s tests -v
+# Recommended cross-platform verifier (syntax + version + templates + tests + handoff check)
+python scripts/verify.py
+python scripts/verify.py --quick   # Fast check for docs-only sessions
+
+# Equivalent manual commands (use python -m compileall on Windows PowerShell)
+python -m compileall -q sentinel.py core modules webui tests scripts
+python sentinel.py --version
+python sentinel.py --validate-templates
+python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
-*(Baseline at v5.0.0: **55/55 tests OK**, **60/60 templates valid**, **0 ResourceWarnings**.)*
+*(Baseline at v5.1.0: **68/68 tests OK**, **60/60 templates valid**, **0 ResourceWarnings**.)*
 
 ### Release Checklist (GitHub + PyPI + GHCR Docker)
 1. Bump version in both `pyproject.toml` and `core/config.py` (`VERSION`).
-2. Update `CHANGELOG.md` and `README.md`.
-3. Run the full verification commands above.
+2. Update `CHANGELOG.md`, `README.md`, and `HANDOFF.md`.
+3. Run `python scripts/verify.py`.
 4. Commit and push with an annotated semver tag matching `pyproject.toml`:
    ```bash
    git add -A && git commit -m "release: vX.Y.Z — ..."
@@ -111,3 +117,24 @@ python3 -W error::ResourceWarning -m unittest discover -s tests -v
    git push origin master && git push origin vX.Y.Z
    ```
 5. Pushing `vX.Y.Z` automatically triggers `Web-Sentinel CI`, `Release to PyPI`, and `Publish Docker Image` (GHCR). Verify with `gh run list --limit 5`.
+
+---
+
+## 6. Multi-Agent & Multi-Device Session Handoff Protocol
+
+This project is developed across **Gemini / Antigravity** and **Claude Code** on **Laptop (Windows)** and **Phone (Android Termux)**. Keep context usage lean and state synchronized via Git:
+
+### Start of Session (Token-Saving Rules)
+1. Read `HANDOFF.md` first (alongside `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`) to restore current state in ~500 tokens.
+2. Check `git status --short`; do **not** scan the full repo or read `CHANGELOG.md` / `README.md` / `git log` unless specifically needed by the current task.
+3. On Termux (Android), do not assume `playwright`, `httpx`, `docker`, or `rg` are available; rely on pure Python stdlib and `python scripts/verify.py`.
+
+### End of Session (Automatic — Never Wait for Manual `/handoff`)
+**Do NOT wait for the user to type `/handoff` or `handoff`.** Whenever a turn or task modifies any repository file (code, templates, web UI, configs, or docs), **automatically** execute this checklist BEFORE concluding your final reply (also enforced automatically via `Stop`/`AfterAgent` hooks in `.agents/hooks.json`, `.claude/settings.json`, and `.gemini/settings.json` calling `scripts/handoff_guard.py`):
+1. **Update `HANDOFF.md`** (strict cap **<= 60 lines**): record timestamp, Agent (`Gemini` / `Claude Code`), Device (`Laptop-Win` / `Termux-Android`), files changed, verified test baseline, and exact `Next Up` items. Overwrite older session details (`git log` holds history).
+2. **Update Stable Docs Only If Impacted**:
+   - `AGENTS.md`: only when architecture, modules, invariants, or workflows change.
+   - `README.md`: only when CLI flags, supported formats, or user-facing features change.
+   - `CHANGELOG.md`: when releasing or noting significant unreleased changes.
+3. **Verify**: run `python scripts/verify.py` (or `--quick` if only docs/memory files changed).
+4. **Git Sync Handoff**: report `git status --short` and provide ready-to-copy `git add ... && git commit -m "..." && git push` commands (execute `commit`/`push` only if the user explicitly requests it).

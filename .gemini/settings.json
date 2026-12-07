@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "name": "auto-handoff-guard",
+            "type": "command",
+            "command": "python scripts/handoff_guard.py --runtime gemini-cli",
+            "timeout": 10000,
+            "description": "Automatically ensure HANDOFF.md is updated after edits without manual /handoff"
+          }
+        ]
+      }
+    ]
+  }
+}

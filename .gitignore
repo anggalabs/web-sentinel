@@ -14,3 +14,7 @@ reports/custom_templates/
 /dist/
 /build/
 *.egg-info/
+
+# Local personal agent overrides (keep shared hooks/commands tracked)
+.claude/settings.local.json
+.gemini/settings.local.json

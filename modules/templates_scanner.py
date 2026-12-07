@@ -27,7 +27,7 @@ from core.yaml_lite import load_yaml_text
 from core.ui import print_info, print_warning, print_danger, print_success, print_table, Colors
 
 VALID_SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}
-VALID_MATCHER_TYPES = {"status", "word", "header", "regex", "size", "duration"}
+VALID_MATCHER_TYPES = {"status", "word", "header", "regex", "size", "duration", "oast"}
 TEMPLATE_EXTENSIONS = (".json", ".yaml", ".yml")
 
 
@@ -365,10 +365,18 @@ def _match_condition(checks: list, condition: str) -> bool:
     return all(checks) if condition.lower() == "and" else any(checks)
 
 
-def _eval_single_matcher(resp: dict, matcher: dict) -> bool:
+def _eval_single_matcher(resp: dict, matcher: dict, oast_client=None, oast_token: str = None) -> bool:
     mtype = matcher.get("type", "").lower()
     cond = matcher.get("condition", "or").lower()
     matched = False
+
+    if mtype == "oast":
+        if oast_client is not None and oast_client.enabled and oast_token:
+            hits = oast_client.poll_hits(wait_seconds=float(matcher.get("wait_seconds", 0.8)), token=oast_token)
+            matched = bool(hits)
+        if matcher.get("negative"):
+            return not matched
+        return matched
 
     if mtype == "status":
         matched = resp["status"] in matcher.get("values", matcher.get("status", [200]))
@@ -465,7 +473,14 @@ def _extract_step_vars(resp: dict, extract_vars: list, variables: dict):
             continue
 
 
-def evaluate_template(session: PersistentSession, base_url: str, template: dict):
+def _template_uses_oast(tmpl: dict) -> bool:
+    raw = json.dumps(tmpl)
+    if "{{oast-url}}" in raw or "{{interactsh-url}}" in raw:
+        return True
+    return any(str(m.get("type", "")).lower() == "oast" for m in (tmpl.get("matchers") or []))
+
+
+def evaluate_template(session: PersistentSession, base_url: str, template: dict, oast_client=None):
     """Execute single or multi-step JSON/YAML template request(s) and evaluate matchers."""
     tmpl = normalize_template(template)
     parsed = urlparse(base_url)
@@ -476,6 +491,17 @@ def evaluate_template(session: PersistentSession, base_url: str, template: dict)
         "Hostname": parsed.hostname or "",
         "Host": parsed.netloc or parsed.hostname or "",
     }
+
+    oast_token = None
+    if _template_uses_oast(tmpl):
+        if oast_client is None or not oast_client.enabled:
+            return None
+        oast_token, cb_url = oast_client.register_probe(
+            f"Template: {tmpl.get('name', tmpl.get('id', 'oast'))}",
+            base_url,
+        )
+        variables["oast-url"] = cb_url
+        variables["interactsh-url"] = cb_url
 
     steps = tmpl.get("requests")
     if not isinstance(steps, list) or not steps:
@@ -526,7 +552,7 @@ def evaluate_template(session: PersistentSession, base_url: str, template: dict)
         return None
 
     cond = tmpl.get("matchers_condition", "and").lower()
-    results = [_eval_single_matcher(last_resp, m) for m in matchers]
+    results = [_eval_single_matcher(last_resp, m, oast_client=oast_client, oast_token=oast_token) for m in matchers]
     is_hit = all(results) if cond == "and" else any(results)
 
     if is_hit:
@@ -564,6 +590,7 @@ def run_template_scanner(
     extra_templates_dirs: list = None,
     tags: list = None,
     severities: list = None,
+    oast_client=None,
     cancel_event=None,
 ):
     """Main runner for Template Vulnerability Scanner v3 (JSON + YAML)."""
@@ -586,7 +613,7 @@ def run_template_scanner(
                          cancel_event=cancel_event) as sess:
         with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
             futures = {
-                executor.submit(evaluate_template, sess, base_url, tmpl): tmpl
+                executor.submit(evaluate_template, sess, base_url, tmpl, oast_client): tmpl
                 for tmpl in templates
             }
             for future in as_completed(futures):

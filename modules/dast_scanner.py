@@ -13,7 +13,7 @@ import json
 import time
 import threading
 from concurrent.futures import as_completed
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, quote
 
 from core.config import DEFAULT_TIMEOUT
 from core.concurrency import ScanThreadPool, ScanCancelled
@@ -35,6 +35,11 @@ REDIRECT_CANARY = "https://ws-redirect-check.example"
 
 LFI_PARAM_HINTS = ("file", "path", "page", "doc", "view", "include", "template", "dir", "load")
 REDIRECT_PARAM_HINTS = ("url", "redirect", "next", "return", "dest", "goto", "continue", "redir", "target")
+SSRF_PARAM_HINTS = (
+    "url", "uri", "link", "src", "dest", "target", "webhook", "callback",
+    "endpoint", "feed", "fetch", "proxy", "host", "domain", "image", "avatar",
+    "redirect", "next", "return",
+)
 
 # --- Blind / inference payloads ---------------------------------------------------------
 # Delay (seconds) a time-based payload asks the backend to sleep. Kept small to stay
@@ -95,6 +100,21 @@ def _send_vector(session: PersistentSession, vector: dict, payload: str, follow_
     param = vector["param"]
     base_url = vector["url"]
     content_type = vector.get("content_type", "form")
+
+    if content_type == "path":
+        tpl = vector.get("url_template") or ""
+        encoded = quote(str(payload), safe="")
+        if tpl and f"{{{param}}}" in tpl:
+            target_url = tpl.replace(f"{{{param}}}", encoded)
+        else:
+            parsed = urlparse(base_url)
+            parts = parsed.path.rstrip("/").split("/")
+            if len(parts) > 1:
+                parts[-1] = encoded
+            new_path = "/".join(parts) or "/"
+            target_url = urlunparse((parsed.scheme, parsed.netloc, new_path, parsed.params, parsed.query, parsed.fragment))
+        resp = session.request(method, target_url, follow_redirects=follow_redirects)
+        return resp, f"{method} {target_url} [path:{param}]"
 
     if content_type == "json" and method in ("POST", "PUT", "PATCH"):
         json_data = dict(vector.get("sibling_fields", {}))
@@ -201,6 +221,117 @@ def test_vector_open_redirect(session: PersistentSession, vector: dict):
     except Exception:
         pass
     return None
+
+
+def test_vector_ssrf_inband(session: PersistentSession, vector: dict):
+    """Test URL/webhook-like parameters for non-destructive AWS IMDSv1 metadata SSRF."""
+    param = vector["param"]
+    if not any(k in param.lower() for k in SSRF_PARAM_HINTS):
+        return None
+    try:
+        base_resp, _ = _send_vector(session, vector, "https://ws-ssrf-baseline.invalid/")
+        base_body = base_resp.get("body", "")
+        if "ami-id" in base_body and "instance-id" in base_body:
+            return None
+        imds_url = "http://169.254.169.254/latest/meta-data/"
+        resp, desc = _send_vector(session, vector, imds_url)
+        body = resp.get("body", "")
+        if "ami-id" in body and "instance-id" in body:
+            return {
+                "vulnerable": True,
+                "type": "Server-Side Request Forgery (SSRF - Cloud Metadata)",
+                "severity": "CRITICAL",
+                "method": vector["method"],
+                "param": param,
+                "evidence": "Response exposed AWS IMDS metadata keys (ami-id, instance-id)",
+                "url": desc,
+                "confidence": "confirmed",
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _run_oast_dast_checks(session: PersistentSession, vectors: list, oast_client, record_fn, cancel_event=None):
+    """Run batch OAST Blind SSRF and Blind XXE checks and correlate async callbacks."""
+    if oast_client is None or not oast_client.enabled:
+        return 0
+
+    probe_map = {}
+
+    # 1. Blind SSRF (prioritize SSRF-named params first, bounded to 20 vectors)
+    ssrf_candidates = [v for v in vectors if any(h in v["param"].lower() for h in SSRF_PARAM_HINTS)]
+    other_candidates = [v for v in vectors if v not in ssrf_candidates]
+    for vec in (ssrf_candidates + other_candidates)[:20]:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        desc = f"{vec['method']} {vec['url']} [{vec['param']}]"
+        token, cb_url = oast_client.register_probe(
+            "Server-Side Request Forgery (Blind OAST)",
+            desc,
+            meta={"vector": vec, "severity": "HIGH", "type": "Server-Side Request Forgery (Blind OAST)"},
+        )
+        probe_map[token] = (vec, cb_url)
+        try:
+            _send_vector(session, vec, cb_url, follow_redirects=False)
+        except ScanCancelled:
+            raise
+        except Exception:
+            pass
+
+    # 2. Blind XXE on distinct POST/PUT/PATCH endpoints (bounded to 10 endpoints)
+    seen_xxe_urls = set()
+    for vec in vectors:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        if vec["method"] not in ("POST", "PUT", "PATCH"):
+            continue
+        ep_url = vec["url"]
+        if ep_url in seen_xxe_urls:
+            continue
+        seen_xxe_urls.add(ep_url)
+        if len(seen_xxe_urls) > 10:
+            break
+        token, cb_url = oast_client.register_probe(
+            "XML External Entity Injection (Blind XXE)",
+            f"{vec['method']} {ep_url}",
+            meta={"vector": {**vec, "param": "xml_body"}, "severity": "CRITICAL", "type": "XML External Entity Injection (Blind XXE)"},
+        )
+        xxe_body = f'<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE ws [<!ENTITY xxe SYSTEM "{cb_url}">]><root>&xxe;</root>'
+        probe_map[token] = ({**vec, "param": "xml_body"}, cb_url)
+        try:
+            session.request(
+                vec["method"],
+                ep_url,
+                headers={"Content-Type": "application/xml", "Accept": "application/xml, */*"},
+                body=xxe_body,
+                follow_redirects=False,
+            )
+        except ScanCancelled:
+            raise
+        except Exception:
+            pass
+
+    hits = oast_client.poll_hits(wait_seconds=1.0)
+    for hit in hits:
+        token = hit.get("token")
+        if token not in probe_map:
+            continue
+        vec, cb_url = probe_map[token]
+        meta = hit.get("meta") or {}
+        finding = {
+            "vulnerable": True,
+            "type": meta.get("type", hit.get("kind", "OAST Callback")),
+            "severity": meta.get("severity", "HIGH"),
+            "method": vec["method"],
+            "param": vec["param"],
+            "evidence": f"{hit.get('hit_detail')} (callback: {cb_url})",
+            "url": vec["url"],
+            "confidence": "confirmed",
+            "poc_curl": build_curl_reproducer(vec["method"], vec["url"]),
+        }
+        record_fn(finding, vec)
+    return len(probe_map)
 
 
 def test_vector_sqli_time(session: PersistentSession, vector: dict):
@@ -409,6 +540,7 @@ def run_dast_audit(
     threads: int = 8,
     enable_blind: bool = True,
     blind_vector_limit: int = 12,
+    oast_client=None,
     cancel_event=None,
 ):
     """Main runner for DAST active vulnerability audit across discovered endpoints, forms & JSON APIs.
@@ -426,7 +558,9 @@ def run_dast_audit(
         extra_urls,
         api_vectors=api_vectors,
     )
-    types_label = "SQLi (error/boolean/time), XSS, LFI, Open Redirect, SSTI, Command Injection"
+    types_label = "SQLi (error/boolean/time), XSS, LFI, Open Redirect, SSTI, SSRF, Command Injection"
+    if oast_client is not None and oast_client.enabled:
+        types_label += ", OAST Blind SSRF/XXE"
     print_info(f"Testing {len(vectors)} parameter vectors across {types_label}...")
 
     findings = []
@@ -485,7 +619,22 @@ def run_dast_audit(
                 for h in hits:
                     record(h, vec)
 
-        # Phase 2: Sequential timing-isolated blind checks
+        # Phase 2: Sequential timing-isolated blind checks & bounded SSRF IMDS probe
+        ssrf_budget = 10
+        for vector in vectors:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            if ssrf_budget <= 0:
+                break
+            if any(h in vector["param"].lower() for h in SSRF_PARAM_HINTS):
+                ssrf_budget -= 1
+                try:
+                    res = test_vector_ssrf_inband(sess, vector)
+                    if res:
+                        record(res, vector)
+                except ScanCancelled:
+                    break
+
         if blind_budget > 0:
             for vector in vectors:
                 if cancel_event is not None and cancel_event.is_set():
@@ -504,6 +653,10 @@ def run_dast_audit(
                             record(res, vector)
                     except ScanCancelled:
                         break
+
+        # Phase 3: Out-of-Band (OAST) Blind SSRF & Blind XXE when OAST listener/server active
+        if oast_client is not None and oast_client.enabled:
+            _run_oast_dast_checks(sess, vectors, oast_client, record, cancel_event=cancel_event)
 
     sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
     findings.sort(key=lambda x: sev_order.get(x["severity"], 4))

@@ -21,7 +21,8 @@ from core.concurrency import ScanCancelled, check_cancelled
 from core.http_client import PersistentSession, HttpTelemetry, normalize_url, parse_cli_headers
 from core.scope import clean_target, in_scope as _scope_in
 from core.config_profile import load_config_profile, load_ignore_rules
-from core.auth import load_auth_profile, authenticate_session, extract_bearer_or_jwt_tokens
+from core.auth import load_auth_profile, authenticate_session, extract_bearer_or_jwt_tokens, refresh_session_profile
+from core.oast import OastClient
 from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint
 from core.plugin_loader import discover_plugins, execute_plugin
 from core.reporter import Reporter
@@ -83,6 +84,8 @@ class ScanContext:
     enable_spa: bool = False
     auth_profile: dict = field(default_factory=dict)
     secondary_auth_profile: dict = field(default_factory=dict)
+    authz_write_probes: bool = False
+    oast_client: object = None
     plugins_dir: str = None
     cancel_event: threading.Event = None
     telemetry: HttpTelemetry = field(default_factory=HttpTelemetry)
@@ -95,7 +98,11 @@ class ScanContext:
     discovered_subdomains: list = field(default_factory=list)
     historical_urls: list = field(default_factory=list)
     api_vectors: list = field(default_factory=list)
+    api_endpoints: list = field(default_factory=list)
+    api_resource_templates: list = field(default_factory=list)
+    api_write_ops: list = field(default_factory=list)
     discovered_tokens: list = field(default_factory=list)
+    _reauth_callback: object = None
 
     def build_session(self, follow_redirects: bool = False) -> PersistentSession:
         return PersistentSession(
@@ -107,6 +114,7 @@ class ScanContext:
             cancel_event=self.cancel_event,
             telemetry=self.telemetry,
             http2=self.http2,
+            reauth_callback=self._reauth_callback,
         )
 
     def in_scope(self, url: str) -> bool:
@@ -138,12 +146,27 @@ def prepare_auth(ctx: ScanContext):
             for tok in auth_res.get("tokens") or []:
                 if tok not in ctx.discovered_tokens:
                     ctx.discovered_tokens.append(tok)
+
+        if sess.reauth_callback is not None:
+            def _ctx_reauth(active_sess):
+                ok = refresh_session_profile(active_sess, ctx.auth_profile, ctx.url)
+                if ok:
+                    ctx.default_headers.update(active_sess.default_headers)
+                return ok
+            ctx._reauth_callback = _ctx_reauth
+
     for tok in extract_bearer_or_jwt_tokens(ctx.default_headers):
         if tok not in ctx.discovered_tokens:
             ctx.discovered_tokens.append(tok)
 
 
-def build_context(target_raw: str, args, ignore_rules: list = None, triage_map: dict = None) -> ScanContext:
+def build_context(
+    target_raw: str,
+    args,
+    ignore_rules: list = None,
+    triage_map: dict = None,
+    oast_client=None,
+) -> ScanContext:
     """Construct a ScanContext from target string and parsed CLI arguments."""
     domain, url = clean_target(target_raw)
     cli_headers = parse_cli_headers(args.header, args.cookie)
@@ -171,6 +194,8 @@ def build_context(target_raw: str, args, ignore_rules: list = None, triage_map: 
         enable_spa=bool(getattr(args, "spa", False)),
         auth_profile=auth_prof,
         secondary_auth_profile=sec_prof,
+        authz_write_probes=bool(getattr(args, "authz_write_probes", False)),
+        oast_client=oast_client,
         plugins_dir=getattr(args, "plugins_dir", None),
     )
 
@@ -241,6 +266,19 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
             ctx.detected_packages.update(c_res["detected_packages"])
         if api_res.get("api_vectors"):
             ctx.api_vectors = [v for v in api_res["api_vectors"] if ctx.in_scope(v.get("url", ""))]
+        if api_res.get("endpoints"):
+            ctx.api_endpoints = [
+                e for e in api_res["endpoints"]
+                if len(str(e).split(" ", 1)) < 2 or ctx.in_scope(str(e).split(" ", 1)[1])
+            ]
+        if api_res.get("resource_templates"):
+            ctx.api_resource_templates = [
+                t for t in api_res["resource_templates"] if ctx.in_scope(t.get("sample_url", ""))
+            ]
+        if api_res.get("write_operations"):
+            ctx.api_write_ops = [
+                op for op in api_res["write_operations"] if ctx.in_scope(op.get("url", ""))
+            ]
         ctx.reporter.add_result("Web Crawler", c_res)
         if api_res.get("specs_found") or api_res.get("graphql_endpoints"):
             ctx.reporter.add_result("API Security Audit", api_res)
@@ -296,6 +334,7 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
                 extra_templates_dirs=extra_dirs,
                 tags=ctx.template_tags or None,
                 severities=ctx.template_severities or None,
+                oast_client=ctx.oast_client,
                 cancel_event=ctx.cancel_event,
             )
         ctx.reporter.add_result("Template Vulnerability Audit", res)
@@ -329,6 +368,7 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
                 timeout=ctx.timeout,
                 threads=ctx.threads,
                 enable_blind=ctx.enable_blind,
+                oast_client=ctx.oast_client,
                 cancel_event=ctx.cancel_event,
             )
         ctx.reporter.add_result("DAST Injection Audit", res)
@@ -366,6 +406,10 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
                 secondary_profile=ctx.secondary_auth_profile or None,
                 candidate_urls=candidates,
                 observed_tokens=ctx.discovered_tokens,
+                api_endpoints=ctx.api_endpoints,
+                resource_templates=ctx.api_resource_templates,
+                write_operations=ctx.api_write_ops,
+                test_write_methods=ctx.authz_write_probes,
                 proxy=ctx.proxy,
                 timeout=ctx.timeout,
                 cancel_event=ctx.cancel_event,
@@ -574,83 +618,110 @@ def interactive_menu(args, ignore_rules=None, triage_map=None):
             print_warning("Pilihan tidak valid, silakan masukkan angka 0-16.")
 
 
+def _build_oast_client(args):
+    oast_url = getattr(args, "oast_url", None)
+    oast_listen = getattr(args, "oast_listen", None)
+    if not oast_url and not oast_listen:
+        return None
+    client = OastClient(
+        oast_url=oast_url,
+        poll_url=getattr(args, "oast_poll_url", None),
+        listen_addr=oast_listen,
+        public_url=getattr(args, "oast_public_url", None),
+        proxy_url=getattr(args, "proxy", None),
+        timeout=getattr(args, "timeout", DEFAULT_TIMEOUT),
+    )
+    if client.listen_url:
+        print_info(f"OAST callback listener active at {client.listen_url}")
+    elif client.oast_url:
+        print_info(f"OAST external callback configured: {client.oast_url}")
+    return client
+
+
 def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = False, resume_ckpt: dict = None) -> bool:
     notifier = Notifier(channels=args.notify, proxy=args.proxy)
     triage_map = store.get_triage_map() if store else {}
     plugins = discover_plugins(getattr(args, "plugins_dir", None))
     worst_fail = False
+    oast_client = _build_oast_client(args)
 
-    for idx, target_raw in enumerate(targets, 1):
-        if len(targets) > 1:
-            print_header(f"TARGET {idx}/{len(targets)}: {target_raw}")
-        ctx = build_context(target_raw, args, ignore_rules=ignore_rules, triage_map=triage_map)
-        started = time.time()
+    try:
+        for idx, target_raw in enumerate(targets, 1):
+            if len(targets) > 1:
+                print_header(f"TARGET {idx}/{len(targets)}: {target_raw}")
+            ctx = build_context(
+                target_raw, args, ignore_rules=ignore_rules, triage_map=triage_map, oast_client=oast_client
+            )
+            started = time.time()
 
-        if resume_ckpt and idx == 1:
-            scan_id = resume_ckpt["scan_id"]
-            planned_mods = list(resume_ckpt["planned_modules"])
-            ran_mods = list(resume_ckpt["completed_modules"])
-            restore_context_state(ctx, resume_ckpt.get("state") or {})
-            print_info(f"Resuming scan '{scan_id}' — sudah selesai: {', '.join(ran_mods) or 'none'}")
-        else:
-            scan_id = uuid.uuid4().hex[:12]
-            planned_mods = [mid for mid in ALL_MODULE_IDS if args.all or mid in selected]
-            ran_mods = []
+            if resume_ckpt and idx == 1:
+                scan_id = resume_ckpt["scan_id"]
+                planned_mods = list(resume_ckpt["planned_modules"])
+                ran_mods = list(resume_ckpt["completed_modules"])
+                restore_context_state(ctx, resume_ckpt.get("state") or {})
+                print_info(f"Resuming scan '{scan_id}' — sudah selesai: {', '.join(ran_mods) or 'none'}")
+            else:
+                scan_id = uuid.uuid4().hex[:12]
+                planned_mods = [mid for mid in ALL_MODULE_IDS if args.all or mid in selected]
+                ran_mods = []
 
-        prepare_auth(ctx)
+            prepare_auth(ctx)
 
-        for mid in planned_mods:
-            if mid in ran_mods:
-                continue
-            execute_module(mid, ctx, show_header=True)
-            ran_mods.append(mid)
-            save_scan_checkpoint(store, scan_id, target_raw, ctx, planned_mods, ran_mods)
+            for mid in planned_mods:
+                if mid in ran_mods:
+                    continue
+                execute_module(mid, ctx, show_header=True)
+                ran_mods.append(mid)
+                save_scan_checkpoint(store, scan_id, target_raw, ctx, planned_mods, ran_mods)
 
-        for plugin in plugins:
-            execute_plugin(plugin, ctx)
+            for plugin in plugins:
+                execute_plugin(plugin, ctx)
 
-        if (args.all or "1" in planned_mods) and ctx.discovered_subdomains:
-            deep_scan_subdomains(ctx)
+            if (args.all or "1" in planned_mods) and ctx.discovered_subdomains:
+                deep_scan_subdomains(ctx)
 
-        clear_scan_checkpoint(store, scan_id)
+            clear_scan_checkpoint(store, scan_id)
 
-        saved = export_reports(ctx)
-        findings = ctx.reporter.extract_security_findings()
-        counts = ctx.reporter.summarize_severities(findings)
-        tel = ctx.telemetry.snapshot()
-        print_success(
-            f"Audit selesai untuk {ctx.domain} "
-            f"({tel['requests']} req, avg {tel['avg_latency_ms']}ms). Laporan: {', '.join(saved)}"
-        )
-
-        if store is not None:
-            store.save_scan(
-                scan_id=scan_id,
-                target=target_raw,
-                domain=ctx.domain,
-                url=ctx.url,
-                status="done",
-                modules=ran_mods,
-                options={"threads": ctx.threads, "timeout": ctx.timeout, "delay": ctx.delay, "format": ctx.report_format},
-                counts=counts,
-                findings=findings,
-                telemetry=tel,
-                saved_files=[os.path.basename(p) for p in saved],
-                started_at=started,
-                finished_at=time.time(),
+            saved = export_reports(ctx)
+            findings = ctx.reporter.extract_security_findings()
+            counts = ctx.reporter.summarize_severities(findings)
+            tel = ctx.telemetry.snapshot()
+            print_success(
+                f"Audit selesai untuk {ctx.domain} "
+                f"({tel['requests']} req, avg {tel['avg_latency_ms']}ms). Laporan: {', '.join(saved)}"
             )
 
-        links = [os.path.abspath(p) for p in saved]
-        if watch_mode and store is not None:
-            evaluate_and_alert_diff(
-                store, ctx.domain, scan_id, findings,
-                notify_channels=args.notify, report_links=links, proxy=ctx.proxy,
-            )
-        elif notifier.enabled():
-            notifier.send_scan_summary(ctx.domain, counts, findings, report_links=links)
+            if store is not None:
+                store.save_scan(
+                    scan_id=scan_id,
+                    target=target_raw,
+                    domain=ctx.domain,
+                    url=ctx.url,
+                    status="done",
+                    modules=ran_mods,
+                    options={"threads": ctx.threads, "timeout": ctx.timeout, "delay": ctx.delay, "format": ctx.report_format},
+                    counts=counts,
+                    findings=findings,
+                    telemetry=tel,
+                    saved_files=[os.path.basename(p) for p in saved],
+                    started_at=started,
+                    finished_at=time.time(),
+                )
 
-        if fail_on_triggered(ctx, args.fail_on):
-            worst_fail = True
+            links = [os.path.abspath(p) for p in saved]
+            if watch_mode and store is not None:
+                evaluate_and_alert_diff(
+                    store, ctx.domain, scan_id, findings,
+                    notify_channels=args.notify, report_links=links, proxy=ctx.proxy,
+                )
+            elif notifier.enabled():
+                notifier.send_scan_summary(ctx.domain, counts, findings, report_links=links)
+
+            if fail_on_triggered(ctx, args.fail_on):
+                worst_fail = True
+    finally:
+        if oast_client is not None:
+            oast_client.close()
 
     return worst_fail
 
@@ -677,7 +748,12 @@ def main():
     parser.add_argument("--http2", action="store_true", help="Aktifkan HTTP/2 multiplexing (memerlukan extra web-sentinel[http2])")
     parser.add_argument("--spa", action="store_true", help="Aktifkan headless SPA crawler (memerlukan extra web-sentinel[browser])")
     parser.add_argument("--auth-profile", help="File JSON profil autentikasi utama (form_login/json_login/bearer/basic)")
-    parser.add_argument("--auth-profile-secondary", help="File JSON profil autentikasi sekunder untuk differential access-control (Modul 12)")
+    parser.add_argument("--auth-profile-secondary", help="File JSON profil autentikasi sekunder untuk differential access-control & BOLA (Modul 12)")
+    parser.add_argument("--authz-write-probes", action="store_true", help="Uji otorisasi endpoint tulis OpenAPI (POST/PUT/PATCH/DELETE) dengan body kosong {} di Modul 12")
+    parser.add_argument("--oast-url", help="URL server OAST eksternal untuk deteksi Blind SSRF/XXE/Template (mendukung {{token}})")
+    parser.add_argument("--oast-poll-url", help="URL polling opsional untuk mengambil callback OAST eksternal")
+    parser.add_argument("--oast-listen", help="Jalankan HTTP OAST callback listener bawaan (contoh: 127.0.0.1:8899)")
+    parser.add_argument("--oast-public-url", help="URL publik iklan untuk listener OAST lokal di balik NAT/tunnel")
     parser.add_argument("-p", "--proxy", help="Upstream HTTP Proxy URL (contoh: http://127.0.0.1:8080)")
     parser.add_argument("-H", "--header", action="append", default=[], help="Custom HTTP header (bisa berulang)")
     parser.add_argument("--cookie", help="Session cookie string untuk authenticated audit")

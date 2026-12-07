@@ -187,6 +187,7 @@ class PersistentSession:
         cancel_event: threading.Event = None,
         telemetry: HttpTelemetry = None,
         http2: bool = False,
+        reauth_callback=None,
     ):
         self.timeout = timeout
         self.user_agent = user_agent or DEFAULT_USER_AGENT
@@ -202,6 +203,9 @@ class PersistentSession:
         self.cancel_event = cancel_event
         self.telemetry = telemetry if telemetry is not None else HttpTelemetry()
         self.http2_requested = bool(http2)
+        self.reauth_callback = reauth_callback
+        self._reauth_lock = threading.Lock()
+        self._reauth_in_progress = threading.local()
         self._httpx_client = None
         if self.http2_requested:
             try:
@@ -547,18 +551,45 @@ class PersistentSession:
         body=None,
         follow_redirects: bool = None,
         max_bytes: int = None,
+        allow_reauth: bool = True,
     ) -> dict:
-        """Execute an HTTP request, optionally following redirects up to max_redirects."""
+        """Execute an HTTP request, optionally following redirects and refreshing expired sessions on 401."""
         should_follow = self.follow_redirects if follow_redirects is None else follow_redirects
         current_url = url
         current_method = method.upper()
         current_body = body
         redirects = 0
+        reauthed = False
 
         while True:
             resp = self._send_once(
                 current_method, current_url, headers=headers, body=current_body, max_bytes=max_bytes
             )
+            if (
+                resp["status"] == 401
+                and allow_reauth
+                and not reauthed
+                and self.reauth_callback is not None
+                and not getattr(self._reauth_in_progress, "active", False)
+            ):
+                with self._reauth_lock:
+                    self._reauth_in_progress.active = True
+                    try:
+                        refreshed = bool(self.reauth_callback(self))
+                    except ScanCancelled:
+                        raise
+                    except Exception:
+                        refreshed = False
+                    finally:
+                        self._reauth_in_progress.active = False
+                if refreshed:
+                    reauthed = True
+                    current_url = url
+                    current_method = method.upper()
+                    current_body = body
+                    redirects = 0
+                    continue
+
             if not should_follow or resp["status"] not in (301, 302, 303, 307, 308):
                 return resp
 

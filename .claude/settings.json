@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python scripts/handoff_guard.py --runtime claude",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

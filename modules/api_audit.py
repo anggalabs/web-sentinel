@@ -2,7 +2,8 @@
 API-Aware Discovery, OpenAPI Security Coverage & GraphQL Deep Audit Module.
 
 Capabilities:
-- Discovers and parses OpenAPI 3.x / Swagger 2.0 specs into structured JSON DAST vectors
+- Discovers and parses OpenAPI 3.x / Swagger 2.0 specs (JSON and YAML) into structured DAST vectors
+- Extracts REST path parameters & write operations for DAST & Module 12 BOLA/BFLA audits
 - Audits OpenAPI specs for write operations missing declared security schemes
 - Deep-audits GraphQL endpoints (/graphql, /api/graphql, /v1/graphql):
   * Schema Introspection (POST JSON) & Query/Mutation discovery
@@ -12,22 +13,32 @@ Capabilities:
 """
 
 import json
+import re
 from urllib.parse import urljoin, urlparse
 
 from core.config import DEFAULT_TIMEOUT
 from core.concurrency import ScanCancelled
 from core.http_client import PersistentSession, managed_session, normalize_url, build_curl_reproducer
+from core.yaml_lite import load_yaml_text
 from core.ui import print_info, print_success, print_warning, Colors
 
 COMMON_SPEC_PATHS = [
     "/openapi.json",
+    "/openapi.yaml",
+    "/openapi.yml",
     "/swagger.json",
+    "/swagger.yaml",
+    "/swagger.yml",
     "/v2/api-docs",
     "/v3/api-docs",
     "/api/openapi.json",
+    "/api/openapi.yaml",
     "/api/swagger.json",
     "/docs/openapi.json",
+    "/docs/openapi.yaml",
 ]
+
+_PATH_PARAM_RE = re.compile(r"\{([^}/]+)\}")
 
 COMMON_GRAPHQL_PATHS = [
     "/graphql",
@@ -60,10 +71,34 @@ def _resolve_ref(doc: dict, schema: dict) -> dict:
     return node if isinstance(node, dict) else schema
 
 
+def _parse_spec_document(body: str):
+    """Parse an OpenAPI/Swagger spec from JSON or YAML text safely."""
+    text = (body or "").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            doc = json.loads(text)
+            return doc if isinstance(doc, dict) else None
+        except Exception:
+            return None
+    low = text[:1024].lower()
+    if ("openapi:" in low or "swagger:" in low) and "paths:" in text.lower():
+        try:
+            doc = load_yaml_text(text)
+            return doc if isinstance(doc, dict) else None
+        except Exception:
+            return None
+    return None
+
+
 def parse_openapi_spec(spec: dict, base_url: str) -> dict:
-    """Parse an OpenAPI 3.x or Swagger 2.0 JSON object into endpoints, DAST vectors & security gaps."""
+    """Parse an OpenAPI 3.x or Swagger 2.0 dict into endpoints, DAST vectors, templates & write ops."""
     if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
-        return {"endpoints": [], "vectors": [], "unauthenticated_ops": [], "version": "", "title": ""}
+        return {
+            "endpoints": [], "vectors": [], "unauthenticated_ops": [],
+            "resource_templates": [], "write_operations": [], "version": "", "title": "",
+        }
 
     version = str(spec.get("openapi") or spec.get("swagger") or "")
     title = str((spec.get("info") or {}).get("title") or "API")
@@ -83,22 +118,44 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
     endpoints = []
     vectors = []
     unauth_ops = []
+    resource_templates = []
+    write_operations = []
+    seen_templates = set()
 
-    for raw_path, methods_obj in list(spec["paths"].items())[:80]:
+    for raw_path, methods_obj in list(spec["paths"].items())[:120]:
         if not isinstance(methods_obj, dict):
             continue
-        concrete_path = raw_path
-        while "{" in concrete_path and "}" in concrete_path:
-            start = concrete_path.index("{")
-            end = concrete_path.index("}", start)
-            concrete_path = concrete_path[:start] + "1" + concrete_path[end + 1:]
-        full_url = f"{api_base}{concrete_path if concrete_path.startswith('/') else '/' + concrete_path}"
+        path_params = _PATH_PARAM_RE.findall(raw_path)
+        concrete_path = _PATH_PARAM_RE.sub("1", raw_path)
+        norm_raw = raw_path if raw_path.startswith("/") else "/" + raw_path
+        norm_concrete = concrete_path if concrete_path.startswith("/") else "/" + concrete_path
+        template_url = f"{api_base}{norm_raw}"
+        full_url = f"{api_base}{norm_concrete}"
+
+        if path_params and template_url not in seen_templates:
+            seen_templates.add(template_url)
+            resource_templates.append({
+                "template": template_url,
+                "sample_url": full_url,
+                "path_params": list(path_params),
+            })
 
         for method, op in methods_obj.items():
             m_upper = method.upper()
             if m_upper not in ("GET", "POST", "PUT", "PATCH", "DELETE") or not isinstance(op, dict):
                 continue
             endpoints.append(f"{m_upper} {full_url}")
+
+            if path_params and m_upper == "GET":
+                for pp in path_params:
+                    vectors.append({
+                        "method": "GET",
+                        "url": full_url,
+                        "url_template": template_url,
+                        "param": pp,
+                        "sibling_fields": {},
+                        "content_type": "path",
+                    })
 
             # OpenAPI security coverage check for write operations
             op_sec = op.get("security")
@@ -108,6 +165,7 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                 if lacks_auth and not any(pub in raw_path.lower() for pub in ("login", "register", "signup", "token", "health")):
                     unauth_ops.append(f"{m_upper} {raw_path}")
 
+            op_siblings = {}
             for p in op.get("parameters") or []:
                 p = _resolve_ref(spec, p)
                 if p.get("in") == "query" and p.get("name"):
@@ -123,6 +181,7 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                     props = schema.get("properties") or {}
                     siblings = {k: SAMPLE_BY_TYPE.get((v or {}).get("type", "string"), "test")
                                 for k, v in props.items() if isinstance(v, dict)}
+                    op_siblings.update(siblings)
                     for prop_name in props:
                         vectors.append({
                             "method": m_upper,
@@ -140,6 +199,7 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                 props = schema.get("properties") or {}
                 siblings = {k: SAMPLE_BY_TYPE.get((v or {}).get("type", "string"), "test")
                             for k, v in props.items() if isinstance(v, dict)}
+                op_siblings.update(siblings)
                 for prop_name in props:
                     vectors.append({
                         "method": m_upper,
@@ -149,13 +209,23 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                         "content_type": "json",
                     })
 
+            if m_upper in ("POST", "PUT", "PATCH", "DELETE"):
+                write_operations.append({
+                    "method": m_upper,
+                    "url": full_url,
+                    "raw_path": raw_path,
+                    "sample_body": op_siblings,
+                })
+
     return {
         "version": version,
         "title": title,
         "has_security_schemes": has_security_schemes,
         "endpoints": endpoints,
-        "vectors": vectors[:60],
+        "vectors": vectors[:100],
         "unauthenticated_ops": unauth_ops[:25],
+        "resource_templates": resource_templates[:40],
+        "write_operations": write_operations[:30],
     }
 
 
@@ -266,6 +336,8 @@ def run_api_discovery(
     graphql_found = []
     all_endpoints = []
     all_vectors = []
+    all_templates = []
+    all_write_ops = []
     findings = []
 
     with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=True,
@@ -274,11 +346,15 @@ def run_api_discovery(
             if cancel_event is not None and cancel_event.is_set():
                 break
             try:
-                resp = sess.request("GET", spec_url, headers={"Accept": "application/json"}, follow_redirects=True)
-                if resp["status"] != 200 or not resp["body"].strip().startswith("{"):
+                resp = sess.request(
+                    "GET", spec_url,
+                    headers={"Accept": "application/json, application/yaml, text/yaml, */*"},
+                    follow_redirects=True,
+                )
+                if resp["status"] != 200:
                     continue
-                doc = json.loads(resp["body"])
-                if not (doc.get("openapi") or doc.get("swagger")) or not isinstance(doc.get("paths"), dict):
+                doc = _parse_spec_document(resp.get("body", ""))
+                if not doc or not (doc.get("openapi") or doc.get("swagger")) or not isinstance(doc.get("paths"), dict):
                     continue
                 parsed_spec = parse_openapi_spec(doc, origin)
                 specs_found.append({
@@ -291,6 +367,8 @@ def run_api_discovery(
                 })
                 all_endpoints.extend(parsed_spec["endpoints"])
                 all_vectors.extend(parsed_spec["vectors"])
+                all_templates.extend(parsed_spec["resource_templates"])
+                all_write_ops.extend(parsed_spec["write_operations"])
                 findings.append({
                     "name": f"Exposed OpenAPI/Swagger Schema ({parsed_spec['title']})",
                     "severity": "MEDIUM",
@@ -345,7 +423,9 @@ def run_api_discovery(
     return {
         "specs_found": specs_found,
         "graphql_endpoints": graphql_found,
-        "endpoints": all_endpoints[:100],
-        "api_vectors": all_vectors[:60],
+        "endpoints": all_endpoints[:150],
+        "api_vectors": all_vectors[:100],
+        "resource_templates": all_templates[:40],
+        "write_operations": all_write_ops[:30],
         "findings": findings,
     }

@@ -1,0 +1,11 @@
+{
+  "auto-handoff-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python ../scripts/handoff_guard.py --runtime antigravity",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -96,6 +96,62 @@ KB = {
             "https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html",
         ],
     },
+    "ssrf": {
+        "cwe": "CWE-918",
+        "owasp": "A10:2021 Server-Side Request Forgery (SSRF)",
+        "owasp_api": "API7:2023 Server Side Request Forgery",
+        "asvs": "V12.6.1",
+        "cvss_score": 8.6,
+        "remediation": (
+            "Validasi dan allowlist domain/skema URL keluar di sisi server, blokir IP privat/"
+            "loopback/link-local (169.254.169.254), dan nonaktifkan redirect pada HTTP client internal."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html",
+        ],
+    },
+    "xxe": {
+        "cwe": "CWE-611",
+        "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V5.5.2",
+        "cvss_score": 8.2,
+        "remediation": (
+            "Nonaktifkan resolusi External Entities (DTD/XXE) pada parser XML di aplikasi "
+            "(mis. disallow-doctype-decl / defusedxml)."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/XML_External_Entity_Prevention_Cheat_Sheet.html",
+        ],
+    },
+    "bola": {
+        "cwe": "CWE-639",
+        "owasp": "A01:2021 Broken Access Control",
+        "owasp_api": "API1:2023 Broken Object Level Authorization",
+        "asvs": "V4.2.1",
+        "cvss_score": 8.2,
+        "remediation": (
+            "Verifikasi kepemilikan objek terhadap ID pengguna/tenant pada setiap akses record "
+            "di server (object-level check), jangan hanya mengandalkan ID acak atau autentikasi login."
+        ),
+        "references": [
+            "https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/",
+        ],
+    },
+    "bfla": {
+        "cwe": "CWE-285",
+        "owasp": "A01:2021 Broken Access Control",
+        "owasp_api": "API5:2023 Broken Function Level Authorization",
+        "asvs": "V4.1.3",
+        "cvss_score": 8.2,
+        "remediation": (
+            "Terapkan otorisasi berbasis peran/fungsi secara eksplisit di setiap metode HTTP "
+            "(POST/PUT/PATCH/DELETE) dan endpoint administratif dengan prinsip deny-by-default."
+        ),
+        "references": [
+            "https://owasp.org/API-Security/editions/2023/en/0xa5-broken-function-level-authorization/",
+        ],
+    },
     "broken access control": {
         "cwe": "CWE-284",
         "owasp": "A01:2021 Broken Access Control",
@@ -365,7 +421,11 @@ _MATCH_ORDER = [
     ("dom sink", ("dom sink", "dangerouslysetinnerhtml", "dynamic evaluation")),
     ("cross-site scripting", ("cross-site scripting", "xss")),
     ("path traversal", ("path traversal", "lfi", "local file inclusion")),
-    ("broken access control", ("broken access control", "access control", "bola", "idor")),
+    ("ssrf", ("ssrf", "server-side request forgery")),
+    ("xxe", ("xxe", "xml external entity")),
+    ("bola", ("bola", "idor", "object level authorization")),
+    ("bfla", ("bfla", "function level authorization", "write method without authorization")),
+    ("broken access control", ("broken access control", "access control")),
     ("jwt hygiene", ("jwt", "json web token")),
     ("open redirect", ("open redirect",)),
     ("csrf", ("csrf", "anti-csrf", "cross-site request forgery")),

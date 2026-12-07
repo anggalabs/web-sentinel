@@ -18,6 +18,9 @@ _CORRELATED_FIELDS = (
     "discovered_subdomains",
     "historical_urls",
     "api_vectors",
+    "api_endpoints",
+    "api_resource_templates",
+    "api_write_ops",
     "discovered_tokens",
 )
 

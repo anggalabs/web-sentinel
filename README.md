@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-5.0.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.1.0-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -44,16 +44,18 @@ on Linux, macOS, Windows, and Termux (Android).
 
 ## Why Web-Sentinel
 
-- **Zero external dependencies.** Built entirely on the Python standard library. Nothing to
-  install, nothing to audit for supply-chain risk, and it runs anywhere Python ≥ 3.8 runs.
-- **Correlated pipeline.** Modules feed one another: detected technologies sharpen the
-  fuzzer, discovered package versions drive CVE lookups, and crawled forms/parameters (plus
-  historical URLs) become DAST test vectors.
-- **Report-grade output.** Every finding is enriched with OWASP Top 10 and CWE references
-  plus remediation guidance, and exports to Markdown, JSON, self-contained HTML, and SARIF.
-- **Safe by default.** The web dashboard binds to localhost, validates the `Host` header,
-  blocks cross-origin writes, and renders all scan data as text. Active injection tests are
-  non-destructive and re-confirmed to limit false positives.
+- **Hybrid zero-dependency core.** Runs 100% on the Python standard library by default
+  (nothing to install, works on Linux, macOS, Windows, Termux, and air-gapped CI), with
+  optional extras (`yaml`, `http2`, `browser`) probed via `core/capabilities.py`.
+- **Correlated pipeline (Modules 1–12).** Modules feed one another: detected technologies
+  sharpen the fuzzer, discovered package/banner versions drive CVE lookups, crawled
+  forms/OpenAPI/GraphQL/SPA vectors feed DAST, and auth contexts drive access-control checks.
+- **Compliance-grade reporting.** Every finding is enriched with OWASP Top 10, OWASP API
+  Top 10, OWASP ASVS v4.0, CWE, CVSS baseline, and redacted `curl` PoC reproducers, and
+  exports to Markdown, JSON, self-contained HTML, SARIF 2.1.0, JUnit XML, and CSV.
+- **Safe by default.** The web dashboard binds to localhost, supports optional `--auth-token`
+  protection, validates the `Host` header, blocks cross-origin writes, and renders scan data
+  strictly as text. Active injection tests are non-destructive and re-confirmed.
 
 ---
 
@@ -73,36 +75,49 @@ on Linux, macOS, Windows, and Termux (Android).
 - **Security headers (presence + policy quality), WAF, cookie flags & tech fingerprinting**,
   flagging permissive CSP/HSTS/XFO values and cross-referencing JS libraries & server banners
   against OSV.dev.
-- **Concurrent spider & crawler** seeded from `robots.txt`/`sitemap.xml`, parsing links, forms
-  (with passive anti-CSRF checks), external JS, exposed source maps (`.js.map`), hardcoded
-  secrets (with Shannon entropy filtering), hidden query parameters (Arjun-style mining), and
-  **OpenAPI/Swagger schemas** for JSON-body DAST.
+- **Concurrent spider, API & SPA crawler** seeded from `robots.txt`/`sitemap.xml`, parsing links,
+  forms (with passive anti-CSRF checks), external JS, exposed source maps (`.js.map`),
+  hardcoded secrets (with Shannon entropy filtering), hidden query parameters (Arjun-style
+  mining), **OpenAPI/Swagger schemas**, **GraphQL deep audit** (introspection, field
+  suggestions, batching), and optional **Playwright SPA rendering** (`--spa`) + DOM sink checks.
 - **Sensitive-file & directory fuzzing** with Soft-404 calibration and connection pooling.
 - **Misconfiguration audit**: CORS reflection, clickjacking protection, and risky HTTP
   methods (`OPTIONS`/`TRACE`).
 
-### Vulnerability detection
-- **Template engine v2** with `status`, `word`, `header`, `regex`, `size`, `duration`, and
-  `negative` matchers, **extractors**, **multi-step chained requests**, dynamic variables,
-  `--tags`/`--severity` filters, custom `--templates-dir`, and schema validation — 35 bundled rules.
+### Vulnerability & Auth Detection
+- **Template engine v3** supporting both `.json` and Nuclei-compatible `.yaml`/`.yml` rules
+  (with pure-Python `yaml_lite` fallback), `status`, `word`, `header`, `regex`, `size`,
+  `duration`, `oast`, and `negative` matchers, **extractors**, **multi-step chained requests**,
+  dynamic variables (`{{oast-url}}`), `--tags`/`--severity` filters, `--update-templates`,
+  custom `--templates-dir`, and schema validation — **60 bundled rules** (35 JSON + 25 YAML).
 - **Threat intelligence**: Shodan InternetDB (keyless) and OSV.dev, with CVE severity
   derived from real CVSS scores.
-- **Active DAST** against discovered parameters, forms (`GET`/`POST`), and **OpenAPI JSON API bodies**:
+- **Active DAST** against discovered parameters, forms (`GET`/`POST`), **REST path parameters**,
+  and **OpenAPI/SPA JSON API bodies**:
   - SQL injection — error-based, **boolean-blind**, and **time-blind**
   - Reflected XSS, Path Traversal / LFI, Open Redirect
   - **Server-Side Template Injection (SSTI)**
   - **OS command injection** (time-based)
+  - **SSRF (Cloud IMDSv1 + OAST Blind SSRF)** & **OAST Blind XXE** (`--oast-listen` / `--oast-url`)
   - Fast checks run concurrently; blind/time-based tests remain sequential and re-confirmed.
+- **Authentication, JWT & Access Control** (Module 12 + `core/auth.py`): declarative auth
+  profiles (`headers`, `basic`, `bearer`, `form_login`, `json_login`) with pre-login CSRF
+  extraction & auto-`401` refresh, passive + **active JWT verification** (`alg:none`/tampered
+  signature replay, `jwk`/`jku`/`x5u`), multi-context differential replay, **cross-account
+  BOLA/IDOR**, and optional **BFLA** write-method checks (`--authz-write-probes`).
 
-### Reporting, Persistence & Monitoring
-- Executive reports in **Markdown, JSON, HTML, and SARIF 2.1.0** with **Risk Score (0–100)**
-  and HTTP telemetry.
-- **SQLite persistence** (`websentinel.db`) for scan history, risk trend charts, finding
-  triage (`open` / `false_positive` / `accepted_risk` / `fixed`), and scheduled monitoring.
+### Reporting, Persistence & Extensibility
+- Executive reports in **Markdown, JSON, HTML, SARIF 2.1.0, JUnit XML, and formula-safe CSV**
+  with **Risk Score (0–100)**, **Compliance Scorecard**, **PoC `curl` commands**, and HTTP telemetry.
+- **SQLite persistence & Checkpoint/Resume** (`websentinel.db`) for scan history, risk trend
+  charts, finding triage (`open` / `false_positive` / `accepted_risk` / `fixed`), scheduled
+  monitoring, and mid-scan `--resume <scan_id>`.
+- **Official Plugin SDK** (`--plugins-dir` / `web_sentinel.plugins`) for custom `AuditPlugin` modules.
 - **Config profiles** (`--config`) and **suppression baselines** (`--ignore`) respected by
   reports and `--fail-on`.
-- **Interactive web dashboard v2** (`--web`) with concurrent scans, real-time **SSE** live
-  console, instant cooperative cancel, finding triage, Template Playground, optional
+- **Interactive web dashboard v3** (`--web`) with concurrent scans, real-time **SSE** live
+  console, instant cooperative cancel, capabilities indicator, Compliance Scorecard, Copy PoC
+  `curl`, checkpoint resume, finding triage, JSON+YAML Template Playground, optional
   `--auth-token`, and SVG risk trend monitoring (`#/monitor`).
 - **Continuous monitoring** (`--watch <minutes>`) & notifications to Telegram, Discord, Slack,
   and Generic JSON Webhooks.
@@ -139,8 +154,11 @@ python sentinel.py --help
 ## Quick Start
 
 ```bash
-# Full automated audit (modules 1–9) with Markdown, JSON, HTML & SARIF reports
+# Full automated audit (modules 1–12) with Markdown, JSON, HTML & SARIF reports
 web-sentinel -t example.com --all
+
+# Export all 6 formats including JUnit XML and CSV
+web-sentinel -t example.com --all --format full
 
 # Launch the interactive web dashboard
 web-sentinel --web
@@ -170,12 +188,12 @@ The dashboard lets you choose modules via presets, configure scope and options, 
 remediation), per-module results, saved reports, and the template catalog. You can also
 **compare a report against a previous scan** to see new, fixed, and regressed findings.
 
-Keyboard shortcuts: `N` new scan · `S` scans · `R` reports · `T` templates · `/` search ·
-`1`–`4` switch result tabs · `?` help. The active tab and module are stored in the URL, so
-back, refresh, and bookmarks return to the same view.
+Keyboard shortcuts: `N` new scan · `S` scans · `R` reports · `T` templates · `M` monitor ·
+`/` search · `1`–`4` switch result tabs · `?` help. The active tab and module are stored in
+the URL, so back, refresh, and bookmarks return to the same view.
 
-> **Note:** the dashboard has no authentication. Bind it beyond `127.0.0.1`
-> (e.g. `--host 0.0.0.0`) only on trusted networks.
+> **Note:** Enable authentication via `--auth-token <SECRET>` (or `WEBSENTINEL_UI_TOKEN`)
+> whenever binding beyond `127.0.0.1` (e.g. `--host 0.0.0.0`) on shared networks.
 
 ### Command-line automation
 
@@ -224,66 +242,73 @@ export WEBSENTINEL_DISCORD_WEBHOOK="https://discord.com/api/webhooks/..."
 web-sentinel -t example.com --all --notify discord
 ```
 
-| Channel  | Required environment variables                                   |
-| :------- | :--------------------------------------------------------------- |
-| Telegram | `WEBSENTINEL_TELEGRAM_TOKEN`, `WEBSENTINEL_TELEGRAM_CHAT`         |
-| Discord  | `WEBSENTINEL_DISCORD_WEBHOOK`                                     |
+| Channel | Required environment variables |
+| :------ | :----------------------------- |
+| Telegram | `WEBSENTINEL_TELEGRAM_TOKEN`, `WEBSENTINEL_TELEGRAM_CHAT` |
+| Discord | `WEBSENTINEL_DISCORD_WEBHOOK` |
+| Slack | `WEBSENTINEL_SLACK_WEBHOOK` |
+| Generic Webhook | `WEBSENTINEL_WEBHOOK_URL` |
 
 ---
 
 ## Module Reference
 
-Modules run in order (1 → 9) so results can be correlated downstream.
+Modules run in order (1 → 12) so results can be correlated downstream.
 
 | # | Module | Type | Description |
 |:-:| :----- | :--- | :---------- |
 | 1 | Subdomain Enumeration | Passive | Multi-source OSINT (CT logs, Wayback, OTX, HackerTarget, RapidDNS) + wildcard-safe DNS. |
 | 2 | Port & Service Scanner | Active | Banner-first probe of common web and infrastructure ports. |
 | 3 | Security Headers & Tech | Passive | Security header presence + policy quality (`WEAK`), WAF, cookies & tech/banner versions. |
-| 4 | Web Spider, Secrets & API | Active | Concurrent crawler, `robots.txt`/`sitemap.xml`, secrets, CSRF check, OpenAPI discovery & param mining. |
+| 4 | Web Spider, Secrets & API | Active | Concurrent crawler, `robots.txt`/`sitemap.xml`, secrets, CSRF check, OpenAPI/GraphQL audit, param mining & optional SPA (`--spa`). |
 | 5 | Sensitive Files & Fuzzer | Active | Directory/file fuzzing with Soft-404 calibration. |
-| 6 | Misconfiguration Audit | Active | CORS, clickjacking, and risky HTTP methods. |
-| 7 | Template Scanner v2 | Active | 35 JSON rules with extractors, multi-step requests, tags/severity filters & custom templates. |
+| 6 | Misconfiguration Audit | Active | CORS, clickjacking, and risky HTTP methods (`OPTIONS`/`TRACE`) with PoC `curl`. |
+| 7 | Template Scanner v3 | Active | 60 JSON & Nuclei-style YAML rules with extractors, multi-step requests, tags/severity filters & custom templates. |
 | 8 | Threat Intelligence & CVE | Passive | Shodan InternetDB + OSV.dev (JS libs + server banners), CVSS-derived severity. |
 | 9 | Active DAST Injection | Intrusive | SQLi (error/blind/time), XSS, LFI, open redirect, SSTI, cmd injection across GET/POST/JSON APIs. |
 | 10 | TLS/SSL & Certificate Audit | Passive | Cert validity, trust chain, SAN subdomains, deprecated protocols & weak ciphers. |
 | 11 | DNS & Email Security | Passive | SPF, DMARC, CAA, NS redundancy & passive dangling CNAME hygiene via DoH. |
 | 12 | Auth, JWT & Access Control | Active | Passive JWT hygiene (`alg:none`, `exp`, PII) & multi-context differential access-control replay. |
 
-Select modules with `-m` (e.g. `-m 3,4,9`) or run everything with `--all`.
+Select modules with `-m` (e.g. `-m 3,4,7,12`) or run everything with `--all`.
 
 ---
 
 ## Detection Templates
 
-Module 7 loads JSON rules from the `templates/` directory. Each rule declares a request and
-a set of matchers (`status`, `word`, `header`, `regex`, `negative`) and may include
-**extractors** that pull values (versions, keys, tokens) out of matching responses.
+Module 7 loads `.json`, `.yaml`, and `.yml` rules from `templates/` (and optional `--templates-dir`).
+Each rule declares one or more requests and matchers (`status`, `word`, `header`, `regex`, `size`,
+`duration`, `negative`) and may include **extractors** that pull values (versions, keys, tokens)
+from matching responses.
 
-The 27 bundled templates cover exposures such as `.env`/`.git`/backup leaks, Docker
-Registry, Elasticsearch, Firebase, GraphQL introspection, Spring Boot Actuator (including
-heap dumps), Laravel debug mode, Jenkins, Grafana, phpMyAdmin/Adminer, the Kubernetes API,
-AWS credentials, SSH private keys, `.DS_Store`, Prometheus metrics, and WordPress user
-enumeration.
+The **60 bundled templates** (35 JSON + 25 Nuclei-compatible YAML) cover exposures such as
+`.env`/`.git`/backup leaks, Terraform state, kubeconfig, Docker Compose/Registry, Elasticsearch,
+Firebase, GraphQL/GraphiQL, Spring Boot Actuator, Laravel/Django/Werkzeug debug logs, Jenkins,
+Grafana, Kibana, phpMyAdmin/Adminer, Kubernetes/Consul APIs, AWS/npm/PyPI credentials, SSH
+private keys, `.DS_Store`, Prometheus metrics, Swagger/FastAPI docs, and WordPress exposures.
 
-Adding a rule is as simple as dropping a new `.json` file into `templates/`.
+Drop a new `.json` or `.yaml` rule into `templates/`, validate with `--validate-templates`, or
+fetch community packs with `--update-templates <URL>`.
 
 ---
 
 ## Reports
 
 Reports are written to the output directory (`-o`, default `reports/`) with timestamped
-filenames. Select formats with `--format {all,md,json,html,sarif}`.
+filenames. Select formats with `--format {all,full,md,json,html,sarif,junit,csv}` (`all` writes
+MD/JSON/HTML/SARIF; `full` exports all 6 including JUnit XML and CSV).
 
 | Format | Purpose |
 | :----- | :------ |
-| **HTML** | Self-contained executive report with a severity summary and remediation guidance. |
+| **HTML** | Self-contained executive report with Compliance Scorecard, PoC `curl` & remediation. |
 | **Markdown** | Portable report for tickets, wikis, and pull requests. |
 | **JSON** | Machine-readable output with aggregated, enriched findings. |
-| **SARIF** | SARIF 2.1.0 for GitHub code scanning and other CI tooling. |
+| **SARIF** | SARIF 2.1.0 for GitHub Code Scanning and CI security ingestion. |
+| **JUnit XML** | Test-suite integration for Jenkins, GitLab CI, and CI/CD dashboards. |
+| **CSV** | Formula-injection-safe tabular export (`csv_safe`) for spreadsheets & GRC tools. |
 
-Every finding carries a severity, OWASP Top 10 category, CWE identifier, location, evidence,
-and remediation advice.
+Every finding carries severity, CVSS baseline, confidence tier, OWASP Top 10 / API Top 10 / ASVS
+v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remediation advice.
 
 ---
 
@@ -291,16 +316,27 @@ and remediation advice.
 
 | Option | Description |
 | :----- | :---------- |
+| `-V, --version` | Print version and active capabilities (`yaml`, `http2`, `browser_spa`) and exit. |
 | `-t, --target` | Target domain or URL. |
 | `-l, --list` | File of targets (one per line) for bulk scanning. |
 | `--config` | Reusable JSON scan configuration profile. |
 | `--ignore` | Suppression baseline JSON file (`.websentinel-ignore.json`). |
-| `--all` | Run all modules (1–11). |
-| `-m, --modules` | Comma-separated module selection (e.g. `3,4,7,10,11`). |
+| `--resume` | Resume an interrupted scan from SQLite checkpoint (`SCAN_ID`). |
+| `--all` | Run all modules (1–12). |
+| `-m, --modules` | Comma-separated module selection (e.g. `3,4,7,10,11,12`). |
 | `-w, --wordlist` | Custom wordlist for directory fuzzing. |
-| `--templates-dir` | Additional directory of custom JSON detection templates. |
+| `--templates-dir` | Additional directory of custom JSON/YAML detection templates. |
+| `--update-templates` | Download and validate a `.zip`/template bundle into `~/.websentinel/templates`. |
+| `--plugins-dir` | Directory containing custom `AuditPlugin` (`.py`) plugins. |
 | `--tags`, `--severity` | Filter templates by comma-separated tags or severities. |
-| `--validate-templates` | Validate all bundled and custom JSON templates and exit. |
+| `--validate-templates` | Validate all bundled and custom JSON/YAML templates and exit. |
+| `--http2` | Enable HTTP/2 multiplexing (requires `web-sentinel[http2]`). |
+| `--spa` | Enable headless Playwright SPA crawler (requires `web-sentinel[browser]`). |
+| `--auth-profile` | Primary auth profile JSON (`form_login`/`json_login`/`bearer`/`basic`, supports `pre_login_url` CSRF & `refresh_url`). |
+| `--auth-profile-secondary` | Secondary auth profile JSON for differential access-control & BOLA/IDOR checks (Module 12). |
+| `--authz-write-probes` | Enable non-destructive `{}` BFLA authorization probes on OpenAPI `POST`/`PUT`/`PATCH`/`DELETE` endpoints. |
+| `--oast-url`, `--oast-poll-url` | External OAST callback server & optional polling URL for Blind SSRF/XXE/Template verification. |
+| `--oast-listen`, `--oast-public-url` | Start built-in pure-stdlib HTTP OAST listener (e.g. `127.0.0.1:8899`) and optional public URL override. |
 | `-p, --proxy` | Upstream HTTP proxy (Burp Suite / OWASP ZAP). |
 | `-H, --header` | Custom HTTP header (repeatable). |
 | `--cookie` | Session cookie for authenticated audits. |
@@ -311,8 +347,8 @@ and remediation advice.
 | `--timeout` | HTTP timeout in seconds (default `5.0`). |
 | `--delay` | Delay between requests in seconds (rate limiting). |
 | `-o, --output` | Report output directory (default `reports`). |
-| `--db` | SQLite history/triage database path (default `<output>/websentinel.db`). |
-| `--format` | Report format: `all`, `md`, `json`, `html`, `sarif`. |
+| `--db` | SQLite history/triage/checkpoint database path (default `<output>/websentinel.db`). |
+| `--format` | Report format: `all`, `full`, `md`, `json`, `html`, `sarif`, `junit`, `csv`. |
 | `--fail-on` | Non-zero exit when non-suppressed findings reach this severity (CI/CD). |
 | `--notify` | Send summary/diff alerts to `telegram`, `discord`, `slack`, `webhook`, or `all`. |
 | `--watch` | Continuous monitoring loop: rescan every N minutes and alert on new/regressed findings. |
@@ -325,31 +361,56 @@ and remediation advice.
 
 ```text
 web-sentinel/
-├── sentinel.py               # CLI entry point, pipeline orchestration, interactive menu
-├── pyproject.toml            # Packaging (PEP 621)
+├── sentinel.py               # CLI entry point, pipeline orchestration (1–12), interactive menu
+├── pyproject.toml            # Packaging (PEP 621, zero-dep core + optional extras)
+├── Dockerfile                # Multi-stage non-root container image
+├── action.yml                # Reusable GitHub Action with SARIF upload
+├── AGENTS.md                 # Static architecture, invariants & cross-agent handoff protocol
+├── CLAUDE.md                 # Claude Code entry point (@AGENTS.md + @HANDOFF.md)
+├── GEMINI.md                 # Gemini CLI / Antigravity entry point
+├── HANDOFF.md                # Active session state (<= 60 lines) for cross-agent switching
 ├── core/
-│   ├── http_client.py        # Keep-alive HTTP client, redirects, rate limiting, proxy tunneling
+│   ├── auth.py               # Declarative Auth Profile Engine (form/json login, bearer, basic)
+│   ├── capabilities.py       # Optional extras probing (yaml, http2, browser_spa)
+│   ├── checkpoint.py         # Mid-scan SQLite checkpoint save/restore (--resume)
+│   ├── concurrency.py        # ScanThreadPool & cooperative ScanCancelled
 │   ├── config.py             # Ports, WAF signatures, wordlists, version constant
-│   ├── ui.py                 # ANSI output, tables, UTF-8 output handling
-│   ├── knowledge.py          # OWASP/CWE mapping and remediation guidance
+│   ├── config_profile.py     # JSON scan profiles & .websentinel-ignore.json suppression
 │   ├── diff.py               # Scan-to-scan comparison (new/fixed/regressed)
-│   ├── notify.py             # Telegram & Discord notifications
-│   └── reporter.py           # Markdown, JSON, HTML & SARIF report generation
+│   ├── http_client.py        # Keep-alive HTTP client, HTTP/2 adapter, PoC curl builder
+│   ├── knowledge.py          # OWASP/API/ASVS/CWE/CVSS mapping and remediation guidance
+│   ├── monitor.py            # Continuous monitoring (--watch) & dashboard schedule runner
+│   ├── notify.py             # Telegram, Discord, Slack & Generic Webhook notifications
+│   ├── oast.py               # Pure-stdlib OAST callback listener & external poller
+│   ├── plugin_loader.py      # AuditPlugin SDK (--plugins-dir & entry points)
+│   ├── reporter.py           # Markdown, JSON, HTML, SARIF, JUnit XML & CSV exporters
+│   ├── scope.py              # Unified URL scope & --exclude matcher
+│   ├── secrets.py            # Entropy-filtered hardcoded secret detector
+│   ├── storage.py            # Thread-safe SQLite store (scans, findings, triage, schedules)
+│   ├── ui.py                 # ANSI output, tables, UTF-8 output handling
+│   └── yaml_lite.py          # Pure-Python YAML subset parser with PyYAML delegation
 ├── modules/
 │   ├── subdomains.py         # Passive CT logs & wildcard-safe DNS resolution
 │   ├── osint_sources.py      # Wayback, OTX, HackerTarget & RapidDNS (keyless)
 │   ├── ports.py              # Banner-first TCP port scanner
-│   ├── headers_tech.py       # Security headers, WAF, cookies & versions
-│   ├── crawler.py            # Spider: HTML, forms, external JS & source maps
+│   ├── headers_tech.py       # Security headers quality, WAF, cookies & versions
+│   ├── crawler.py            # Spider: HTML, forms, external JS, secrets & source maps
+│   ├── param_miner.py        # Hidden query parameter mining
+│   ├── api_audit.py          # OpenAPI/Swagger JSON vectors & GraphQL deep audit
+│   ├── spa_crawler.py        # Optional Playwright SPA crawler & DOM sink scanner
 │   ├── fuzzer.py             # Soft-404-calibrated directory fuzzer
 │   ├── misconfigs.py         # CORS, clickjacking & HTTP method audit
-│   ├── templates_scanner.py  # Template engine with matchers & extractors
+│   ├── templates_scanner.py  # Template Engine v3 (JSON + YAML, extractors, multi-step)
 │   ├── threat_intel.py       # Shodan InternetDB & OSV.dev CVE hunter
-│   └── dast_scanner.py       # Active DAST (SQLi, XSS, LFI, redirect, SSTI, cmd injection)
+│   ├── dast_scanner.py       # Active DAST (SQLi, XSS, LFI, redirect, SSTI, cmd injection)
+│   ├── tls_audit.py          # TLS/SSL cert & cipher audit
+│   ├── dns_audit.py          # DoH SPF, DMARC, CAA, NS & dangling CNAME hygiene
+│   └── auth_audit.py         # JWT hygiene & multi-context differential access-control audit
 ├── webui/
-│   ├── server.py             # Dashboard: HTTP API, job queue & live console capture
+│   ├── server.py             # Dashboard v3: HTTP API, JobManager, SSE live stream
 │   └── static/               # Single-page app (no CDN, no external assets)
-├── templates/                # 27 JSON detection rules
+├── templates/                # 60 detection rules (35 JSON + 25 Nuclei-style YAML)
+├── scripts/                  # Cross-platform verification & auto-handoff helpers
 ├── tests/                    # Offline unit & end-to-end tests
 └── reports/                  # Generated scan reports
 ```
@@ -361,7 +422,9 @@ web-sentinel/
 The full suite runs offline against a local mock HTTP server — no internet access required:
 
 ```bash
-python -m unittest discover -s tests -v
+python scripts/verify.py
+# or directly:
+python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
 ---
@@ -380,11 +443,11 @@ the consequences of using this tool. The authors accept no liability for misuse.
 
 Contributions are welcome. A few guidelines:
 
-- Keep the **zero-dependency** rule — standard library only.
-- Add or update tests under `tests/`; the suite must pass offline.
-- New detection rules go in `templates/` as self-contained `.json` files.
-- Follow the existing module structure and return shapes so results flow through the
-  reporter and dashboard unchanged.
+- Keep the **core 100% pure Python stdlib** — new third-party integrations belong behind optional extras and `core/capabilities.py`.
+- Add or update tests under `tests/`; the suite must pass offline with `-W error::ResourceWarning`.
+- New detection rules go in `templates/` as self-contained `.json` or `.yaml` files (verified with `--validate-templates`).
+- Follow the existing module structure and return shapes so results flow through the reporter and dashboard unchanged.
+- Update `HANDOFF.md` at the end of AI-assisted sessions to keep multi-agent handoffs lightweight.
 
 ---
 
