@@ -16,7 +16,7 @@ import ipaddress
 import urllib.parse
 
 from core.config import DEFAULT_TIMEOUT, VERSION
-from core.http_client import PersistentSession, managed_session
+from core.http_client import PersistentSession, managed_session, build_curl_reproducer
 from core.ui import print_info, print_success, print_warning, print_danger, print_table, Colors
 
 # Known cloud hosting CNAME targets that warrant attention when dangling (NXDOMAIN / unresolvable)
@@ -39,6 +39,24 @@ CLOUD_CNAME_SIGNATURES = {
     "bitbucket.io": "Bitbucket",
     "surge.sh": "Surge.sh",
     "zendesk.com": "Zendesk",
+}
+
+TAKEOVER_FINGERPRINTS = {
+    "GitHub Pages": ["There isn't a GitHub Pages site here", "For root URLs (like http://example.com/) you must provide an index.html file"],
+    "AWS (S3/CloudFront/ElasticBeanstalk)": ["NoSuchBucket", "The specified bucket does not exist"],
+    "Heroku": ["No such app", "herokucdn.com/error-pages/no-such-app"],
+    "Azure App Service": ["404 Web Site not found", "Error 404 - Web app not found"],
+    "Azure Cloud": ["404 Web Site not found"],
+    "Azure Traffic Manager": ["404 Web Site not found"],
+    "Netlify": ["Not Found - Request ID"],
+    "Vercel": ["The deployment could not be found", "DEPLOYMENT_NOT_FOUND"],
+    "Fastly": ["Fastly error: unknown domain"],
+    "Pantheon": ["404 error unknown site", "do not know of the site which you seek"],
+    "Shopify": ["Sorry, this shop is currently unavailable"],
+    "Ghost": ["The thing you were looking for is no longer here"],
+    "Bitbucket": ["Repository not found"],
+    "Surge.sh": ["project not found"],
+    "Zendesk": ["Help Center Closed", "Oops, this help center no longer exists"],
 }
 
 
@@ -175,25 +193,49 @@ def analyze_dns_records(
             "evidence": f"Only 1 NS record found ({ns_records[0]}); RFC 2182 recommends at least 2 redundant NS.",
         })
 
-    # 5. Dangling CNAME hygiene
+    # 5. Dangling CNAME & HTTP-verified Subdomain Takeover
     dangling_cnames = []
     for item in (cname_checks or []):
         sub = item.get("subdomain", "")
         cname = str(item.get("cname", "")).lower().rstrip(".")
         target_status = item.get("target_status", 0)
         resolves = item.get("resolves", True)
+        http_body = str(item.get("http_body") or "")
+        http_url = str(item.get("http_url") or f"https://{sub}")
         if not cname:
             continue
         matched_provider = next(
             (provider for suffix, provider in CLOUD_CNAME_SIGNATURES.items() if cname.endswith(suffix)),
             None,
         )
-        if matched_provider and (target_status == 3 or not resolves):  # Status 3 = NXDOMAIN
-            dangling_cnames.append({"subdomain": sub, "cname": cname, "provider": matched_provider})
+        if not matched_provider:
+            continue
+
+        fp_match = next(
+            (fp for fp in TAKEOVER_FINGERPRINTS.get(matched_provider, ()) if fp.lower() in http_body.lower()),
+            None,
+        )
+        if fp_match:
+            dangling_cnames.append({"subdomain": sub, "cname": cname, "provider": matched_provider, "verified": True})
+            findings.append({
+                "name": f"Confirmed Subdomain Takeover ({matched_provider})",
+                "severity": "CRITICAL",
+                "location": sub,
+                "url": http_url,
+                "confidence": "confirmed",
+                "evidence": (
+                    f"Subdomain CNAME '{cname}' ({matched_provider}) returned unclaimed fingerprint "
+                    f"'{fp_match}' at {http_url}."
+                ),
+                "poc_curl": build_curl_reproducer("GET", http_url),
+            })
+        elif target_status == 3 or not resolves:  # Status 3 = NXDOMAIN
+            dangling_cnames.append({"subdomain": sub, "cname": cname, "provider": matched_provider, "verified": False})
             findings.append({
                 "name": f"Potential Dangling CNAME ({matched_provider})",
                 "severity": "HIGH",
                 "location": sub,
+                "confidence": "likely",
                 "evidence": f"Subdomain CNAME '{cname}' ({matched_provider}) does not resolve (NXDOMAIN); review for takeover hygiene.",
             })
 
@@ -216,8 +258,9 @@ def run_dns_audit(
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
     resolver=None,
+    http_prober=None,
 ) -> dict:
-    """Audit SPF, DMARC, CAA, MX/NS, and potential dangling CNAMEs via DoH."""
+    """Audit SPF, DMARC, CAA, MX/NS, dangling CNAMEs, and HTTP-verified subdomain takeovers."""
     print_info(f"Auditing DNS & Email Security Hygiene for: {Colors.BOLD}{domain}{Colors.RESET}")
 
     if _is_ip_or_local(domain) and resolver is None:
@@ -235,6 +278,19 @@ def run_dns_audit(
                 return resolver(name, rtype)
             return doh_query(name, rtype, session=sess, timeout=timeout)
 
+        def _probe_takeover_http(sub_host: str) -> tuple:
+            if http_prober is not None:
+                return http_prober(sub_host)
+            for scheme in ("https", "http"):
+                url = f"{scheme}://{sub_host}"
+                try:
+                    r = sess.request("GET", url, follow_redirects=False, max_bytes=65536)
+                    if r.get("status"):
+                        return r["status"], r.get("body", ""), url
+                except Exception:
+                    continue
+            return 0, "", f"https://{sub_host}"
+
         txt_res = _resolve(domain, "TXT")
         dmarc_res = _resolve(f"_dmarc.{domain}", "TXT")
         caa_res = _resolve(domain, "CAA")
@@ -242,7 +298,7 @@ def run_dns_audit(
         ns_res = _resolve(domain, "NS")
 
         cname_checks = []
-        for sub in list(subdomains or [])[:20]:
+        for sub in list(subdomains or [])[:60]:
             if not sub or sub == domain:
                 continue
             cn_res = _resolve(sub, "CNAME")
@@ -256,11 +312,20 @@ def run_dns_audit(
                         resolves = True
                     except Exception:
                         resolves = False
+
+                is_cloud = any(cname_target.lower().endswith(sfx) for sfx in CLOUD_CNAME_SIGNATURES)
+                http_status, http_body, http_url = (0, "", f"https://{sub}")
+                if is_cloud:
+                    http_status, http_body, http_url = _probe_takeover_http(sub)
+
                 cname_checks.append({
                     "subdomain": sub,
                     "cname": cname_target,
                     "target_status": a_res.get("status", 0),
                     "resolves": resolves,
+                    "http_status": http_status,
+                    "http_body": http_body,
+                    "http_url": http_url,
                 })
 
     result = analyze_dns_records(

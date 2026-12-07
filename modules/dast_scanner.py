@@ -22,16 +22,29 @@ from core.ui import print_info, print_success, print_warning, print_danger, prin
 
 SQLI_ERROR_PATTERNS = [
     (re.compile(r"(SQL syntax.*MySQL|Warning.*mysql_|valid MySQL result|MySqlClient\.)", re.I), "MySQL"),
-    (re.compile(r"(PostgreSQL.*ERROR|Warning.*\bpg_|valid PostgreSQL result|Npgsql\.)", re.I), "PostgreSQL"),
+    (re.compile(r"(PostgreSQL.*ERROR|Warning.*\bpg_|valid PostgreSQL result|Npgsql\.|unterminated quoted string at or near)", re.I), "PostgreSQL"),
     (re.compile(r"(Driver.*SQL[\-\_\ ]*Server|OLE DB.*SQL Server|\bODBC SQL Server Driver|SQLServer JDBC)", re.I), "Microsoft SQL Server"),
     (re.compile(r"(SQLite/JDBCDriver|SQLite.Exception|System.Data.SQLite.SQLiteException|SQLITE_ERROR)", re.I), "SQLite"),
     (re.compile(r"(ORA-[0-9]{4,5}|Oracle error|Oracle.*Driver)", re.I), "Oracle DB"),
+    (re.compile(r"(MongoError|BSONTypeError|CastError to ObjectId|SequelizeDatabaseError|PrismaClientKnownRequestError)", re.I), "ORM / NoSQL"),
 ]
 
 XSS_CANARY = 'wsntnl<"\'789>'
+XSS_CONTEXT_PROBE = 'wsx"a\'b<c>d'
 LFI_PAYLOAD = "../../../../etc/passwd"
+LFI_PAYLOADS = (
+    ("../../../../etc/passwd", re.compile(r"root:.*:0:0:"), "Linux /etc/passwd"),
+    ("....//....//....//....//etc/passwd", re.compile(r"root:.*:0:0:"), "Linux /etc/passwd (traversal filter bypass)"),
+    ("..\\..\\..\\..\\windows\\win.ini", re.compile(r"\[fonts\]|\[extensions\]", re.I), "Windows win.ini"),
+    ("php://filter/convert.base64-encode/resource=index.php", re.compile(r"PD9waHA"), "PHP filter base64 disclosure"),
+)
 LFI_PATTERN = re.compile(r"root:.*:0:0:")
-REDIRECT_CANARY = "https://ws-redirect-check.example"
+REDIRECT_HOST = "ws-redirect-check.example"
+REDIRECT_CANARY = f"https://{REDIRECT_HOST}"
+_BODY_REDIRECT_RE = re.compile(
+    r"""(?:window\.location(?:\.href)?\s*=\s*|location\.replace\(|http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=)[^"'\n>]*ws-redirect-check\.example""",
+    re.I,
+)
 
 LFI_PARAM_HINTS = ("file", "path", "page", "doc", "view", "include", "template", "dir", "load")
 REDIRECT_PARAM_HINTS = ("url", "redirect", "next", "return", "dest", "goto", "continue", "redir", "target")
@@ -138,88 +151,153 @@ def _send_vector(session: PersistentSession, vector: dict, payload: str, follow_
 
 
 def test_vector_sqli(session: PersistentSession, vector: dict):
-    """Test a vector for database syntax error anomalies."""
-    try:
-        resp, target_desc = _send_vector(session, vector, "'")
-        for pattern, db_name in SQLI_ERROR_PATTERNS:
-            if pattern.search(resp["body"]):
-                return {
-                    "vulnerable": True,
-                    "type": "SQL Injection (Error-Based)",
-                    "severity": "CRITICAL",
-                    "method": vector["method"],
-                    "param": vector["param"],
-                    "evidence": f"Leaked {db_name} syntax error in response body",
-                    "url": target_desc,
-                }
-    except Exception:
-        pass
+    """Test a vector for database/ORM/NoSQL syntax error anomalies across quote variants."""
+    for probe in ("'", '"', "')"):
+        try:
+            resp, target_desc = _send_vector(session, vector, probe)
+            if resp.get("status") in (403, 406):
+                return {"_waf_blocked": True}
+            for pattern, db_name in SQLI_ERROR_PATTERNS:
+                if pattern.search(resp["body"]):
+                    return {
+                        "vulnerable": True,
+                        "type": "SQL Injection (Error-Based)",
+                        "severity": "CRITICAL",
+                        "method": vector["method"],
+                        "param": vector["param"],
+                        "evidence": f"Leaked {db_name} syntax error with probe '{probe}' in response body",
+                        "url": target_desc,
+                    }
+        except Exception:
+            continue
     return None
 
 
+def _detect_xss_context(body: str) -> str:
+    """Detect whether XSS_CONTEXT_PROBE broke out of HTML tag, attribute, or JS string context."""
+    if not body:
+        return ""
+    if XSS_CONTEXT_PROBE in body:
+        return "Unescaped HTML reflection (`<c>` and quotes unescaped)"
+    if re.search(r'<[a-zA-Z0-9_-]+[^>]*=\s*"[^"\n>]*wsx"a', body):
+        return "Unescaped double-quote breakout inside HTML attribute"
+    if re.search(r"<[a-zA-Z0-9_-]+[^>]*=\s*'[^'\n>]*wsx[^'\n<]{0,12}'b", body):
+        return "Unescaped single-quote breakout inside HTML attribute"
+    if re.search(r'<script[^>]*>[^<]*(?:"[^"\n<]*wsx"a|\'[^\'\n<]*wsx[^\'\n<]{0,12}\'b)', body, re.I | re.S):
+        return "Unescaped quote reflection inside inline <script> JS context"
+    return ""
+
+
 def test_vector_xss(session: PersistentSession, vector: dict):
-    """Test a vector for unescaped HTML canary reflection."""
+    """Test a vector for unescaped HTML canary reflection or context-aware XSS breakout."""
     try:
         resp, target_desc = _send_vector(session, vector, XSS_CANARY)
-        if XSS_CANARY in resp["body"]:
-            content_type = resp["headers_lower"].get("content-type", "text/html").lower()
-            if "html" in content_type or not content_type:
-                return {
-                    "vulnerable": True,
-                    "type": "Reflected Cross-Site Scripting (XSS)",
-                    "severity": "HIGH",
-                    "method": vector["method"],
-                    "param": vector["param"],
-                    "evidence": f"Raw canary '{XSS_CANARY}' reflected unescaped in HTML response",
-                    "url": target_desc,
-                }
+        if resp.get("status") in (403, 406):
+            return {"_waf_blocked": True}
+        content_type = resp["headers_lower"].get("content-type", "text/html").lower()
+        is_html = "html" in content_type or not content_type
+        if XSS_CANARY in resp["body"] and is_html:
+            return {
+                "vulnerable": True,
+                "type": "Reflected Cross-Site Scripting (XSS)",
+                "severity": "HIGH",
+                "method": vector["method"],
+                "param": vector["param"],
+                "evidence": f"Raw canary '{XSS_CANARY}' reflected unescaped in HTML response",
+                "url": target_desc,
+            }
+
+        # Context-aware fallback when '<' was encoded or WAF stripped the primary canary
+        if is_html:
+            c_resp, c_desc = _send_vector(session, vector, XSS_CONTEXT_PROBE)
+            c_ctype = c_resp["headers_lower"].get("content-type", "text/html").lower()
+            if "html" in c_ctype or not c_ctype:
+                ctx_reason = _detect_xss_context(c_resp.get("body", ""))
+                if ctx_reason:
+                    return {
+                        "vulnerable": True,
+                        "type": "Reflected Cross-Site Scripting (XSS)",
+                        "severity": "HIGH",
+                        "method": vector["method"],
+                        "param": vector["param"],
+                        "evidence": ctx_reason,
+                        "url": c_desc,
+                        "confidence": "confirmed",
+                    }
     except Exception:
         pass
     return None
 
 
 def test_vector_lfi(session: PersistentSession, vector: dict):
-    """Test file/path-related parameters for Path Traversal / LFI."""
+    """Test file/path-related parameters for multi-OS Path Traversal / LFI & wrapper leaks."""
     param = vector["param"]
     if not any(k in param.lower() for k in LFI_PARAM_HINTS):
         return None
-    try:
-        resp, target_desc = _send_vector(session, vector, LFI_PAYLOAD)
-        if LFI_PATTERN.search(resp["body"]):
-            return {
-                "vulnerable": True,
-                "type": "Path Traversal / LFI",
-                "severity": "CRITICAL",
-                "method": vector["method"],
-                "param": param,
-                "evidence": "Matched Linux /etc/passwd root entry in response",
-                "url": target_desc,
-            }
-    except Exception:
-        pass
+    for payload, pattern, desc_label in LFI_PAYLOADS:
+        try:
+            resp, target_desc = _send_vector(session, vector, payload)
+            if pattern.search(resp["body"]):
+                return {
+                    "vulnerable": True,
+                    "type": "Path Traversal / LFI",
+                    "severity": "CRITICAL",
+                    "method": vector["method"],
+                    "param": param,
+                    "evidence": f"Matched {desc_label} signature in response",
+                    "url": target_desc,
+                }
+        except Exception:
+            continue
     return None
 
 
+def _is_external_canary_redirect(location: str) -> bool:
+    loc = (location or "").strip()
+    if not loc:
+        return False
+    parsed = urlparse(loc if "://" in loc or loc.startswith("//") else "")
+    host = (parsed.hostname or "").lower()
+    return host == REDIRECT_HOST or host.endswith("." + REDIRECT_HOST)
+
+
 def test_vector_open_redirect(session: PersistentSession, vector: dict):
-    """Test redirect-like parameters for untrusted external Location header redirects."""
+    """Test redirect-like parameters across direct, protocol-relative, and @-bypass variants."""
     param = vector["param"]
     if not any(k in param.lower() for k in REDIRECT_PARAM_HINTS):
         return None
-    try:
-        resp, target_desc = _send_vector(session, vector, REDIRECT_CANARY, follow_redirects=False)
-        location = resp["headers_lower"].get("location", "").strip()
-        if resp["status"] in (301, 302, 303, 307, 308) and location.lower().startswith(REDIRECT_CANARY):
-            return {
-                "vulnerable": True,
-                "type": "Open Redirect",
-                "severity": "MEDIUM",
-                "method": vector["method"],
-                "param": param,
-                "evidence": f"Redirected externally to Location: {location}",
-                "url": target_desc,
-            }
-    except Exception:
-        pass
+    target_host = urlparse(vector["url"]).hostname or "trusted.local"
+    probes = (
+        REDIRECT_CANARY,
+        f"//{REDIRECT_HOST}",
+        f"https://{target_host}@{REDIRECT_HOST}",
+    )
+    for probe in probes:
+        try:
+            resp, target_desc = _send_vector(session, vector, probe, follow_redirects=False)
+            location = resp["headers_lower"].get("location", "").strip()
+            if resp["status"] in (301, 302, 303, 307, 308) and _is_external_canary_redirect(location):
+                return {
+                    "vulnerable": True,
+                    "type": "Open Redirect",
+                    "severity": "MEDIUM",
+                    "method": vector["method"],
+                    "param": param,
+                    "evidence": f"Redirected externally to Location: {location}",
+                    "url": target_desc,
+                }
+            if resp["status"] == 200 and _BODY_REDIRECT_RE.search(resp.get("body", "")):
+                return {
+                    "vulnerable": True,
+                    "type": "Open Redirect",
+                    "severity": "MEDIUM",
+                    "method": vector["method"],
+                    "param": param,
+                    "evidence": "Client-side JS/meta redirect reflected external canary domain",
+                    "url": target_desc,
+                }
+        except Exception:
+            continue
     return None
 
 
@@ -510,9 +588,11 @@ def _build_audit_vectors(
         if param not in covered_params:
             add_vector("GET", target_url, param)
 
-    default_test_params = ["id", "q", "search", "page", "file", "url", "user", "redirect", "view"]
-    for param in default_test_params:
-        add_vector("GET", target_url, param)
+    # Only probe generic root parameters when no real vectors were found by crawler/API
+    if not vectors:
+        default_test_params = ["id", "q", "search", "page", "file", "url", "user", "redirect", "view"]
+        for param in default_test_params:
+            add_vector("GET", target_url, param)
 
     return vectors
 
@@ -592,12 +672,18 @@ def run_dast_audit(
         # Phase 1: Concurrent fast checks across all vectors
         def _run_fast_vector(vec):
             hits = []
+            waf_blocks = 0
             for check_fn in FAST_CHECKS:
                 if cancel_event is not None and cancel_event.is_set():
                     break
                 try:
                     res = check_fn(sess, vec)
                     if res:
+                        if res.get("_waf_blocked"):
+                            waf_blocks += 1
+                            if waf_blocks >= 2:
+                                break
+                            continue
                         hits.append(res)
                 except ScanCancelled:
                     break

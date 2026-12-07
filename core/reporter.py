@@ -50,6 +50,37 @@ def csv_safe(value) -> str:
     return s
 
 
+def _is_bugbounty_noise(finding: dict) -> bool:
+    """Return True for compliance/informational findings typically N/A in bug bounty programs."""
+    mod = str(finding.get("module", ""))
+    title = str(finding.get("title", "")).lower()
+    sev = str(finding.get("severity", "INFO")).upper()
+
+    if mod == "Security Headers & Tech":
+        return True
+    if mod == "Subdomain Deep Scan" and "security headers" in title:
+        return True
+    if mod == "Misconfiguration Audit":
+        if "clickjacking" in title:
+            return True
+        if "http methods" in title and sev in ("LOW", "INFO"):
+            return True
+    if mod == "DNS & Email Security":
+        if any(k in title for k in ("spf", "dmarc", "caa", "nameserver")) and sev in ("LOW", "INFO"):
+            return True
+    if mod == "Directory Fuzzer" and sev == "INFO":
+        return True
+    if mod == "Web Crawler" and "anti-csrf" in title:
+        return True
+    if mod == "TLS/SSL Audit" and sev in ("LOW", "INFO"):
+        return True
+    if mod == "Threat Intelligence & CVE Hunter" and (sev in ("LOW", "INFO") or finding.get("confidence") == "likely"):
+        return True
+    if mod == "API Security Audit" and sev in ("LOW", "INFO"):
+        return True
+    return False
+
+
 class Reporter:
     def __init__(
         self,
@@ -57,10 +88,12 @@ class Reporter:
         timestamp_filenames: bool = True,
         ignore_rules: list = None,
         triage_map: dict = None,
+        profile: str = "appsec",
     ):
         self.target = target
         self.ignore_rules = list(ignore_rules or [])
         self.triage_map = dict(triage_map or {})
+        self.profile = str(profile or "appsec").lower().strip()
         now = datetime.now()
         self.timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
         self.file_timestamp = now.strftime("%Y%m%d_%H%M%S") if timestamp_filenames else ""
@@ -268,6 +301,17 @@ class Reporter:
             f["fingerprint"] = finding_fingerprint(f)
 
         active, suppressed = apply_suppressions(findings, self.ignore_rules, self.triage_map)
+        if self.profile == "bugbounty":
+            bounty_active = []
+            for f in active:
+                if _is_bugbounty_noise(f):
+                    f["suppressed"] = True
+                    f["suppressed_reason"] = "profile:bugbounty"
+                    suppressed.append(f)
+                else:
+                    bounty_active.append(f)
+            active = bounty_active
+
         result = (active + suppressed) if include_suppressed else active
 
         sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}

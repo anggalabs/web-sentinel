@@ -4,6 +4,7 @@ Includes Soft-404 Baseline Calibration, Smart Heuristics, Persistent Keep-Alive 
 Custom Wordlists, Auth Headers/Cookies, and Upstream Proxy Support.
 """
 
+import re
 import uuid
 import hashlib
 from difflib import SequenceMatcher
@@ -14,6 +15,15 @@ from core.concurrency import ScanThreadPool, check_cancelled
 from core.http_client import PersistentSession, managed_session, normalize_url
 from core.ui import print_info, print_success, print_warning, print_table
 from core.config import BUILTIN_SENSITIVE_PATHS, DEFAULT_TIMEOUT, load_wordlist_file
+
+_NON_HTML_EXT_OR_FILES = (
+    ".env", ".git/head", ".git/config", ".git/index", ".gitignore", ".svn/entries",
+    ".ds_store", ".npmrc", ".pypirc", ".aws/credentials", "kubeconfig", ".kube/config",
+    ".json", ".yaml", ".yml", ".sql", ".zip", ".tar.gz", ".bak", ".old", ".save",
+    ".xml", ".log", ".tfstate", ".properties", ".py", "gemfile", "dockerfile",
+)
+_SPA_MARKERS = ("<div id=\"root\"", "<div id='root'", "<div id=\"app\"", "<div id='app'", "__next_data__", "ng-version")
+_ENV_LINE_RE = re.compile(r"^[A-Z0-9_]{2,48}=[^\r\n]+", re.M)
 
 
 def _normalize_body(body: str, path: str) -> str:
@@ -96,17 +106,43 @@ def apply_heuristics(paths: list, detected_tech: list = None) -> list:
     return filtered
 
 
+def _is_spa_html_fallback(resp: dict, norm_path: str) -> bool:
+    """Detect when a non-HTML sensitive path returns an SPA index.html shell (HTTP 200)."""
+    if resp.get("status") != 200:
+        return False
+    low_path = norm_path.lower().split("?", 1)[0]
+    if not any(low_path.endswith(sfx) or low_path.startswith("/.env") for sfx in _NON_HTML_EXT_OR_FILES):
+        return False
+    ctype = (resp.get("headers_lower") or {}).get("content-type", "").lower()
+    body = resp.get("body", "")[:4096]
+    low_body = body.lower()
+    if "text/html" in ctype or low_body.lstrip().startswith(("<!doctype html", "<html")):
+        if any(m in low_body for m in _SPA_MARKERS) or "<title>" in low_body:
+            return True
+    return False
+
+
 def check_path_persistent(session: PersistentSession, base_url: str, path: str, calibration: dict = None):
-    """Test a single sensitive path using persistent keep-alive session and Soft-404 filter."""
+    """Test a single sensitive path using persistent keep-alive session and Soft-404/SPA filters."""
     norm_path = path if path.startswith("/") else "/" + path
     full_url = urljoin(base_url, norm_path)
     try:
         resp = session.request("GET", full_url, follow_redirects=False)
         if calibration and _is_soft_404(resp, norm_path, calibration):
             return None
+        if _is_spa_html_fallback(resp, norm_path):
+            return None
 
         status = resp["status"]
         size = len(resp["bytes"])
+        body_head = resp.get("body", "")[:2048]
+        low_path = norm_path.lower()
+
+        if status == 200:
+            if low_path == "/.git/head" and "ref: refs/" in body_head:
+                return (norm_path, status, f"{size} B (Verified Git HEAD)", full_url)
+            if "/.env" in low_path and _ENV_LINE_RE.search(body_head):
+                return (norm_path, status, f"{size} B (Verified KEY=VAL)", full_url)
 
         if status in (200, 301, 302, 307, 308):
             return (norm_path, status, f"{size} B", full_url)

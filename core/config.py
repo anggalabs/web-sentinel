@@ -7,7 +7,7 @@ import os
 DEFAULT_TIMEOUT = 5.0
 DEFAULT_THREADS = 15
 DEFAULT_DELAY = 0.0
-VERSION = "5.1.0"
+VERSION = "5.2.0"
 DEFAULT_USER_AGENT = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 WebSentinel/{VERSION}"
 
 # WAF detection signatures (checked against lowercase headers and response body markers)
@@ -49,56 +49,60 @@ TOP_WEB_PORTS = {
     27017: "MongoDB"
 }
 
-# Essential subdomains for fast active brute-force
+# High-signal subdomains for active brute-force
 BUILTIN_SUBDOMAINS = [
-    "www", "api", "dev", "staging", "test", "admin", "mail", "app", "beta",
-    "portal", "auth", "login", "cdn", "static", "vpn", "remote", "corp",
-    "internal", "monitor", "status", "git", "gitlab", "jenkins", "jira",
-    "cloud", "db", "mysql", "redis", "grafana", "kibana", "docs", "help"
+    "www", "api", "api-v1", "api-v2", "api-dev", "api-staging", "dev", "dev-api",
+    "staging", "stg", "stage", "uat", "qa", "test", "testing", "sandbox", "beta",
+    "alpha", "preview", "demo", "admin", "adm", "panel", "portal", "dashboard",
+    "app", "web", "mobile", "m", "auth", "sso", "oauth", "login", "accounts",
+    "id", "identity", "cdn", "static", "assets", "media", "files", "upload",
+    "uploads", "storage", "s3", "bucket", "vpn", "remote", "corp", "intranet",
+    "internal", "extranet", "partner", "partners", "b2b", "vendor", "monitor",
+    "monitoring", "metrics", "prometheus", "status", "health", "git", "gitlab",
+    "gitea", "github", "bitbucket", "jenkins", "ci", "cd", "build", "sonar",
+    "jira", "confluence", "wiki", "docs", "swagger", "graphql", "cloud", "k8s",
+    "kube", "docker", "registry", "harbor", "vault", "consul", "db", "mysql",
+    "postgres", "redis", "elastic", "grafana", "kibana", "sentry", "mail",
+    "webmail", "smtp", "imap", "pay", "billing", "checkout", "shop", "store",
+    "support", "help", "crm", "erp", "cms", "wp", "blog",
 ]
 
-# Sensitive paths for rapid security fuzzing
+# High-value sensitive files, configs, APIs, debug & VCS paths for fuzzing
 BUILTIN_SENSITIVE_PATHS = [
-    # Environment & Config
-    "/.env",
-    "/.env.example",
-    "/.env.local",
-    "/.git/HEAD",
-    "/.git/config",
-    "/.gitignore",
-    "/config.json",
-    "/configuration.php",
-    "/web.config",
-    "/settings.py",
+    # Environment, Secrets & Cloud Configs
+    "/.env", "/.env.bak", "/.env.old", "/.env.save", "/.env.example",
+    "/.env.local", "/.env.dev", "/.env.prod", "/.env.production", "/.env.staging",
+    "/.aws/credentials", "/.aws/config", "/kubeconfig", "/.kube/config",
+    "/terraform.tfstate", "/terraform.tfstate.backup", "/.npmrc", "/.pypirc",
+    "/.dockercfg", "/.docker/config.json",
+    # VCS & Source Leaks
+    "/.git/HEAD", "/.git/config", "/.git/index", "/.git/logs/HEAD",
+    "/.gitignore", "/.svn/entries", "/.svn/wc.db", "/.hg/requires", "/.DS_Store",
+    # App Configs & Manifests
+    "/config.json", "/config.yaml", "/config.yml", "/config.php",
+    "/configuration.php", "/settings.py", "/settings.json", "/local_settings.py",
+    "/application.properties", "/application.yml", "/appsettings.json",
+    "/web.config", "/wp-config.php", "/wp-config.php.bak", "/wp-config.php~",
+    "/package.json", "/composer.json", "/Gemfile", "/Dockerfile", "/docker-compose.yml",
     # Backups & Dumps
-    "/backup.zip",
-    "/backup.sql",
-    "/backup.tar.gz",
-    "/dump.sql",
-    "/database.sql",
-    "/db.sql",
+    "/backup.zip", "/backup.tar.gz", "/backup.sql", "/dump.sql", "/db.sql",
+    "/database.sql", "/data.sql", "/site.zip", "/www.zip", "/archive.zip",
+    # Diagnostics, Debug & Admin Consoles
+    "/phpinfo.php", "/info.php", "/test.php", "/server-status", "/server-info",
+    "/debug/vars", "/debug/pprof/", "/trace.axd", "/elmah.axd",
+    "/actuator", "/actuator/env", "/actuator/heapdump", "/actuator/mappings",
+    "/actuator/beans", "/actuator/configprops", "/jolokia", "/metrics", "/health",
+    "/storage/logs/laravel.log", "/wp-content/debug.log",
     # Informational & Crawlers
-    "/robots.txt",
-    "/sitemap.xml",
-    "/phpinfo.php",
-    "/info.php",
-    "/health",
-    "/metrics",
+    "/robots.txt", "/sitemap.xml", "/.well-known/security.txt",
+    "/crossdomain.xml", "/clientaccesspolicy.xml",
     # API Documentation & Schema
-    "/swagger.json",
-    "/swagger-ui.html",
-    "/v2/api-docs",
-    "/v3/api-docs",
-    "/openapi.json",
-    "/graphql",
+    "/swagger.json", "/swagger.yaml", "/swagger-ui.html", "/swagger-resources",
+    "/v2/api-docs", "/v3/api-docs", "/openapi.json", "/openapi.yaml",
+    "/docs", "/redoc", "/graphql", "/graphiql",
     # Administration
-    "/admin",
-    "/admin/",
-    "/administrator/",
-    "/wp-admin/",
-    "/login",
-    "/cpanel",
-    "/phpmyadmin/"
+    "/admin", "/admin/", "/administrator/", "/wp-admin/", "/login",
+    "/cpanel", "/phpmyadmin/", "/adminer.php", "/jenkins/", "/grafana/",
 ]
 
 def load_wordlist_file(filepath: str) -> list:

@@ -3,6 +3,19 @@
 All notable changes to Web-Sentinel are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [5.2.0] - 2026-12-08 — Bug Bounty Engine Upgrade
+
+### Added
+- **Bug Bounty Profile (`--profile bugbounty` / `--bounty`, `core/reporter.py`)**: Filters low-signal compliance/informational noise (missing headers, cookie flags, SPF/DMARC, 403 paths, unverified banner CVEs) while prioritizing exploitable vulnerabilities and deeper subdomain/crawl limits.
+- **Live Subdomain HTTP Prober (`modules/web_prober.py`)**: Probes active subdomains over HTTP/HTTPS, extracts status, title, tech, and ranks `staging`/`dev`/`api`/`admin`/`auth-gated` targets first before deep scanning.
+- **HTTP-Verified Subdomain Takeover (`modules/dns_audit.py`)**: Verifies cloud CNAMEs against 15+ unclaimed service body fingerprints (`GitHub Pages`, `S3`, `Heroku`, `Azure`, `Netlify`, `Vercel`, `Fastly`, etc.) to report confirmed `CRITICAL` takeovers.
+- **External Recon Interop (`--import-subdomains`, `--import-urls`, `sentinel.py`)**: Ingests `subfinder`/`amass`/`katana`/`gau`/`waymore` outputs directly into the correlated scan pipeline.
+
+### Improved
+- **Deep JS, Next.js & SourceMap Mining (`modules/crawler.py`)**: Extracts modern relative routes, normalized template-literal paths, cross-subdomain URLs, Next.js `__NEXT_DATA__` routes/secrets, and `.js.map` `sourcesContent` secrets without the 64 KB truncation limit.
+- **SPA-Safe Fuzzer & Expanded Wordlists (`modules/fuzzer.py`, `core/config.py`)**: Suppresses SPA `index.html` catch-all 200 responses on non-HTML sensitive files (`.env`, `.git/HEAD`), verifies `.git/HEAD`/`KEY=VAL` content, and expands built-in subdomain (~100) and sensitive path (~90) lists.
+- **Context-Aware DAST (`modules/dast_scanner.py`)**: Detects HTML attribute and inline `<script>` JS string XSS breakouts, `//` and `@` Open Redirect bypasses, multi-OS/filter-bypass LFI, ORM/NoSQL SQLi errors, WAF `403`/`406` short-circuiting, and stops root fallback parameter spam when real vectors exist.
+
 ## [5.1.0] - 2026-12-08
 
 ### Added
@@ -81,6 +94,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 ### Added
 - Unified Keep-Alive HTTP client, Soft-404 calibration, correlated crawler → DAST → CVE pipeline, HTML report, and the offline test suite.
 
+[5.2.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v5.2.0
 [5.1.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v5.1.0
 [5.0.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v5.0.0
 [4.0.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v4.0.0

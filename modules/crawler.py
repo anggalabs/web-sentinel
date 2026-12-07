@@ -26,7 +26,14 @@ from modules.param_miner import mine_parameters
 JS_ENDPOINT_REGEX = re.compile(
     r"""(?i)["']((?:/api/|/v[0-9]+/|/graphql|/rest/|/auth/|/[a-zA-Z0-9_\-\.]+\.(?:json|php|action|do|jsp|asp|aspx))[a-zA-Z0-9_\-\./\?&=]*)["']"""
 )
-STATIC_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".mp4", ".webp")
+JS_ROUTE_LITERAL_REGEX = re.compile(
+    r"""(["'`])(/(?:[a-zA-Z0-9_\-]+(?:/[a-zA-Z0-9_\-${}.?=&#%]+){0,6}))\1"""
+)
+FULL_URL_REGEX = re.compile(r"""https?://[a-zA-Z0-9.\-]+(?::\d+)?/[a-zA-Z0-9_\-./?=&%#]*""")
+NEXT_DATA_REGEX = re.compile(r"""<script[^>]+id=["']__NEXT_DATA__["'][^>]*>(.*?)</script>""", re.I | re.S)
+TEMPLATE_VAR_REGEX = re.compile(r"\$\{[^}]+\}")
+_MIME_PREFIXES = ("/json", "/xml", "/html", "/plain", "/javascript", "/octet-stream", "/x-www-form-urlencoded", "/pdf")
+STATIC_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".mp4", ".webp", ".map", ".js")
 CSRF_FIELD_HINTS = ("csrf", "xsrf", "_token", "authenticity_token", "__requestverificationtoken", "nonce", "antiforgery")
 SITEMAP_LOC_REGEX = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.I)
 
@@ -162,17 +169,86 @@ def _seed_robots_and_sitemap(session: PersistentSession, base_url: str, target_d
     return list(dict.fromkeys(seeds))[:30]
 
 
-def _inspect_single_script(session: PersistentSession, js_url: str) -> dict:
-    """Fetch one JS bundle, extract endpoints/secrets/versions, and probe its .js.map."""
-    out = {"endpoints": [], "secrets": [], "packages": {}, "sourcemap": None}
+def extract_js_routes(text: str, base_url: str, target_domain: str) -> tuple:
+    """Extract relative API/app routes, normalized template-literal paths, and in-scope URLs from JS."""
+    if not text:
+        return [], []
+    endpoints = []
+    hosts = []
+    seen_ep = set()
+    seen_hosts = set()
+
+    def _add_ep(raw_route: str):
+        cleaned = TEMPLATE_VAR_REGEX.sub("1", raw_route.strip())
+        path_only = cleaned.split("?", 1)[0].lower()
+        if any(path_only.endswith(ext) for ext in STATIC_EXTENSIONS):
+            return
+        if path_only in _MIME_PREFIXES or path_only.startswith("//"):
+            return
+        full = urljoin(base_url, cleaned)
+        if is_same_domain(full, target_domain) and full not in seen_ep:
+            seen_ep.add(full)
+            endpoints.append(full)
+
+    for jm in JS_ENDPOINT_REGEX.findall(text):
+        _add_ep(jm)
+
+    for _, route in JS_ROUTE_LITERAL_REGEX.findall(text):
+        # Skip single-segment noise unless clearly API/admin/auth/config-like or multi-segment
+        if route.count("/") >= 2 or any(k in route.lower() for k in ("api", "auth", "admin", "user", "order", "graphql", "upload", "token", "login", "v1", "v2")):
+            _add_ep(route)
+
+    for full_u in FULL_URL_REGEX.findall(text):
+        parsed = urlparse(full_u)
+        if is_same_domain(full_u, target_domain):
+            h = (parsed.hostname or "").lower()
+            if h and h not in seen_hosts:
+                seen_hosts.add(h)
+                hosts.append(h)
+            if not any((parsed.path or "").lower().endswith(ext) for ext in STATIC_EXTENSIONS):
+                if full_u not in seen_ep:
+                    seen_ep.add(full_u)
+                    endpoints.append(full_u)
+
+    return endpoints[:120], hosts
+
+
+def _extract_next_data(html_body: str, page_url: str, target_domain: str) -> tuple:
+    """Parse Next.js __NEXT_DATA__ JSON for hidden routes and leaked server props secrets."""
+    if not html_body or "__NEXT_DATA__" not in html_body:
+        return [], []
+    m = NEXT_DATA_REGEX.search(html_body)
+    if not m:
+        return [], []
+    raw_json = m.group(1).strip()
+    secrets = scan_secrets(raw_json, source=f"{page_url}#__NEXT_DATA__")
+    routes = []
+    try:
+        data = json.loads(raw_json)
+        if isinstance(data, dict):
+            page = data.get("page")
+            if isinstance(page, str) and page.startswith("/"):
+                routes.append(urljoin(page_url, page))
+            eps, _ = extract_js_routes(raw_json, page_url, target_domain)
+            routes.extend(eps)
+    except Exception:
+        pass
+    return list(dict.fromkeys(routes)), secrets
+
+
+def _inspect_single_script(session: PersistentSession, js_url: str, target_domain: str = "") -> dict:
+    """Fetch one JS bundle, extract endpoints/hosts/secrets/versions, and inspect .js.map sources."""
+    out = {"endpoints": [], "hosts": [], "secrets": [], "packages": {}, "sourcemap": None}
+    dom = target_domain or (urlparse(js_url).hostname or "")
     try:
         resp = session.request("GET", js_url, follow_redirects=True)
         if resp["status"] == 200:
             body = resp["body"]
-            for jm in JS_ENDPOINT_REGEX.findall(body):
-                out["endpoints"].append(urljoin(js_url, jm))
+            eps, hosts = extract_js_routes(body, js_url, dom)
+            out["endpoints"].extend(eps)
+            out["hosts"].extend(hosts)
             out["secrets"] = scan_secrets(body, source=js_url)
-            for pkg, ver in JS_LIB_VERSION_REGEX.findall(body[:65536]):
+            for pkg, ver in JS_LIB_VERSION_REGEX.findall(body):
                 out["packages"][pkg.lower()] = ver
     except ScanCancelled:
         raise
@@ -191,6 +267,26 @@ def _inspect_single_script(session: PersistentSession, js_url: str) -> dict:
                     "sources_count": len(sources),
                     "sample_sources": sources[:10],
                 }
+                # Inspect embedded sourcesContent inside leaked SourceMap for secrets & routes
+                seen_sec = {(s["type"], s["evidence"]) for s in out["secrets"]}
+                budget = 512 * 1024
+                for idx, src_code in enumerate((data.get("sourcesContent") or [])[:30]):
+                    if not isinstance(src_code, str) or budget <= 0:
+                        continue
+                    budget -= len(src_code)
+                    src_name = sources[idx] if idx < len(sources) else f"chunk_{idx}"
+                    for sec in scan_secrets(src_code, source=f"{map_url}:{src_name}"):
+                        k = (sec["type"], sec["evidence"])
+                        if k not in seen_sec:
+                            seen_sec.add(k)
+                            out["secrets"].append(sec)
+                    map_eps, map_hosts = extract_js_routes(src_code, js_url, dom)
+                    for ep in map_eps:
+                        if ep not in out["endpoints"]:
+                            out["endpoints"].append(ep)
+                    for h in map_hosts:
+                        if h not in out["hosts"]:
+                            out["hosts"].append(h)
         except ScanCancelled:
             raise
         except Exception:
@@ -205,12 +301,13 @@ def _inspect_external_scripts(
     discovered_endpoints: set,
     exposed_secrets: list = None,
     detected_packages: dict = None,
-    max_scripts: int = 15,
+    discovered_hosts: set = None,
+    max_scripts: int = 40,
     threads: int = 8,
     cancel_event=None,
 ) -> list:
     """Concurrently fetch in-scope external JS bundles to harvest API endpoints,
-    secrets, library versions, and exposed .js.map files."""
+    hosts, secrets, library versions, and exposed .js.map files."""
     in_scope_scripts = [u for u in sorted(script_urls) if is_same_domain(u, target_domain)][:max_scripts]
     if not in_scope_scripts:
         return []
@@ -219,7 +316,7 @@ def _inspect_external_scripts(
     seen_secret_keys = {(s["type"], s["evidence"]) for s in (exposed_secrets or [])}
 
     with ScanThreadPool(max_workers=min(threads, len(in_scope_scripts)), cancel_event=cancel_event) as pool:
-        futures = {pool.submit(_inspect_single_script, session, u): u for u in in_scope_scripts}
+        futures = {pool.submit(_inspect_single_script, session, u, target_domain): u for u in in_scope_scripts}
         for fut in as_completed(futures):
             if cancel_event is not None and cancel_event.is_set():
                 break
@@ -234,6 +331,9 @@ def _inspect_external_scripts(
                 continue
             for ep in res["endpoints"]:
                 discovered_endpoints.add(ep)
+            if discovered_hosts is not None:
+                for h in res.get("hosts", []):
+                    discovered_hosts.add(h)
             if detected_packages is not None:
                 detected_packages.update(res["packages"])
             if exposed_secrets is not None:
@@ -242,7 +342,7 @@ def _inspect_external_scripts(
                     if key not in seen_secret_keys:
                         seen_secret_keys.add(key)
                         exposed_secrets.append(sec)
-                        print_warning(f"Hardcoded secret in JS: {sec['type']} ({sec['evidence']}) @ {js_url}")
+                        print_warning(f"Hardcoded secret in JS: {sec['type']} ({sec['evidence']}) @ {sec.get('source', js_url)}")
             if res["sourcemap"]:
                 sm = res["sourcemap"]
                 exposed_sourcemaps.append(sm)
@@ -255,6 +355,7 @@ def run_web_crawler(
     target_url: str,
     max_pages: int = 30,
     max_depth: int = 3,
+    max_scripts: int = 40,
     proxy: str = None,
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -284,6 +385,7 @@ def run_web_crawler(
     csrf_issues = []
     seen_csrf_actions = set()
     discovered_scripts = set()
+    discovered_hosts = set()
     exposed_secrets = []
     seen_secret_keys = set()
     detected_packages = {}
@@ -385,12 +487,27 @@ def run_web_crawler(
                             for inp in form["inputs"]:
                                 discovered_params.add(inp["name"])
 
-                        for jm in JS_ENDPOINT_REGEX.findall(body):
-                            full_api_route = urljoin(final_url, jm)
+                        next_routes, next_secrets = _extract_next_data(body, final_url, target_domain)
+                        for nr in next_routes:
+                            discovered_endpoints.add(nr)
+                            if urlparse(nr).query:
+                                parameterized_endpoints.add(nr)
+                            _extract_query_params(nr, discovered_params)
+                        for sec in next_secrets:
+                            key = (sec["type"], sec["evidence"])
+                            if key not in seen_secret_keys:
+                                seen_secret_keys.add(key)
+                                exposed_secrets.append(sec)
+                                print_warning(f"Hardcoded secret in __NEXT_DATA__: {sec['type']} ({sec['evidence']}) @ {final_url}")
+
+                        js_eps, js_hosts = extract_js_routes(body, final_url, target_domain)
+                        for full_api_route in js_eps:
                             discovered_endpoints.add(full_api_route)
                             if urlparse(full_api_route).query:
                                 parameterized_endpoints.add(full_api_route)
                             _extract_query_params(full_api_route, discovered_params)
+                        for h in js_hosts:
+                            discovered_hosts.add(h)
 
                         for sc in extractor.scripts:
                             discovered_scripts.add(sc)
@@ -420,6 +537,8 @@ def run_web_crawler(
             discovered_endpoints,
             exposed_secrets=exposed_secrets,
             detected_packages=detected_packages,
+            discovered_hosts=discovered_hosts,
+            max_scripts=max_scripts,
             threads=threads,
             cancel_event=cancel_event,
         )
@@ -480,6 +599,7 @@ def run_web_crawler(
         "forms": discovered_forms,
         "csrf_issues": csrf_issues,
         "scripts": sorted(discovered_scripts),
+        "discovered_hosts": sorted(discovered_hosts),
         "detected_packages": detected_packages,
         "exposed_sourcemaps": exposed_sourcemaps,
         "exposed_secrets": exposed_secrets,

@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-5.1.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.2.0-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -62,14 +62,17 @@ on Linux, macOS, Windows, and Termux (Android).
 ## Features
 
 ### Reconnaissance & Infrastructure
-- **Subdomain enumeration** from multiple passive sources (no API key): Certificate
-  Transparency (`crt.sh`), Wayback Machine, AlienVault OTX, HackerTarget, and RapidDNS.
-- **Wildcard-DNS detection** with multi-threaded active resolution.
+- **Subdomain enumeration & live HTTP probing (`httpx`-style)**: Passive CT logs (`crt.sh`),
+  Wayback Machine, AlienVault OTX, HackerTarget, RapidDNS, wildcard-safe DNS, and live HTTP
+  service probing (`modules/web_prober.py`) ranking `staging`/`dev`/`api`/`admin` hosts first.
 - **Port & service scanning** with a banner-first probe for common web and infrastructure ports.
 - **TLS/SSL & certificate audit** (Module 10): checks expiration, trust chain, SAN hostname
   matching, deprecated protocols/ciphers, and extracts SAN subdomains.
-- **DNS & email hygiene audit** (Module 11): checks SPF, DMARC, CAA, NS redundancy, and
-  passive dangling CNAME records via DoH.
+- **DNS hygiene & verified subdomain takeover** (Module 11): checks SPF, DMARC, CAA, NS
+  redundancy, dangling CNAMEs, and HTTP body takeover fingerprints across 15+ cloud services.
+- **Bug Bounty Mode (`--profile bugbounty` / `--bounty`) & Tool Interop**: suppresses
+  informational compliance noise, prioritizes deep subdomain scanning, and imports output from
+  external tools (`--import-subdomains`, `--import-urls` from `subfinder`/`katana`/`gau`).
 
 ### Web & API analysis
 - **Security headers (presence + policy quality), WAF, cookie flags & tech fingerprinting**,
@@ -198,6 +201,9 @@ the URL, so back, refresh, and bookmarks return to the same view.
 ### Command-line automation
 
 ```bash
+# Bug bounty high-signal scan importing subfinder/katana outputs
+web-sentinel -t example.com --bounty --import-subdomains subs.txt --import-urls urls.txt --all
+
 # Specific modules with auth header, cookie, rate limiting, and custom output dir
 web-sentinel -t https://example.com -m 3,4,5,7,9 \
   -H "Authorization: Bearer TOKEN" --cookie "sid=abc" --delay 0.2 -o audit_out
@@ -321,6 +327,9 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `-l, --list` | File of targets (one per line) for bulk scanning. |
 | `--config` | Reusable JSON scan configuration profile. |
 | `--ignore` | Suppression baseline JSON file (`.websentinel-ignore.json`). |
+| `--profile`, `--bounty` | Report profile: `appsec` (full compliance) or `bugbounty` (`--bounty`, high-signal noise filter). |
+| `--import-subdomains`, `--import-urls` | Ingest external subdomain/URL lists (`subfinder`, `amass`, `katana`, `gau`, `waymore`). |
+| `--max-pages`, `--max-scripts` | Crawler page limit (default `30` / `60` in `bugbounty`) and JS bundle inspection cap (default `40`). |
 | `--resume` | Resume an interrupted scan from SQLite checkpoint (`SCAN_ID`). |
 | `--all` | Run all modules (1–12). |
 | `-m, --modules` | Comma-separated module selection (e.g. `3,4,7,10,11,12`). |
@@ -402,10 +411,11 @@ web-sentinel/
 │   ├── misconfigs.py         # CORS, clickjacking & HTTP method audit
 │   ├── templates_scanner.py  # Template Engine v3 (JSON + YAML, extractors, multi-step)
 │   ├── threat_intel.py       # Shodan InternetDB & OSV.dev CVE hunter
-│   ├── dast_scanner.py       # Active DAST (SQLi, XSS, LFI, redirect, SSTI, cmd injection)
+│   ├── dast_scanner.py       # Active DAST (context-aware XSS, SQLi, LFI, redirect bypass, SSTI, SSRF, XXE, cmdi)
 │   ├── tls_audit.py          # TLS/SSL cert & cipher audit
-│   ├── dns_audit.py          # DoH SPF, DMARC, CAA, NS & dangling CNAME hygiene
-│   └── auth_audit.py         # JWT hygiene & multi-context differential access-control audit
+│   ├── dns_audit.py          # DoH SPF/DMARC/CAA, dangling CNAMEs & verified subdomain takeover
+│   ├── auth_audit.py         # JWT hygiene, active alg:none proof, BOLA/IDOR & BFLA
+│   └── web_prober.py         # Live subdomain HTTP/HTTPS prober & bug bounty priority ranker
 ├── webui/
 │   ├── server.py             # Dashboard v3: HTTP API, JobManager, SSE live stream
 │   └── static/               # Single-page app (no CDN, no external assets)

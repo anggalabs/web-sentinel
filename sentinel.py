@@ -10,6 +10,7 @@ import uuid
 import time
 import argparse
 import threading
+from urllib.parse import parse_qs, urlparse
 from dataclasses import dataclass, field
 
 # Add current folder to sys.path
@@ -55,6 +56,7 @@ from modules.dns_audit import run_dns_audit
 from modules.api_audit import run_api_discovery
 from modules.auth_audit import run_auth_audit
 from modules.spa_crawler import run_spa_crawler
+from modules.web_prober import probe_live_web_hosts
 
 ALL_MODULE_IDS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12")
 
@@ -77,6 +79,9 @@ class ScanContext:
     exclude: list = field(default_factory=list)
     enable_blind: bool = True
     max_sub_scan: int = 5
+    max_pages: int = 30
+    max_scripts: int = 40
+    profile: str = "appsec"
     templates_dir: str = None
     template_tags: list = field(default_factory=list)
     template_severities: list = field(default_factory=list)
@@ -96,6 +101,7 @@ class ScanContext:
     discovered_endpoints: list = field(default_factory=list)
     discovered_forms: list = field(default_factory=list)
     discovered_subdomains: list = field(default_factory=list)
+    live_web_services: list = field(default_factory=list)
     historical_urls: list = field(default_factory=list)
     api_vectors: list = field(default_factory=list)
     api_endpoints: list = field(default_factory=list)
@@ -160,6 +166,64 @@ def prepare_auth(ctx: ScanContext):
             ctx.discovered_tokens.append(tok)
 
 
+def _load_imported_inputs(ctx: ScanContext, args):
+    """Ingest external subdomain/URL lists (e.g. from subfinder, katana, gau, httpx)."""
+    sub_file = getattr(args, "import_subdomains", None)
+    if sub_file:
+        path = os.path.expanduser(sub_file)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"File import subdomains tidak ditemukan: {sub_file}")
+        seen = set(ctx.discovered_subdomains)
+        added = 0
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw or raw.startswith("#"):
+                    continue
+                host = (urlparse(raw).hostname if "://" in raw else raw.split("/", 1)[0].split(":", 1)[0]).strip().lower()
+                if host and (host == ctx.domain or host.endswith("." + ctx.domain)) and host not in seen:
+                    seen.add(host)
+                    ctx.discovered_subdomains.append(host)
+                    added += 1
+        if added:
+            print_info(f"Imported {added} in-scope subdomain(s) from {sub_file}.")
+
+    urls_file = getattr(args, "import_urls", None)
+    if urls_file:
+        path = os.path.expanduser(urls_file)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"File import URLs tidak ditemukan: {urls_file}")
+        seen_hist = set(ctx.historical_urls)
+        seen_ep = set(ctx.discovered_endpoints)
+        seen_params = set(ctx.discovered_params)
+        added_urls = 0
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                u = line.strip()
+                if not u or u.startswith("#") or not u.startswith(("http://", "https://")):
+                    continue
+                host = (urlparse(u).hostname or "").lower()
+                if not (host == ctx.domain or host.endswith("." + ctx.domain)):
+                    continue
+                if not ctx.in_scope(u):
+                    continue
+                if u not in seen_hist:
+                    seen_hist.add(u)
+                    ctx.historical_urls.append(u)
+                    added_urls += 1
+                qs = parse_qs(urlparse(u).query, keep_blank_values=True)
+                if qs:
+                    if u not in seen_ep:
+                        seen_ep.add(u)
+                        ctx.discovered_endpoints.append(u)
+                    for p in qs:
+                        if p and p not in seen_params:
+                            seen_params.add(p)
+                            ctx.discovered_params.append(p)
+        if added_urls:
+            print_info(f"Imported {added_urls} in-scope URL(s) from {urls_file}.")
+
+
 def build_context(
     target_raw: str,
     args,
@@ -172,10 +236,19 @@ def build_context(
     cli_headers = parse_cli_headers(args.header, args.cookie)
     auth_prof = load_auth_profile(getattr(args, "auth_profile", None)) if getattr(args, "auth_profile", None) else {}
     sec_prof = load_auth_profile(getattr(args, "auth_profile_secondary", None)) if getattr(args, "auth_profile_secondary", None) else {}
-    return ScanContext(
+    profile = "bugbounty" if getattr(args, "bounty", False) else str(getattr(args, "profile", "appsec") or "appsec").lower()
+
+    raw_max_sub = getattr(args, "max_sub_scan", 5)
+    if profile == "bugbounty" and raw_max_sub == 5:
+        raw_max_sub = 15
+    raw_max_pages = getattr(args, "max_pages", 30)
+    if profile == "bugbounty" and raw_max_pages == 30:
+        raw_max_pages = 60
+
+    ctx = ScanContext(
         domain=domain,
         url=url,
-        reporter=Reporter(target=domain, ignore_rules=ignore_rules, triage_map=triage_map),
+        reporter=Reporter(target=domain, ignore_rules=ignore_rules, triage_map=triage_map, profile=profile),
         proxy=args.proxy,
         wordlist=args.wordlist,
         default_headers=cli_headers,
@@ -186,7 +259,10 @@ def build_context(
         report_format=args.format,
         exclude=list(getattr(args, "exclude", []) or []),
         enable_blind=not getattr(args, "no_blind", False),
-        max_sub_scan=getattr(args, "max_sub_scan", 5),
+        max_sub_scan=raw_max_sub,
+        max_pages=raw_max_pages,
+        max_scripts=getattr(args, "max_scripts", 40),
+        profile=profile,
         templates_dir=getattr(args, "templates_dir", None),
         template_tags=_split_csv(getattr(args, "tags", None)),
         template_severities=_split_csv(getattr(args, "severity", None)),
@@ -198,6 +274,8 @@ def build_context(
         oast_client=oast_client,
         plugins_dir=getattr(args, "plugins_dir", None),
     )
+    _load_imported_inputs(ctx, args)
+    return ctx
 
 
 def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
@@ -217,7 +295,21 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
                 ctx.discovered_subdomains.append(h)
                 existing.add(h)
         if res.get("historical_urls"):
-            ctx.historical_urls = res["historical_urls"]
+            seen_h = set(ctx.historical_urls)
+            for hu in res["historical_urls"]:
+                if hu not in seen_h:
+                    seen_h.add(hu)
+                    ctx.historical_urls.append(hu)
+        if ctx.discovered_subdomains:
+            probe_res = probe_live_web_hosts(
+                ctx.discovered_subdomains,
+                threads=ctx.threads,
+                timeout=ctx.timeout,
+                proxy=ctx.proxy,
+                cancel_event=ctx.cancel_event,
+            )
+            ctx.live_web_services = probe_res.get("live_services", [])
+            ctx.reporter.add_result("Live Web Prober", probe_res)
 
     elif mod_id == "2":
         if show_header:
@@ -246,6 +338,8 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
         with ctx.build_session(follow_redirects=True) as sess:
             c_res = run_web_crawler(
                 ctx.url,
+                max_pages=ctx.max_pages,
+                max_scripts=ctx.max_scripts,
                 session=sess,
                 timeout=ctx.timeout,
                 exclude=ctx.exclude or None,
@@ -259,9 +353,20 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
                 timeout=ctx.timeout,
                 cancel_event=ctx.cancel_event,
             )
-        ctx.discovered_params = c_res.get("parameters", [])
-        ctx.discovered_endpoints = [e for e in c_res.get("parameterized_endpoints", []) if ctx.in_scope(e)]
+        seen_p = set(ctx.discovered_params)
+        for p in c_res.get("parameters", []):
+            if p not in seen_p:
+                seen_p.add(p)
+                ctx.discovered_params.append(p)
+        seen_ep = set(ctx.discovered_endpoints)
+        for e in c_res.get("parameterized_endpoints", []):
+            if ctx.in_scope(e) and e not in seen_ep:
+                seen_ep.add(e)
+                ctx.discovered_endpoints.append(e)
         ctx.discovered_forms = [f for f in c_res.get("forms", []) if ctx.in_scope(f.get("action", ""))]
+        for h in c_res.get("discovered_hosts", []):
+            if h and h not in ctx.discovered_subdomains:
+                ctx.discovered_subdomains.append(h)
         if c_res.get("detected_packages"):
             ctx.detected_packages.update(c_res["detected_packages"])
         if api_res.get("api_vectors"):
@@ -420,13 +525,35 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
 
 
 def deep_scan_subdomains(ctx: ScanContext):
-    """Run a bounded Template + Headers audit against discovered live subdomains."""
-    hosts = [h for h in ctx.discovered_subdomains if h and h != ctx.domain]
+    """Run a bounded Template (+ optional Headers) audit against priority-ranked live subdomains."""
     limit = max(0, int(ctx.max_sub_scan or 0))
-    if not hosts or limit == 0:
+    if limit == 0 or not ctx.discovered_subdomains:
+        return
+
+    if not ctx.live_web_services:
+        probe_res = probe_live_web_hosts(
+            [h for h in ctx.discovered_subdomains if h and h != ctx.domain],
+            threads=ctx.threads,
+            timeout=ctx.timeout,
+            proxy=ctx.proxy,
+            cancel_event=ctx.cancel_event,
+        )
+        ctx.live_web_services = probe_res.get("live_services", [])
+        if probe_res.get("live_services"):
+            ctx.reporter.add_result("Live Web Prober", probe_res)
+
+    prioritized_urls = [
+        svc["url"] for svc in ctx.live_web_services
+        if svc.get("host") and svc.get("host") != ctx.domain
+    ]
+    hosts = prioritized_urls if prioritized_urls else [
+        h for h in ctx.discovered_subdomains if h and h != ctx.domain
+    ]
+    if not hosts:
         return
     hosts = hosts[:limit]
-    print_header(f"SUBDOMAIN DEEP SCAN ({len(hosts)} host, Template + Headers)")
+    mode_label = "Template" if ctx.profile == "bugbounty" else "Template + Headers"
+    print_header(f"SUBDOMAIN DEEP SCAN ({len(hosts)} prioritized host, {mode_label})")
 
     all_findings = []
     scanned = []
@@ -434,20 +561,23 @@ def deep_scan_subdomains(ctx: ScanContext):
         if ctx.cancel_event is not None and ctx.cancel_event.is_set():
             break
         sub_url = normalize_url(host)
-        print_info(f"Scanning subdomain: {Colors.BOLD}{host}{Colors.RESET}")
-        scanned.append(host)
+        host_label = urlparse(sub_url).netloc or host
+        print_info(f"Scanning subdomain: {Colors.BOLD}{host_label}{Colors.RESET}")
+        scanned.append(host_label)
         try:
             with ctx.build_session(follow_redirects=False) as sess:
                 tpl = run_template_scanner(
                     sub_url, threads=ctx.threads, session=sess, timeout=ctx.timeout,
-                    cancel_event=ctx.cancel_event,
+                    oast_client=ctx.oast_client, cancel_event=ctx.cancel_event,
                 )
             for f in tpl.get("findings", []):
-                all_findings.append({**f, "host": host, "url": f.get("url", sub_url)})
+                all_findings.append({**f, "host": host_label, "url": f.get("url", sub_url)})
         except ScanCancelled:
             break
         except Exception as e:
-            print_warning(f"Template scan gagal untuk {host}: {e}")
+            print_warning(f"Template scan gagal untuk {host_label}: {e}")
+        if ctx.profile == "bugbounty":
+            continue
         try:
             with ctx.build_session(follow_redirects=True) as sess:
                 hdr = analyze_headers_and_tech(sub_url, session=sess, timeout=ctx.timeout)
@@ -455,13 +585,13 @@ def deep_scan_subdomains(ctx: ScanContext):
                 missing = [k for k, v in hdr.get("headers_audit", {}).items() if v == "MISSING"]
                 all_findings.append({
                     "name": f"Missing {len(missing)} Security Headers", "severity": "LOW",
-                    "category": "Security Headers", "host": host,
+                    "category": "Security Headers", "host": host_label,
                     "url": hdr.get("final_url", sub_url), "description": ", ".join(missing),
                 })
         except ScanCancelled:
             break
         except Exception as e:
-            print_warning(f"Header scan gagal untuk {host}: {e}")
+            print_warning(f"Header scan gagal untuk {host_label}: {e}")
 
     ctx.reporter.add_result("Subdomain Deep Scan", {
         "hosts_scanned": scanned,
@@ -513,9 +643,10 @@ def _apply_config_profile(args):
         "target": None, "target_list": None, "modules": None, "wordlist": None,
         "proxy": None, "cookie": None, "threads": DEFAULT_THREADS, "timeout": DEFAULT_TIMEOUT,
         "delay": DEFAULT_DELAY, "output": "reports", "format": "all", "fail_on": "none",
-        "max_sub_scan": 5, "templates_dir": None, "tags": None, "severity": None,
+        "max_sub_scan": 5, "max_pages": 30, "max_scripts": 40, "profile": "appsec",
+        "templates_dir": None, "tags": None, "severity": None,
         "ignore": None, "db": None, "auth_profile": None, "auth_profile_secondary": None,
-        "plugins_dir": None,
+        "plugins_dir": None, "import_subdomains": None, "import_urls": None,
     }
     for key, default_val in defaults.items():
         if key in profile and getattr(args, key, default_val) == default_val:
@@ -677,7 +808,7 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
             for plugin in plugins:
                 execute_plugin(plugin, ctx)
 
-            if (args.all or "1" in planned_mods) and ctx.discovered_subdomains:
+            if (args.all or "1" in planned_mods or getattr(args, "import_subdomains", None)) and ctx.discovered_subdomains:
                 deep_scan_subdomains(ctx)
 
             clear_scan_checkpoint(store, scan_id)
@@ -735,6 +866,10 @@ def main():
     parser.add_argument("-l", "--list", dest="target_list", help="File berisi daftar target (satu per baris) untuk scan massal")
     parser.add_argument("--config", help="File JSON profil konfigurasi scan")
     parser.add_argument("--ignore", help="File JSON baseline suppression (.websentinel-ignore.json)")
+    parser.add_argument("--profile", choices=["appsec", "bugbounty"], default="appsec", help="Profil pelaporan: appsec (kepatuhan lengkap) atau bugbounty (high-signal, bebas noise N/A)")
+    parser.add_argument("--bounty", action="store_true", help="Shorthand untuk --profile bugbounty")
+    parser.add_argument("--import-subdomains", help="Impor daftar subdomain eksternal (output subfinder/amass) satu per baris")
+    parser.add_argument("--import-urls", help="Impor daftar URL eksternal (output katana/gau/waymore) untuk DAST & AuthZ")
     parser.add_argument("--resume", metavar="SCAN_ID", help="Lanjutkan scan yang terhenti dari checkpoint SQLite")
     parser.add_argument("--all", action="store_true", help="Jalankan seluruh modul 1-12 secara otomatis")
     parser.add_argument("-m", "--modules", help="Pilih modul spesifik (contoh: 1,3,4,7,10,11,12)")
@@ -759,7 +894,9 @@ def main():
     parser.add_argument("--cookie", help="Session cookie string untuk authenticated audit")
     parser.add_argument("--exclude", action="append", default=[], help="Glob/prefix path yang tidak boleh disentuh crawler & DAST")
     parser.add_argument("--no-blind", action="store_true", help="Matikan uji blind time-based di DAST agar lebih cepat")
-    parser.add_argument("--max-sub-scan", type=int, default=5, help="Maksimum subdomain hidup yang di-deep-scan (0 = matikan, default: 5)")
+    parser.add_argument("--max-sub-scan", type=int, default=5, help="Maksimum subdomain hidup yang di-deep-scan (0 = matikan, default: 5 / 15 di bugbounty)")
+    parser.add_argument("--max-pages", type=int, default=30, help="Batas maksimum halaman crawler (default: 30 / 60 di bugbounty)")
+    parser.add_argument("--max-scripts", type=int, default=40, help="Batas maksimum JS bundle yang diinspeksi crawler (default: 40)")
     parser.add_argument("--threads", type=int, default=DEFAULT_THREADS, help=f"Jumlah worker threads (default: {DEFAULT_THREADS})")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help=f"HTTP timeout dalam detik (default: {DEFAULT_TIMEOUT})")
     parser.add_argument("--delay", type=float, default=DEFAULT_DELAY, help="Jeda antar request HTTP dalam detik")

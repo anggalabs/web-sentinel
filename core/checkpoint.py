@@ -16,6 +16,7 @@ _CORRELATED_FIELDS = (
     "discovered_endpoints",
     "discovered_forms",
     "discovered_subdomains",
+    "live_web_services",
     "historical_urls",
     "api_vectors",
     "api_endpoints",

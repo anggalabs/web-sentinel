@@ -7,7 +7,7 @@ This file carries persistent architectural context, invariants, and workflow con
 ## 1. Project Overview & Positioning
 
 - **Repository**: `https://github.com/anggalabs/web-sentinel`
-- **PyPI Package**: `web-sentinel` (latest published: **`v5.1.0`**)
+- **PyPI Package**: `web-sentinel` (latest published: **`v5.2.0`**)
 - **Container Image**: `ghcr.io/anggalabs/web-sentinel`
 - **Positioning**: Industry-grade modular Web/API Security Audit & Reconnaissance Platform serving **both Pentesters/Bug Bounty Hunters and AppSec/DevSecOps CI teams**.
 - **User Preferences**:
@@ -28,10 +28,10 @@ This file carries persistent architectural context, invariants, and workflow con
 
 ---
 
-## 3. Codebase Map (v5.1.0)
+## 3. Codebase Map (v5.2.0)
 
 ### Entry Point
-- `sentinel.py` — CLI entry point, `ScanContext`, Modules 1–12 pipeline, interactive menu, `--config`, `--ignore`, `--resume`, `--plugins-dir`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--watch`, `--web`.
+- `sentinel.py` — CLI entry point, `ScanContext`, Modules 1–12 pipeline, interactive menu, `--profile bugbounty`/`--bounty`, `--import-subdomains`/`--import-urls`, `--config`, `--ignore`, `--resume`, `--plugins-dir`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--watch`, `--web`.
 
 ### Core Engine (`core/`)
 - `core/config.py` — `VERSION` (keep in sync with `pyproject.toml`), default timeouts/threads, ports, WAF signatures, wordlists.
@@ -48,22 +48,22 @@ This file carries persistent architectural context, invariants, and workflow con
 - `core/config_profile.py` — JSON scan profile loader, `.websentinel-ignore.json` suppression engine, and `finding_fingerprint()`.
 - `core/secrets.py` — Hardcoded secret detector with Shannon entropy filtering and evidence masking.
 - `core/knowledge.py` — Maps findings to OWASP Top 10 (2021), OWASP API Top 10 (2023), OWASP ASVS v4.0, CWE, CVSS baseline, and remediation guidance.
-- `core/reporter.py` — Exports Markdown, JSON, Executive HTML (with Compliance Scorecard & PoC `curl`), SARIF 2.1.0, JUnit XML, and formula-injection-safe CSV.
+- `core/reporter.py` — Exports Markdown, JSON, Executive HTML (with Compliance Scorecard & PoC `curl`), SARIF 2.1.0, JUnit XML, and formula-injection-safe CSV, plus `--profile bugbounty` high-signal noise filtering.
 - `core/diff.py` & `core/monitor.py` — Scan-to-scan delta (`new`/`fixed`/`regressed`/`unchanged`), CLI `--watch`, and background `ScheduleRunner`.
 - `core/notify.py` — Telegram, Discord, Slack, and Generic JSON Webhook notifications routed through `PersistentSession`.
 
 ### Audit Modules (`modules/` — Pipeline Order 1 → 12)
-1. `modules/subdomains.py` + `modules/osint_sources.py` — Passive OSINT (`crt.sh`, Wayback, OTX, HackerTarget, RapidDNS) + wildcard-safe DNS.
+1. `modules/subdomains.py` + `modules/osint_sources.py` + `modules/web_prober.py` — Passive OSINT (`crt.sh`, Wayback, OTX, HackerTarget, RapidDNS), wildcard-safe DNS, and live HTTP probing with bug bounty priority scoring (`staging`/`dev`/`api`/`admin` first).
 2. `modules/ports.py` — Banner-first multi-threaded TCP port scanner.
 3. `modules/headers_tech.py` — Security headers presence & policy quality (`PASS`/`WEAK`/`MISSING`), WAF, cookie flags, JS libraries & server banner versions.
-4. `modules/crawler.py` + `modules/param_miner.py` + `modules/api_audit.py` + `modules/spa_crawler.py` — Concurrent BFS crawler (`robots.txt`/`sitemap.xml`), secrets, passive anti-CSRF check, multi-endpoint param mining, OpenAPI/Swagger (JSON + YAML) security coverage + path/JSON DAST vectors + resource templates, GraphQL deep audit (introspection, field suggestions, batching), and optional Playwright SPA rendering + DOM sink checks.
-5. `modules/fuzzer.py` — Soft-404-calibrated directory/file fuzzer.
+4. `modules/crawler.py` + `modules/param_miner.py` + `modules/api_audit.py` + `modules/spa_crawler.py` — Concurrent BFS crawler (`robots.txt`/`sitemap.xml`), Next.js `__NEXT_DATA__` & SourceMap `sourcesContent` secret/route mining, modern JS route & cross-subdomain extraction, passive anti-CSRF check, multi-endpoint param mining, OpenAPI/Swagger (JSON + YAML) security coverage + path/JSON DAST vectors + resource templates, GraphQL deep audit, and optional Playwright SPA rendering + DOM sink checks.
+5. `modules/fuzzer.py` — Soft-404 & SPA-HTML-fallback-calibrated directory/file fuzzer with `.git/HEAD` & `.env` content verification.
 6. `modules/misconfigs.py` — CORS, clickjacking, risky HTTP methods (`OPTIONS`/`TRACE`) with PoC `curl`.
 7. `modules/templates_scanner.py` — Template Engine v3 loading **60 bundled rules** (35 `.json` + 25 Nuclei-compatible `.yaml` in `templates/`), multi-step chained requests, variables (`{{oast-url}}`), extractors, size/duration/`oast` matchers, `--tags`/`--severity`, `--update-templates`, and `validate_template()`.
 8. `modules/threat_intel.py` — Shodan InternetDB + OSV.dev CVE lookup (JS packages + server `banner_versions`) with CVSS-derived severity.
-9. `modules/dast_scanner.py` — Concurrent fast checks + sequential timing-isolated blind checks + Cloud IMDS & OAST Blind SSRF/XXE across GET, POST form, REST path, and JSON API body vectors.
+9. `modules/dast_scanner.py` — Concurrent fast checks (context-aware HTML/attr/JS XSS, multi-bypass Open Redirect, multi-OS LFI, multi-DB/ORM/NoSQL SQLi, SSTI, WAF-block guard) + sequential timing-isolated blind checks + Cloud IMDS & OAST Blind SSRF/XXE across GET, POST form, REST path, and JSON API body vectors.
 10. `modules/tls_audit.py` — TLS certificate expiry, chain/self-signed, SAN hostname match, deprecated protocols/ciphers, SAN subdomain extraction.
-11. `modules/dns_audit.py` — DoH-based SPF, DMARC, CAA, NS redundancy, and passive dangling CNAME hygiene on discovered subdomains.
+11. `modules/dns_audit.py` — DoH-based SPF, DMARC, CAA, NS redundancy, dangling CNAMEs, and HTTP-verified Subdomain Takeover fingerprinting.
 12. `modules/auth_audit.py` — Passive JWT hygiene (`alg:none`, `jwk`/`jku`/`x5u`, `exp`, sensitive claims), active JWT `alg:none`/tampered-sig verification, cross-account BOLA/IDOR, differential access-control replay, and optional BFLA write probes.
 
 ### Web Dashboard (`webui/`)
@@ -104,7 +104,7 @@ python sentinel.py --version
 python sentinel.py --validate-templates
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
-*(Baseline at v5.1.0: **68/68 tests OK**, **60/60 templates valid**, **0 ResourceWarnings**.)*
+*(Baseline after Bug Bounty Engine upgrade: **75/75 tests OK**, **60/60 templates valid**, **0 ResourceWarnings**.)*
 
 ### Release Checklist (GitHub + PyPI + GHCR Docker)
 1. Bump version in both `pyproject.toml` and `core/config.py` (`VERSION`).
