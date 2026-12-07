@@ -17,7 +17,7 @@ from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 from core.config import DEFAULT_TIMEOUT
 from core.concurrency import ScanThreadPool, ScanCancelled
-from core.http_client import PersistentSession, managed_session, normalize_url
+from core.http_client import PersistentSession, managed_session, normalize_url, build_curl_reproducer
 from core.ui import print_info, print_success, print_warning, print_danger, print_table, Colors
 
 SQLI_ERROR_PATTERNS = [
@@ -436,6 +436,11 @@ def run_dast_audit(
     def record(res, vector):
         v_path = urlparse(vector["url"]).path or "/"
         key = (res["type"], res["method"], v_path, res["param"])
+        if "poc_curl" not in res:
+            if res.get("method") == "GET" and str(res.get("url", "")).startswith(("http://", "https://")):
+                res["poc_curl"] = build_curl_reproducer("GET", res["url"])
+            else:
+                res["poc_curl"] = build_curl_reproducer(vector["method"], vector["url"])
         with rec_lock:
             if key in found_keys:
                 return

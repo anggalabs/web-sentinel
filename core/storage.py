@@ -116,6 +116,17 @@ class SentinelStore:
                     last_scan_id TEXT,
                     last_diff_json TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS checkpoints (
+                    scan_id TEXT PRIMARY KEY,
+                    target TEXT NOT NULL,
+                    domain TEXT,
+                    url TEXT,
+                    planned_modules_json TEXT NOT NULL,
+                    completed_modules_json TEXT NOT NULL,
+                    state_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
             """)
 
     # ------------------------------------------------------------------ scans
@@ -407,3 +418,80 @@ class SentinelStore:
                 (now,),
             ).fetchall()
             return [self._row_to_schedule(r) for r in rows]
+
+    # ------------------------------------------------------------------ checkpoints
+    def save_checkpoint(
+        self,
+        scan_id: str,
+        target: str,
+        domain: str,
+        url: str,
+        planned_modules: list,
+        completed_modules: list,
+        state: dict,
+    ):
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO checkpoints
+                    (scan_id, target, domain, url, planned_modules_json,
+                     completed_modules_json, state_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scan_id) DO UPDATE SET
+                    completed_modules_json = excluded.completed_modules_json,
+                    state_json = excluded.state_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    scan_id,
+                    target,
+                    domain or "",
+                    url or "",
+                    json.dumps(planned_modules or []),
+                    json.dumps(completed_modules or []),
+                    json.dumps(state or {}, default=str),
+                    now,
+                ),
+            )
+
+    def load_checkpoint(self, scan_id: str):
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM checkpoints WHERE scan_id = ?", (scan_id,)).fetchone()
+            if not row:
+                return None
+            return {
+                "scan_id": row["scan_id"],
+                "target": row["target"],
+                "domain": row["domain"],
+                "url": row["url"],
+                "planned_modules": json.loads(row["planned_modules_json"] or "[]"),
+                "completed_modules": json.loads(row["completed_modules_json"] or "[]"),
+                "state": json.loads(row["state_json"] or "{}"),
+                "updated_at": row["updated_at"],
+            }
+
+    def list_checkpoints(self, limit: int = 30) -> list:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT scan_id, target, domain, url, planned_modules_json, completed_modules_json, updated_at "
+                "FROM checkpoints ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [
+                {
+                    "scan_id": r["scan_id"],
+                    "target": r["target"],
+                    "domain": r["domain"],
+                    "url": r["url"],
+                    "planned_modules": json.loads(r["planned_modules_json"] or "[]"),
+                    "completed_modules": json.loads(r["completed_modules_json"] or "[]"),
+                    "updated_at": r["updated_at"],
+                }
+                for r in rows
+            ]
+
+    def delete_checkpoint(self, scan_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM checkpoints WHERE scan_id = ?", (scan_id,))
+            return cur.rowcount > 0

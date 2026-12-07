@@ -1,0 +1,23 @@
+id: github_actions_config_exposure
+info:
+  name: GitHub Actions Workflow Directory Exposure
+  severity: low
+  category: Information Disclosure
+  tags: cicd,github,devops,exposure
+  description: Exposed .github/workflows/ci.yml discloses CI test steps, build secrets variable names, and deployment configuration.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.github/workflows/ci.yml"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "jobs:"
+          - "runs-on:"
+          - "steps:"

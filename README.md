@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-4.0.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.0.0-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -109,11 +109,18 @@ on Linux, macOS, Windows, and Termux (Android).
 
 ---
 
-## Installation
+### Installation
 
 ```bash
-# From PyPI (recommended)
+# Core zero-dependency install (works everywhere, including Termux & air-gapped CI)
 pip install web-sentinel
+
+# With optional industry extras (PyYAML, HTTP/2 via httpx, Headless SPA via Playwright)
+pip install "web-sentinel[yaml,http2]"
+pip install "web-sentinel[all]"
+
+# Docker (lightweight non-root image)
+docker run --rm -v "$PWD/reports:/data/reports" ghcr.io/anggalabs/web-sentinel -t example.com --all -o /data/reports
 
 # From source
 git clone https://github.com/anggalabs/web-sentinel.git
@@ -186,11 +193,23 @@ web-sentinel -l targets.txt --all --exclude "/logout" --exclude "/admin/delete*"
 
 ### CI/CD integration
 
-Produce a SARIF report for GitHub code scanning and fail the pipeline when serious issues
-are found:
+Use the bundled reusable **GitHub Action** (`action.yml`) with automatic SARIF upload to GitHub Code Scanning:
+
+```yaml
+- name: Web-Sentinel Security Audit
+  uses: anggalabs/web-sentinel@v5
+  with:
+    target: https://staging.example.com
+    modules: "3,4,6,7,10,11,12"
+    format: full
+    fail-on: high
+    upload-sarif: "true"
+```
+
+Or run directly in any CI pipeline with SARIF, JUnit XML, or CSV reports:
 
 ```bash
-web-sentinel -t example.com --all --format sarif --fail-on high -o reports
+web-sentinel -t example.com --all --format full --fail-on high --ignore .websentinel-ignore.json -o reports
 ```
 
 `--fail-on {critical,high,medium,low}` makes the process exit with a non-zero code when any
@@ -229,6 +248,7 @@ Modules run in order (1 → 9) so results can be correlated downstream.
 | 9 | Active DAST Injection | Intrusive | SQLi (error/blind/time), XSS, LFI, open redirect, SSTI, cmd injection across GET/POST/JSON APIs. |
 | 10 | TLS/SSL & Certificate Audit | Passive | Cert validity, trust chain, SAN subdomains, deprecated protocols & weak ciphers. |
 | 11 | DNS & Email Security | Passive | SPF, DMARC, CAA, NS redundancy & passive dangling CNAME hygiene via DoH. |
+| 12 | Auth, JWT & Access Control | Active | Passive JWT hygiene (`alg:none`, `exp`, PII) & multi-context differential access-control replay. |
 
 Select modules with `-m` (e.g. `-m 3,4,9`) or run everything with `--all`.
 

@@ -1,0 +1,22 @@
+id: pypirc_exposure
+info:
+  name: Python Package Index Config (.pypirc) Exposure
+  severity: high
+  category: Information Disclosure
+  tags: python,devops,credentials,exposure
+  description: Publicly accessible .pypirc may expose private PyPI repository configuration and credentials.
+  classification:
+    cwe-id: CWE-522
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.pypirc"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "[distutils]"
+          - "index-servers"

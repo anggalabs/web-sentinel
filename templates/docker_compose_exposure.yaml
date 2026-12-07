@@ -1,0 +1,22 @@
+id: docker_compose_exposure
+info:
+  name: Docker Compose File (docker-compose.yml) Exposure
+  severity: high
+  category: Information Disclosure
+  tags: docker,devops,config,exposure
+  description: Publicly readable docker-compose.yml discloses internal service names, ports, mounted volumes, and environment definitions.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/docker-compose.yml"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "services:"
+          - "image:"

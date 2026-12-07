@@ -1,0 +1,99 @@
+name: "Web-Sentinel Security Audit"
+description: "Run automated web/API reconnaissance, template scanning, TLS/DNS hygiene, and DAST with SARIF/JUnit reporting."
+author: "anggalabs"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target:
+    description: "Target domain or URL to audit (e.g. https://staging.example.com)"
+    required: true
+  modules:
+    description: "Comma-separated module IDs (1-12) or 'all' (default: 3,4,6,7,10,11)"
+    required: false
+    default: "3,4,6,7,10,11"
+  format:
+    description: "Report format: all, full, sarif, junit, csv, html, json, md"
+    required: false
+    default: "all"
+  fail-on:
+    description: "Fail workflow when findings meet/exceed severity: none, low, medium, high, critical"
+    required: false
+    default: "high"
+  output-dir:
+    description: "Directory where generated reports are saved"
+    required: false
+    default: "web-sentinel-reports"
+  exclude:
+    description: "Comma-separated path globs to exclude (e.g. /logout,/admin/delete*)"
+    required: false
+    default: ""
+  ignore-file:
+    description: "Path to suppression baseline file (.websentinel-ignore.json)"
+    required: false
+    default: ""
+  config-file:
+    description: "Path to JSON scan profile configuration file"
+    required: false
+    default: ""
+  extra-args:
+    description: "Additional CLI arguments passed verbatim to sentinel.py"
+    required: false
+    default: ""
+  upload-sarif:
+    description: "Upload generated SARIF report to GitHub Code Scanning (true/false)"
+    required: false
+    default: "false"
+
+outputs:
+  reports-dir:
+    description: "Directory containing generated scan reports"
+    value: ${{ inputs.output-dir }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Run Web-Sentinel Audit
+      shell: bash
+      run: |
+        set +e
+        ARGS=(-t "${{ inputs.target }}" -o "${{ inputs.output-dir }}" --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}")
+        if [ "${{ inputs.modules }}" = "all" ]; then
+          ARGS+=(--all)
+        else
+          ARGS+=(-m "${{ inputs.modules }}")
+        fi
+        if [ -n "${{ inputs.ignore-file }}" ]; then
+          ARGS+=(--ignore "${{ inputs.ignore-file }}")
+        fi
+        if [ -n "${{ inputs.config-file }}" ]; then
+          ARGS+=(--config "${{ inputs.config-file }}")
+        fi
+        if [ -n "${{ inputs.exclude }}" ]; then
+          IFS=',' read -ra EXCL <<< "${{ inputs.exclude }}"
+          for pat in "${EXCL[@]}"; do
+            ARGS+=(--exclude "$pat")
+          done
+        fi
+        # shellcheck disable=SC2206
+        EXTRA=(${{ inputs.extra-args }})
+        python3 "${{ github.action_path }}/sentinel.py" "${ARGS[@]}" "${EXTRA[@]}"
+        EXIT_CODE=$?
+        echo "SCAN_EXIT_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
+        exit 0
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: ${{ inputs.upload-sarif == 'true' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.output-dir }}
+
+    - name: Enforce fail-on exit code
+      shell: bash
+      run: exit "${SCAN_EXIT_CODE:-0}"

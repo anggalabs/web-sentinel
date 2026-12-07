@@ -1,0 +1,22 @@
+id: swagger_ui_exposure
+info:
+  name: Swagger UI Interactive API Documentation Exposure
+  severity: low
+  category: API Exposure
+  tags: api,swagger,docs,exposure
+  description: Public Swagger UI documentation reveals interactive API routes and request schemas in production.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/swagger-ui.html"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: or
+        words:
+          - "SwaggerUIBundle"
+          - "swagger-ui-bundle.js"

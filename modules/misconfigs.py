@@ -5,7 +5,7 @@ Uses PersistentSession so upstream proxy, cookies, and custom headers apply cons
 
 from core.ui import print_info, print_table, Colors
 from core.config import DEFAULT_TIMEOUT
-from core.http_client import PersistentSession, managed_session, normalize_url
+from core.http_client import PersistentSession, managed_session, normalize_url, build_curl_reproducer
 
 
 def _check_cors_origin(session: PersistentSession, url: str, origin: str, label: str) -> dict:
@@ -20,6 +20,7 @@ def _check_cors_origin(session: PersistentSession, url: str, origin: str, label:
                 "vulnerable": True,
                 "severity": "HIGH",
                 "detail": f"{label} ({origin}) reflected with Access-Control-Allow-Credentials: true!",
+                "poc_curl": build_curl_reproducer("GET", url, headers={"Origin": origin}),
             }
         if acao == "*":
             return {
@@ -32,6 +33,7 @@ def _check_cors_origin(session: PersistentSession, url: str, origin: str, label:
                 "vulnerable": True,
                 "severity": "MEDIUM",
                 "detail": f"{label} ({origin}) reflected without explicit credentials flag.",
+                "poc_curl": build_curl_reproducer("GET", url, headers={"Origin": origin}),
             }
     except Exception as e:
         return {"vulnerable": False, "severity": "ERROR", "detail": str(e)}
@@ -95,6 +97,7 @@ def test_http_methods(session: PersistentSession, url: str) -> dict:
                 "vulnerable": True,
                 "severity": "MEDIUM",
                 "detail": "HTTP TRACE method enabled and echoes request (Cross-Site Tracing risk).",
+                "poc_curl": build_curl_reproducer("TRACE", url),
             }
         if risky:
             return {

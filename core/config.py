@@ -7,7 +7,7 @@ import os
 DEFAULT_TIMEOUT = 5.0
 DEFAULT_THREADS = 15
 DEFAULT_DELAY = 0.0
-VERSION = "4.0.0"
+VERSION = "5.0.0"
 DEFAULT_USER_AGENT = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 WebSentinel/{VERSION}"
 
 # WAF detection signatures (checked against lowercase headers and response body markers)

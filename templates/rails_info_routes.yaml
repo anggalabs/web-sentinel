@@ -1,0 +1,22 @@
+id: rails_info_routes
+info:
+  name: Ruby on Rails Debug Routes (/rails/info/routes) Exposure
+  severity: medium
+  category: Misconfiguration
+  tags: ruby,rails,debug,exposure
+  description: Rails development route inspector is publicly accessible, listing all internal application endpoints.
+  classification:
+    cwe-id: CWE-215
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/rails/info/routes"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "Routes match in priority"
+          - "Controller#Action"

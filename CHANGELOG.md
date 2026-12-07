@@ -3,6 +3,21 @@
 All notable changes to Web-Sentinel are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [5.0.0] - 2026-12-08
+
+### Added
+- **Hybrid Core Architecture (`core/capabilities.py`, `pyproject.toml`)**: Core remains 100% pure Python stdlib (`dependencies = []`), while optional extras (`pip install "web-sentinel[yaml,http2,browser]"`) unlock full PyYAML 1.2, HTTP/2 multiplexing (`httpx`), and Playwright headless SPA rendering.
+- **Official Plugin SDK (`core/plugin_loader.py`)**: Load custom `AuditPlugin` modules from `--plugins-dir` or Python `web_sentinel.plugins` entry points without forking.
+- **Template Engine v3 — Nuclei-Compatible YAML (`core/yaml_lite.py`, `modules/templates_scanner.py`)**: Native support for `.json`, `.yaml`, and `.yml` templates (with built-in zero-dep YAML subset parser fallback), Nuclei-style schema normalization, `--update-templates <url>` rule updater, and **25 new YAML rules (60 bundled templates total)**.
+- **Auth Profile & Login Macro Engine (`core/auth.py`)**: Declarative JSON auth profiles supporting `headers`, `basic`, `bearer`, `form_login`, and `json_login` flows with token extraction, session verification, and dual-role contexts.
+- **Module 12 — Authentication, JWT Hygiene & Access-Control Differential Audit (`modules/auth_audit.py`)**: Passive JWT security audit (`alg:none`, missing/expired/long `exp`, sensitive claims) + multi-context differential endpoint replay for OWASP API1 / A01 Broken Access Control.
+- **GraphQL Deep Audit & OpenAPI Security Coverage (`modules/api_audit.py`)**: Detects GraphQL introspection, field-suggestion schema disclosure, query batching acceptance, and OpenAPI write operations missing declared security schemes.
+- **Optional Headless SPA Crawler & DOM Sink Hygiene (`modules/spa_crawler.py`, `--spa`)**: Optional Playwright integration to render React/Vue/Next.js SPAs, intercept XHR/Fetch JSON API calls into DAST vectors, and scan risky DOM sinks.
+- **Checkpoint & Resume (`core/checkpoint.py`, `--resume <scan_id>`)**: Persists mid-scan correlated context to SQLite after each module so interrupted CLI or Web Dashboard scans can resume without repeating completed modules.
+- **Enterprise Compliance, PoC `curl` Reproducers & New Exporters (`core/knowledge.py`, `core/reporter.py`, `core/http_client.py`)**: Every finding is enriched with OWASP Top 10, OWASP API Top 10 (2023), OWASP ASVS v4.0 control IDs, CVSS baseline, confidence tier, and secret-redacted `curl` PoC commands. Added `--format junit` (JUnit XML) and `--format csv` (formula-injection safe) plus Executive HTML Compliance Scorecard.
+- **DevSecOps Distribution**: Production multi-stage `Dockerfile`, reusable GitHub Action (`action.yml`), and GHCR publish workflow (`.github/workflows/docker.yml`).
+- **Web Dashboard v3 (`webui/`)**: Active capabilities pill, Compliance Scorecard bar, Copy PoC `curl` blocks, Checkpoint Resume panel, Module 12 / GraphQL / SPA renderers, and JSON+YAML Template Playground.
+
 ## [4.0.0] - 2026-12-07
 
 ### Added
@@ -57,6 +72,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 ### Added
 - Unified Keep-Alive HTTP client, Soft-404 calibration, correlated crawler → DAST → CVE pipeline, HTML report, and the offline test suite.
 
+[5.0.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v5.0.0
 [4.0.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v4.0.0
 [3.2.1]: https://github.com/anggalabs/web-sentinel/releases/tag/v3.2.1
 [3.2.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v3.2.0

@@ -1,0 +1,23 @@
+id: spring_actuator_beans
+info:
+  name: Spring Boot Actuator Beans Exposure
+  severity: medium
+  category: Misconfiguration
+  tags: java,spring,actuator,exposure
+  description: Spring Boot /actuator/beans exposes internal dependency graph and instantiated bean metadata.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/actuator/beans"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - '"contexts"'
+          - '"beans"'
+          - '"scope"'

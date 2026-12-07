@@ -1,0 +1,24 @@
+id: wordpress_debug_log
+info:
+  name: WordPress Debug Log (wp-content/debug.log) Exposure
+  severity: medium
+  category: Information Disclosure
+  tags: wordpress,php,logs,exposure
+  description: Publicly accessible WordPress debug.log exposes PHP warnings, file system paths, and stack traces.
+  classification:
+    cwe-id: CWE-532
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/wp-content/debug.log"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: or
+        words:
+          - "PHP Fatal error:"
+          - "PHP Warning:"
+          - "PHP Notice:"
+          - "Stack trace:"

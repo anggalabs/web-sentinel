@@ -1,0 +1,23 @@
+id: kibana_exposure
+info:
+  name: Kibana Status API Exposure
+  severity: medium
+  category: Infrastructure Exposure
+  tags: elastic,kibana,monitoring,exposure
+  description: Unauthenticated Kibana /api/status endpoint exposes cluster health, plugin versions, and runtime metrics.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/status"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - '"kibana"'
+          - '"statuses"'
+          - '"version"'

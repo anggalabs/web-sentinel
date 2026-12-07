@@ -1,0 +1,23 @@
+id: s3_bucket_listing_exposure
+info:
+  name: Public Cloud Object Bucket Directory Listing
+  severity: high
+  category: Cloud Configuration
+  tags: cloud,s3,storage,exposure
+  description: XML ListBucketResult response indicates public directory listing is enabled on the object storage bucket.
+  classification:
+    cwe-id: CWE-548
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "<ListBucketResult"
+          - "<Contents>"
+          - "<Key>"

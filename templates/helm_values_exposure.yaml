@@ -1,0 +1,23 @@
+id: helm_values_exposure
+info:
+  name: Helm Chart Values (values.yaml) Exposure
+  severity: medium
+  category: Cloud Configuration
+  tags: kubernetes,helm,devops,exposure
+  description: Publicly accessible Helm values.yaml discloses container image tags, ingress hostnames, and service parameters.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/values.yaml"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "replicaCount:"
+          - "image:"
+          - "service:"

@@ -1,0 +1,22 @@
+id: fastapi_docs_exposure
+info:
+  name: FastAPI Interactive Docs (/docs) Exposure
+  severity: low
+  category: API Exposure
+  tags: api,python,fastapi,docs
+  description: Default FastAPI /docs interactive Swagger interface is publicly enabled.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/docs"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "SwaggerUIBundle"
+          - "/openapi.json"

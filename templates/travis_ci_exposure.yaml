@@ -1,0 +1,22 @@
+id: travis_ci_exposure
+info:
+  name: Travis CI Configuration (.travis.yml) Exposure
+  severity: low
+  category: Information Disclosure
+  tags: cicd,devops,exposure
+  description: Public .travis.yml exposes CI build pipeline steps, runtime versions, and deployment targets.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.travis.yml"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "language:"
+          - "script:"

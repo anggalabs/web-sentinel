@@ -1,0 +1,22 @@
+id: crossdomain_xml_wildcard
+info:
+  name: Permissive Flash crossdomain.xml Policy
+  severity: low
+  category: Misconfiguration
+  tags: policy,xml,misconfig
+  description: crossdomain.xml grants wildcard domain access (`domain="*"`) to legacy cross-domain clients.
+  classification:
+    cwe-id: CWE-942
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/crossdomain.xml"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "<cross-domain-policy"
+          - 'domain="*"'

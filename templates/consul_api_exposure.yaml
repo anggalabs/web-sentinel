@@ -1,0 +1,23 @@
+id: consul_api_exposure
+info:
+  name: HashiCorp Consul Agent API Exposure
+  severity: high
+  category: Infrastructure Exposure
+  tags: consul,hashicorp,cloud,exposure
+  description: Unauthenticated Consul /v1/agent/self endpoint reveals service mesh nodes, datacenters, and internal network configuration.
+  classification:
+    cwe-id: CWE-306
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/v1/agent/self"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - '"Config"'
+          - '"Datacenter"'
+          - '"Member"'

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Web-Sentinel v4.0: Advanced Modular Web Recon & Vulnerability Audit Toolkit.
-Zero third-party dependencies — Python standard library only.
+Web-Sentinel v5.0: Industry-Grade Modular Web/API Security Audit & Recon Platform.
+Zero-dependency Python stdlib core + optional extras ([yaml], [http2], [browser]).
 """
 
 import os
@@ -15,11 +15,15 @@ from dataclasses import dataclass, field
 # Add current folder to sys.path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from core.config import DEFAULT_TIMEOUT, DEFAULT_THREADS, DEFAULT_DELAY
+from core.config import DEFAULT_TIMEOUT, DEFAULT_THREADS, DEFAULT_DELAY, VERSION
+from core.capabilities import detect_capabilities, format_capabilities_summary
 from core.concurrency import ScanCancelled, check_cancelled
 from core.http_client import PersistentSession, HttpTelemetry, normalize_url, parse_cli_headers
 from core.scope import clean_target, in_scope as _scope_in
 from core.config_profile import load_config_profile, load_ignore_rules
+from core.auth import load_auth_profile, authenticate_session, extract_bearer_or_jwt_tokens
+from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint
+from core.plugin_loader import discover_plugins, execute_plugin
 from core.reporter import Reporter
 from core.storage import SentinelStore
 from core.notify import Notifier
@@ -39,20 +43,24 @@ from modules.ports import run_port_scanner
 from modules.headers_tech import analyze_headers_and_tech
 from modules.fuzzer import run_directory_fuzzer
 from modules.misconfigs import run_misconfig_auditor
-from modules.templates_scanner import run_template_scanner, load_templates, validate_template
+from modules.templates_scanner import (
+    run_template_scanner, load_templates, validate_template, update_templates_from_source,
+)
 from modules.threat_intel import run_threat_intel_hunter
 from modules.crawler import run_web_crawler
 from modules.dast_scanner import run_dast_audit
 from modules.tls_audit import run_tls_audit
 from modules.dns_audit import run_dns_audit
 from modules.api_audit import run_api_discovery
+from modules.auth_audit import run_auth_audit
+from modules.spa_crawler import run_spa_crawler
 
-ALL_MODULE_IDS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11")
+ALL_MODULE_IDS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12")
 
 
 @dataclass
 class ScanContext:
-    """Shared state, HTTP telemetry, cancellation, and pipeline correlation across modules."""
+    """Shared state, HTTP telemetry, auth profiles, cancellation & pipeline correlation."""
 
     domain: str
     url: str
@@ -71,6 +79,11 @@ class ScanContext:
     templates_dir: str = None
     template_tags: list = field(default_factory=list)
     template_severities: list = field(default_factory=list)
+    http2: bool = False
+    enable_spa: bool = False
+    auth_profile: dict = field(default_factory=dict)
+    secondary_auth_profile: dict = field(default_factory=dict)
+    plugins_dir: str = None
     cancel_event: threading.Event = None
     telemetry: HttpTelemetry = field(default_factory=HttpTelemetry)
     detected_tech: list = field(default_factory=list)
@@ -82,6 +95,7 @@ class ScanContext:
     discovered_subdomains: list = field(default_factory=list)
     historical_urls: list = field(default_factory=list)
     api_vectors: list = field(default_factory=list)
+    discovered_tokens: list = field(default_factory=list)
 
     def build_session(self, follow_redirects: bool = False) -> PersistentSession:
         return PersistentSession(
@@ -92,10 +106,10 @@ class ScanContext:
             follow_redirects=follow_redirects,
             cancel_event=self.cancel_event,
             telemetry=self.telemetry,
+            http2=self.http2,
         )
 
     def in_scope(self, url: str) -> bool:
-        """False if url matches any --exclude pattern."""
         return _scope_in(url, self.exclude)
 
 
@@ -110,10 +124,31 @@ def _split_csv(value) -> list:
     return [x.strip() for x in str(value).split(",") if x.strip()]
 
 
+def prepare_auth(ctx: ScanContext):
+    """Execute declarative auth login macro (if configured) and harvest session headers/cookies/JWTs."""
+    if ctx.auth_profile:
+        with ctx.build_session(follow_redirects=True) as sess:
+            auth_res = authenticate_session(sess, ctx.auth_profile, ctx.url)
+            ctx.default_headers.update(sess.default_headers)
+            jar_cookies = sess.get_cookies(ctx.domain)
+            if jar_cookies:
+                existing = ctx.default_headers.get("Cookie", "")
+                extra = "; ".join(f"{k}={v}" for k, v in jar_cookies.items())
+                ctx.default_headers["Cookie"] = f"{existing}; {extra}".strip("; ") if existing else extra
+            for tok in auth_res.get("tokens") or []:
+                if tok not in ctx.discovered_tokens:
+                    ctx.discovered_tokens.append(tok)
+    for tok in extract_bearer_or_jwt_tokens(ctx.default_headers):
+        if tok not in ctx.discovered_tokens:
+            ctx.discovered_tokens.append(tok)
+
+
 def build_context(target_raw: str, args, ignore_rules: list = None, triage_map: dict = None) -> ScanContext:
     """Construct a ScanContext from target string and parsed CLI arguments."""
     domain, url = clean_target(target_raw)
     cli_headers = parse_cli_headers(args.header, args.cookie)
+    auth_prof = load_auth_profile(getattr(args, "auth_profile", None)) if getattr(args, "auth_profile", None) else {}
+    sec_prof = load_auth_profile(getattr(args, "auth_profile_secondary", None)) if getattr(args, "auth_profile_secondary", None) else {}
     return ScanContext(
         domain=domain,
         url=url,
@@ -132,11 +167,16 @@ def build_context(target_raw: str, args, ignore_rules: list = None, triage_map: 
         templates_dir=getattr(args, "templates_dir", None),
         template_tags=_split_csv(getattr(args, "tags", None)),
         template_severities=_split_csv(getattr(args, "severity", None)),
+        http2=bool(getattr(args, "http2", False)),
+        enable_spa=bool(getattr(args, "spa", False)),
+        auth_profile=auth_prof,
+        secondary_auth_profile=sec_prof,
+        plugins_dir=getattr(args, "plugins_dir", None),
     )
 
 
 def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
-    """Execute a single module by ID (1-11) and feed correlated results into ScanContext."""
+    """Execute a single module by ID (1-12) and feed correlated results into ScanContext."""
     check_cancelled(ctx.cancel_event)
 
     if mod_id == "1":
@@ -177,7 +217,7 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
 
     elif mod_id == "4":
         if show_header:
-            print_header("MODUL 4: WEB SPIDER, CRAWLER & API DISCOVERY")
+            print_header("MODUL 4: WEB SPIDER, CRAWLER & API/GRAPHQL DISCOVERY")
         with ctx.build_session(follow_redirects=True) as sess:
             c_res = run_web_crawler(
                 ctx.url,
@@ -202,8 +242,24 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
         if api_res.get("api_vectors"):
             ctx.api_vectors = [v for v in api_res["api_vectors"] if ctx.in_scope(v.get("url", ""))]
         ctx.reporter.add_result("Web Crawler", c_res)
-        if api_res.get("specs_found"):
+        if api_res.get("specs_found") or api_res.get("graphql_endpoints"):
             ctx.reporter.add_result("API Security Audit", api_res)
+
+        if ctx.enable_spa:
+            spa_res = run_spa_crawler(
+                ctx.url,
+                headers=ctx.default_headers,
+                proxy=ctx.proxy,
+                exclude=ctx.exclude or None,
+                timeout=max(ctx.timeout, 12.0),
+            )
+            if spa_res.get("api_vectors"):
+                ctx.api_vectors.extend(v for v in spa_res["api_vectors"] if ctx.in_scope(v.get("url", "")))
+            if spa_res.get("endpoints"):
+                for ep in spa_res["endpoints"]:
+                    if ctx.in_scope(ep) and ep not in ctx.discovered_endpoints:
+                        ctx.discovered_endpoints.append(ep)
+            ctx.reporter.add_result("SPA Crawler", spa_res)
 
     elif mod_id == "5":
         if show_header:
@@ -229,7 +285,7 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
 
     elif mod_id == "7":
         if show_header:
-            print_header("MODUL 7: TEMPLATE VULNERABILITY AUDIT (ENGINE V2)")
+            print_header("MODUL 7: TEMPLATE VULNERABILITY AUDIT (ENGINE V3 JSON+YAML)")
         extra_dirs = [ctx.templates_dir] if ctx.templates_dir else None
         with ctx.build_session(follow_redirects=False) as sess:
             res = run_template_scanner(
@@ -298,6 +354,24 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
             )
         ctx.reporter.add_result("DNS & Email Security", res)
 
+    elif mod_id == "12":
+        if show_header:
+            print_header("MODUL 12: AUTHENTICATION, JWT & ACCESS-CONTROL AUDIT")
+        crawl_eps = (ctx.reporter.report_data.get("modules", {}).get("Web Crawler") or {}).get("endpoints") or []
+        candidates = list(dict.fromkeys(list(crawl_eps) + list(ctx.discovered_endpoints)))
+        with ctx.build_session(follow_redirects=False) as sess:
+            res = run_auth_audit(
+                ctx.url,
+                primary_session=sess,
+                secondary_profile=ctx.secondary_auth_profile or None,
+                candidate_urls=candidates,
+                observed_tokens=ctx.discovered_tokens,
+                proxy=ctx.proxy,
+                timeout=ctx.timeout,
+                cancel_event=ctx.cancel_event,
+            )
+        ctx.reporter.add_result("Authentication & Access Control", res)
+
     ctx.reporter.set_telemetry(ctx.telemetry.snapshot())
 
 
@@ -360,19 +434,22 @@ def export_reports(ctx: ScanContext) -> list:
     ctx.reporter.set_telemetry(ctx.telemetry.snapshot())
     fmt = (ctx.report_format or "all").lower()
     saved = []
-    if fmt in ("all", "md", "markdown"):
+    if fmt in ("all", "full", "md", "markdown"):
         saved.append(ctx.reporter.save_markdown(output_dir=ctx.output_dir))
-    if fmt in ("all", "json"):
+    if fmt in ("all", "full", "json"):
         saved.append(ctx.reporter.save_json(output_dir=ctx.output_dir))
-    if fmt in ("all", "html"):
+    if fmt in ("all", "full", "html"):
         saved.append(ctx.reporter.save_html(output_dir=ctx.output_dir))
-    if fmt in ("all", "sarif"):
+    if fmt in ("all", "full", "sarif"):
         saved.append(ctx.reporter.save_sarif(output_dir=ctx.output_dir))
+    if fmt in ("full", "junit", "xml"):
+        saved.append(ctx.reporter.save_junit(output_dir=ctx.output_dir))
+    if fmt in ("full", "csv"):
+        saved.append(ctx.reporter.save_csv(output_dir=ctx.output_dir))
     return saved
 
 
 def fail_on_triggered(ctx: ScanContext, fail_on: str) -> bool:
-    """True if any non-suppressed finding meets/exceeds the --fail-on severity threshold."""
     if not fail_on or fail_on.lower() == "none":
         return False
     rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -385,7 +462,6 @@ def fail_on_triggered(ctx: ScanContext, fail_on: str) -> bool:
 
 
 def _apply_config_profile(args):
-    """Merge JSON config profile values into args for any unset options."""
     if not getattr(args, "config", None):
         return args
     profile = load_config_profile(args.config)
@@ -394,15 +470,15 @@ def _apply_config_profile(args):
         "proxy": None, "cookie": None, "threads": DEFAULT_THREADS, "timeout": DEFAULT_TIMEOUT,
         "delay": DEFAULT_DELAY, "output": "reports", "format": "all", "fail_on": "none",
         "max_sub_scan": 5, "templates_dir": None, "tags": None, "severity": None,
-        "ignore": None, "db": None,
+        "ignore": None, "db": None, "auth_profile": None, "auth_profile_secondary": None,
+        "plugins_dir": None,
     }
     for key, default_val in defaults.items():
         if key in profile and getattr(args, key, default_val) == default_val:
             setattr(args, key, profile[key])
-    if profile.get("all") and not args.all and not args.modules:
-        args.all = True
-    if profile.get("no_blind") and not args.no_blind:
-        args.no_blind = True
+    for flag in ("all", "no_blind", "http2", "spa"):
+        if profile.get(flag) and not getattr(args, flag, False):
+            setattr(args, flag, True)
     if profile.get("headers"):
         args.header = list(profile["headers"]) + list(args.header or [])
     if profile.get("exclude"):
@@ -413,7 +489,6 @@ def _apply_config_profile(args):
 
 
 def _validate_all_templates(extra_dir: str = None) -> int:
-    """Validate bundled and custom templates; return exit code 0 if all pass."""
     templates = load_templates(extra_dirs=[extra_dir] if extra_dir else None)
     print_info(f"Validating {len(templates)} detection templates...")
     invalid = 0
@@ -431,12 +506,14 @@ def _validate_all_templates(extra_dir: str = None) -> int:
 
 def interactive_menu(args, ignore_rules=None, triage_map=None):
     banner()
+    print_info(f"Capabilities: {format_capabilities_summary()}")
     target_raw = input(f"{Colors.BOLD}Masukkan Target Domain/URL (contoh: example.com): {Colors.RESET}").strip()
     if not target_raw:
         print_danger("Target tidak boleh kosong. Keluar.")
         sys.exit(1)
 
     ctx = build_context(target_raw, args, ignore_rules=ignore_rules, triage_map=triage_map)
+    prepare_auth(ctx)
 
     while True:
         print(f"\n{Colors.CYAN}{'━' * 68}{Colors.RESET}")
@@ -448,27 +525,28 @@ def interactive_menu(args, ignore_rules=None, triage_map=None):
         print(f" {Colors.BOLD}[1]{Colors.RESET} Subdomain Enumeration (Passive OSINT + Wildcard-Safe DNS)")
         print(f" {Colors.BOLD}[2]{Colors.RESET} Open Ports & Service Scanner (Banner-First Probe)")
         print(f" {Colors.BOLD}[3]{Colors.RESET} Security Headers (Quality), WAF, Cookies & Tech Versions")
-        print(f" {Colors.BOLD}[4]{Colors.RESET} Web Spider, Secrets, CSRF, API Schema & Parameter Mining")
+        print(f" {Colors.BOLD}[4]{Colors.RESET} Web Spider, Secrets, CSRF, OpenAPI/GraphQL & Param Mining")
         print(f" {Colors.BOLD}[5]{Colors.RESET} Sensitive Files & Directory Fuzzer (Soft-404 Calibrated)")
         print(f" {Colors.BOLD}[6]{Colors.RESET} Web Misconfiguration Audit (CORS, Clickjacking, HTTP Methods)")
-        print(f" {Colors.BOLD}[7]{Colors.RESET} {Colors.RED}{Colors.BOLD}Template Vulnerability Scanner v2 (35 Rules + Extractors){Colors.RESET}")
+        print(f" {Colors.BOLD}[7]{Colors.RESET} {Colors.RED}{Colors.BOLD}Template Scanner v3 (60+ JSON/YAML Rules + Extractors){Colors.RESET}")
         print(f" {Colors.BOLD}[8]{Colors.RESET} {Colors.MAGENTA}Threat Intelligence & CVE Hunter (Shodan + OSV.dev + Banners){Colors.RESET}")
         print(f" {Colors.BOLD}[9]{Colors.RESET} {Colors.RED}Active DAST Audit (GET/POST/JSON APIs, SQLi, XSS, LFI, SSTI){Colors.RESET}")
         print(f" {Colors.BOLD}[10]{Colors.RESET} {Colors.CYAN}TLS/SSL & Certificate Security Audit{Colors.RESET}")
         print(f" {Colors.BOLD}[11]{Colors.RESET} {Colors.CYAN}DNS & Email Security Hygiene (SPF, DMARC, CAA, Dangling CNAME){Colors.RESET}")
-        print(f" {Colors.BOLD}[12]{Colors.RESET} {Colors.YELLOW}Full Automated Pipeline (Jalankan Semua Modul 1-11 + Subdomain Deep Scan){Colors.RESET}")
-        print(f" {Colors.BOLD}[13]{Colors.RESET} Konfigurasi Upstream Proxy (Burp Suite / OWASP ZAP)")
-        print(f" {Colors.BOLD}[14]{Colors.RESET} Simpan Laporan Hasil Scan (Markdown, JSON, HTML & SARIF)")
-        print(f" {Colors.BOLD}[15]{Colors.RESET} Konfigurasi Custom Headers / Session Cookie (Authenticated Scan)")
+        print(f" {Colors.BOLD}[12]{Colors.RESET} {Colors.MAGENTA}Authentication, JWT Hygiene & Access-Control Differential Audit{Colors.RESET}")
+        print(f" {Colors.BOLD}[13]{Colors.RESET} {Colors.YELLOW}Full Automated Pipeline (Jalankan Semua Modul 1-12 + Subdomain Scan){Colors.RESET}")
+        print(f" {Colors.BOLD}[14]{Colors.RESET} Konfigurasi Upstream Proxy (Burp Suite / OWASP ZAP)")
+        print(f" {Colors.BOLD}[15]{Colors.RESET} Simpan Laporan Hasil Scan (MD, JSON, HTML, SARIF, JUnit, CSV)")
+        print(f" {Colors.BOLD}[16]{Colors.RESET} Konfigurasi Custom Headers / Session Cookie")
         print(f" {Colors.BOLD}[0]{Colors.RESET} Keluar")
         print(f"{Colors.CYAN}{'━' * 68}{Colors.RESET}")
 
-        choice = input(f"{Colors.BOLD}Pilih opsi [0-15]: {Colors.RESET}").strip()
+        choice = input(f"{Colors.BOLD}Pilih opsi [0-16]: {Colors.RESET}").strip()
 
         if choice in ALL_MODULE_IDS:
             execute_module(choice, ctx, show_header=True)
-        elif choice == "12":
-            print_header("MENJALANKAN FULL AUTOMATED PIPELINE (1-11)")
+        elif choice == "13":
+            print_header("MENJALANKAN FULL AUTOMATED PIPELINE (1-12)")
             for mid in ALL_MODULE_IDS:
                 execute_module(mid, ctx, show_header=True)
             if ctx.discovered_subdomains:
@@ -476,15 +554,15 @@ def interactive_menu(args, ignore_rules=None, triage_map=None):
             saved = export_reports(ctx)
             paths_str = "\n   - ".join(saved)
             print_success(f"Full automated pipeline selesai! Laporan tersimpan di:\n   - {paths_str}")
-        elif choice == "13":
+        elif choice == "14":
             p_in = input("Masukkan URL Proxy (contoh: http://127.0.0.1:8080, kosongkan untuk nonaktifkan): ").strip()
             ctx.proxy = p_in if p_in else None
             print_success(f"Proxy disetel ke: {ctx.proxy or 'Dinonaktifkan (Direct)'}")
-        elif choice == "14":
+        elif choice == "15":
             saved = export_reports(ctx)
             paths_str = "\n   - ".join(saved)
             print_success(f"Laporan berhasil diekspor ke:\n   - {paths_str}")
-        elif choice == "15":
+        elif choice == "16":
             hdr_in = input("Header kustom (contoh: Authorization: Bearer TOKEN, kosongkan skip): ").strip()
             ck_in = input("Session Cookie (contoh: PHPSESSID=xyz, kosongkan skip): ").strip()
             ctx.default_headers = parse_cli_headers([hdr_in] if hdr_in else [], ck_in or None)
@@ -493,12 +571,13 @@ def interactive_menu(args, ignore_rules=None, triage_map=None):
             print_info("Terima kasih telah menggunakan Web-Sentinel. Happy Hacking!")
             break
         else:
-            print_warning("Pilihan tidak valid, silakan masukkan angka 0-15.")
+            print_warning("Pilihan tidak valid, silakan masukkan angka 0-16.")
 
 
-def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = False) -> bool:
+def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = False, resume_ckpt: dict = None) -> bool:
     notifier = Notifier(channels=args.notify, proxy=args.proxy)
     triage_map = store.get_triage_map() if store else {}
+    plugins = discover_plugins(getattr(args, "plugins_dir", None))
     worst_fail = False
 
     for idx, target_raw in enumerate(targets, 1):
@@ -506,15 +585,34 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
             print_header(f"TARGET {idx}/{len(targets)}: {target_raw}")
         ctx = build_context(target_raw, args, ignore_rules=ignore_rules, triage_map=triage_map)
         started = time.time()
-        ran_mods = []
 
-        for mid in ALL_MODULE_IDS:
-            if args.all or mid in selected:
-                execute_module(mid, ctx, show_header=True)
-                ran_mods.append(mid)
+        if resume_ckpt and idx == 1:
+            scan_id = resume_ckpt["scan_id"]
+            planned_mods = list(resume_ckpt["planned_modules"])
+            ran_mods = list(resume_ckpt["completed_modules"])
+            restore_context_state(ctx, resume_ckpt.get("state") or {})
+            print_info(f"Resuming scan '{scan_id}' — sudah selesai: {', '.join(ran_mods) or 'none'}")
+        else:
+            scan_id = uuid.uuid4().hex[:12]
+            planned_mods = [mid for mid in ALL_MODULE_IDS if args.all or mid in selected]
+            ran_mods = []
 
-        if (args.all or "1" in selected) and ctx.discovered_subdomains:
+        prepare_auth(ctx)
+
+        for mid in planned_mods:
+            if mid in ran_mods:
+                continue
+            execute_module(mid, ctx, show_header=True)
+            ran_mods.append(mid)
+            save_scan_checkpoint(store, scan_id, target_raw, ctx, planned_mods, ran_mods)
+
+        for plugin in plugins:
+            execute_plugin(plugin, ctx)
+
+        if (args.all or "1" in planned_mods) and ctx.discovered_subdomains:
             deep_scan_subdomains(ctx)
+
+        clear_scan_checkpoint(store, scan_id)
 
         saved = export_reports(ctx)
         findings = ctx.reporter.extract_security_findings()
@@ -525,7 +623,6 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
             f"({tel['requests']} req, avg {tel['avg_latency_ms']}ms). Laporan: {', '.join(saved)}"
         )
 
-        scan_id = uuid.uuid4().hex[:12]
         if store is not None:
             store.save_scan(
                 scan_id=scan_id,
@@ -560,19 +657,27 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Web-Sentinel v4.0: Advanced Modular Web Recon & Vulnerability Toolkit"
+        description="Web-Sentinel v5.0: Industry-Grade Web/API Security Audit & Recon Platform"
     )
+    parser.add_argument("-V", "--version", action="store_true", help="Tampilkan versi dan kapabilitas aktif lalu keluar")
     parser.add_argument("-t", "--target", help="Target domain atau URL (contoh: example.com)")
     parser.add_argument("-l", "--list", dest="target_list", help="File berisi daftar target (satu per baris) untuk scan massal")
     parser.add_argument("--config", help="File JSON profil konfigurasi scan")
     parser.add_argument("--ignore", help="File JSON baseline suppression (.websentinel-ignore.json)")
-    parser.add_argument("--all", action="store_true", help="Jalankan seluruh modul 1-11 secara otomatis")
-    parser.add_argument("-m", "--modules", help="Pilih modul spesifik (contoh: 1,3,4,7,10,11)")
+    parser.add_argument("--resume", metavar="SCAN_ID", help="Lanjutkan scan yang terhenti dari checkpoint SQLite")
+    parser.add_argument("--all", action="store_true", help="Jalankan seluruh modul 1-12 secara otomatis")
+    parser.add_argument("-m", "--modules", help="Pilih modul spesifik (contoh: 1,3,4,7,10,11,12)")
     parser.add_argument("-w", "--wordlist", help="Path ke custom wordlist untuk directory fuzzing")
-    parser.add_argument("--templates-dir", help="Direktori tambahan berisi template JSON kustom")
-    parser.add_argument("--tags", help="Filter template berdasarkan tag (pisahkan koma, mis. api,php)")
+    parser.add_argument("--templates-dir", help="Direktori tambahan berisi template JSON/YAML kustom")
+    parser.add_argument("--update-templates", metavar="URL", help="Unduh & validasi paket template JSON/YAML dari URL ke ~/.websentinel/templates")
+    parser.add_argument("--plugins-dir", help="Direktori berisi plugin AuditPlugin (.py) kustom")
+    parser.add_argument("--tags", help="Filter template berdasarkan tag (pisahkan koma, mis. api,cloud)")
     parser.add_argument("--severity", help="Filter template berdasarkan severity (mis. critical,high)")
-    parser.add_argument("--validate-templates", action="store_true", help="Validasi seluruh file template JSON lalu keluar")
+    parser.add_argument("--validate-templates", action="store_true", help="Validasi seluruh file template JSON/YAML lalu keluar")
+    parser.add_argument("--http2", action="store_true", help="Aktifkan HTTP/2 multiplexing (memerlukan extra web-sentinel[http2])")
+    parser.add_argument("--spa", action="store_true", help="Aktifkan headless SPA crawler (memerlukan extra web-sentinel[browser])")
+    parser.add_argument("--auth-profile", help="File JSON profil autentikasi utama (form_login/json_login/bearer/basic)")
+    parser.add_argument("--auth-profile-secondary", help="File JSON profil autentikasi sekunder untuk differential access-control (Modul 12)")
     parser.add_argument("-p", "--proxy", help="Upstream HTTP Proxy URL (contoh: http://127.0.0.1:8080)")
     parser.add_argument("-H", "--header", action="append", default=[], help="Custom HTTP header (bisa berulang)")
     parser.add_argument("--cookie", help="Session cookie string untuk authenticated audit")
@@ -583,8 +688,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help=f"HTTP timeout dalam detik (default: {DEFAULT_TIMEOUT})")
     parser.add_argument("--delay", type=float, default=DEFAULT_DELAY, help="Jeda antar request HTTP dalam detik")
     parser.add_argument("-o", "--output", default="reports", help="Direktori output laporan (default: reports)")
-    parser.add_argument("--db", help="Path database SQLite riwayat & triage (default: <output>/websentinel.db)")
-    parser.add_argument("--format", choices=["all", "md", "json", "html", "sarif"], default="all", help="Format export laporan")
+    parser.add_argument("--db", help="Path database SQLite riwayat, triage & checkpoint (default: <output>/websentinel.db)")
+    parser.add_argument("--format", choices=["all", "full", "md", "json", "html", "sarif", "junit", "csv"], default="all", help="Format export laporan")
     parser.add_argument("--fail-on", choices=["none", "critical", "high", "medium", "low"], default="none", help="Exit code != 0 bila ada temuan >= severity ini")
     parser.add_argument("--notify", action="append", default=[], choices=["telegram", "discord", "slack", "webhook", "all"], help="Kirim notifikasi hasil/diff ke channel")
     parser.add_argument("--watch", type=int, default=0, help="Mode monitoring berkelanjutan: ulangi scan tiap N menit dan alert bila ada temuan baru/regresi")
@@ -597,12 +702,27 @@ def main():
 
     enable_unicode_output()
 
+    if args.version:
+        print(f"Web-Sentinel v{VERSION} ({format_capabilities_summary(detect_capabilities())})")
+        return
+
     try:
         args = _apply_config_profile(args)
         ignore_rules = load_ignore_rules(args.ignore) if args.ignore else []
     except Exception as exc:
         print_danger(f"Gagal memuat konfigurasi: {exc}")
         sys.exit(1)
+
+    if args.update_templates:
+        try:
+            res = update_templates_from_source(args.update_templates, dest_dir=args.templates_dir, proxy=args.proxy)
+            print_success(
+                f"Template update selesai: {res['installed']} terpasang, {res['rejected']} ditolak -> {res['dest_dir']}"
+            )
+            return
+        except Exception as exc:
+            print_danger(f"Update template gagal: {exc}")
+            sys.exit(1)
 
     if args.validate_templates:
         sys.exit(_validate_all_templates(args.templates_dir))
@@ -618,11 +738,25 @@ def main():
             open_browser=not args.no_browser,
             auth_token=args.auth_token,
             db_path=args.db,
+            plugins_dir=args.plugins_dir,
         )
         return
 
     db_path = args.db or os.path.join(args.output, "websentinel.db")
     store = SentinelStore(db_path)
+
+    if args.resume:
+        ckpt = store.load_checkpoint(args.resume)
+        if not ckpt:
+            print_danger(f"Checkpoint '{args.resume}' tidak ditemukan di {db_path}.")
+            sys.exit(1)
+        banner()
+        worst_fail = _run_batch(
+            [ckpt["target"]], ckpt["planned_modules"], args, ignore_rules, store, resume_ckpt=ckpt
+        )
+        if worst_fail:
+            sys.exit(2)
+        return
 
     targets = load_targets(args)
     if not targets:
@@ -646,7 +780,6 @@ def main():
 
 
 def load_targets(args) -> list:
-    """Resolve the target list from -t and/or -l (file). Returns [] for interactive mode."""
     targets = []
     if args.target:
         targets.append(args.target.strip())

@@ -1,0 +1,22 @@
+id: werkzeug_debugger_exposure
+info:
+  name: Flask / Werkzeug Interactive Debugger Console Exposure
+  severity: critical
+  category: Misconfiguration
+  tags: python,flask,werkzeug,debug
+  description: Werkzeug interactive debugger console (/console) is accessible, indicating debug mode enabled in production.
+  classification:
+    cwe-id: CWE-489
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/console"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "Werkzeug"
+          - "Interactive Console"

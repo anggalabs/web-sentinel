@@ -14,6 +14,7 @@ Features:
 import ssl
 import time
 import zlib
+import shlex
 import threading
 import http.client
 from contextlib import contextmanager
@@ -23,6 +24,37 @@ from core.config import DEFAULT_TIMEOUT, DEFAULT_USER_AGENT
 from core.concurrency import ScanCancelled
 
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB safety cap per response
+_SENSITIVE_HEADER_KEYS = {"authorization", "cookie", "x-api-key", "proxy-authorization", "x-auth-token"}
+
+
+def build_curl_reproducer(
+    method: str,
+    url: str,
+    headers: dict = None,
+    body=None,
+    redact_auth: bool = True,
+) -> str:
+    """Build a safe, copy-pasteable `curl` command reproducing an HTTP audit check.
+
+    Sensitive auth headers are redacted by default so reports never leak live credentials.
+    """
+    parts = ["curl", "-i", "-sS", "-k"]
+    m = str(method or "GET").upper()
+    if m != "GET":
+        parts.extend(["-X", m])
+    for k, v in (headers or {}).items():
+        kl = str(k).lower()
+        if kl in ("host", "connection", "content-length"):
+            continue
+        val = "<REDACTED>" if (redact_auth and kl in _SENSITIVE_HEADER_KEYS) else str(v)
+        parts.extend(["-H", shlex.quote(f"{k}: {val}")])
+    if body not in (None, "", b""):
+        body_str = body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else str(body)
+        if len(body_str) > 512:
+            body_str = body_str[:512] + "..."
+        parts.extend(["--data-raw", shlex.quote(body_str)])
+    parts.append(shlex.quote(str(url)))
+    return " ".join(parts)
 
 
 def normalize_url(target: str) -> str:
@@ -154,6 +186,7 @@ class PersistentSession:
         use_cookie_jar: bool = True,
         cancel_event: threading.Event = None,
         telemetry: HttpTelemetry = None,
+        http2: bool = False,
     ):
         self.timeout = timeout
         self.user_agent = user_agent or DEFAULT_USER_AGENT
@@ -168,6 +201,17 @@ class PersistentSession:
         self.use_cookie_jar = bool(use_cookie_jar)
         self.cancel_event = cancel_event
         self.telemetry = telemetry if telemetry is not None else HttpTelemetry()
+        self.http2_requested = bool(http2)
+        self._httpx_client = None
+        if self.http2_requested:
+            try:
+                import httpx  # optional extra [http2]
+                kw = {"http2": True, "verify": False, "timeout": self.timeout, "follow_redirects": False}
+                if proxy_url:
+                    kw["proxy"] = proxy_url if "://" in proxy_url else f"http://{proxy_url}"
+                self._httpx_client = httpx.Client(**kw)
+            except Exception:
+                self._httpx_client = None
 
         self._local = threading.local()
         self._rate_lock = threading.Lock()
@@ -290,6 +334,12 @@ class PersistentSession:
 
     def close(self):
         """Close all pooled HTTP connections opened by this session."""
+        if self._httpx_client is not None:
+            try:
+                self._httpx_client.close()
+            except Exception:
+                pass
+            self._httpx_client = None
         with self._conn_lock:
             conns = self._tracked_conns
             self._tracked_conns = []
@@ -356,6 +406,9 @@ class PersistentSession:
         if merged_cookie:
             req_headers[cookie_key or "Cookie"] = merged_cookie
 
+        if self._httpx_client is not None:
+            return self._send_once_httpx(method, url, req_headers, body, read_limit, host)
+
         attempts = self.max_retries + 1
         last_exc = None
 
@@ -416,9 +469,73 @@ class PersistentSession:
                 "bytes": content,
                 "truncated": truncated,
                 "elapsed": elapsed,
+                "protocol": "HTTP/1.1",
                 "url": url,
             }
 
+        self.telemetry.record(error=True)
+        raise last_exc
+
+    def _send_once_httpx(self, method: str, url: str, req_headers: dict, body, read_limit: int, host: str) -> dict:
+        """Optional HTTP/2 transport path when `web-sentinel[http2]` is installed."""
+        attempts = self.max_retries + 1
+        last_exc = None
+        clean_hdrs = {k: v for k, v in req_headers.items() if k.lower() not in ("host", "connection")}
+
+        for attempt in range(attempts):
+            self._wait_rate_limit()
+            t0 = time.monotonic()
+            try:
+                with self._httpx_client.stream(method, url, headers=clean_hdrs, content=body) as resp:
+                    chunks = []
+                    total = 0
+                    truncated = False
+                    for chunk in resp.iter_bytes():
+                        if total + len(chunk) > read_limit:
+                            chunks.append(chunk[: read_limit - total])
+                            truncated = True
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    raw_bytes = b"".join(chunks)
+                    elapsed = time.monotonic() - t0
+                    resp_headers = dict(resp.headers.items())
+                    headers_lower = {k.lower(): v for k, v in resp_headers.items()}
+                    set_cookies = resp.headers.get_list("set-cookie")
+                    status = resp.status_code
+                    proto = getattr(resp, "http_version", "HTTP/2")
+            except ScanCancelled:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    self.telemetry.record(retry=True)
+                    self._sleep_cancelable(min(0.4 * (2 ** attempt), 2.0))
+                    continue
+                self.telemetry.record(error=True)
+                raise
+
+            self._store_cookies(host, set_cookies)
+            self.telemetry.record(status=status, latency_s=elapsed, nbytes=len(raw_bytes))
+
+            if status in (429, 503) and attempt + 1 < attempts:
+                self.telemetry.record(retry=True, throttled=(status == 429))
+                retry_after = _parse_retry_after(headers_lower.get("retry-after", ""), cap=5.0)
+                self._sleep_cancelable(retry_after if retry_after > 0 else min(0.5 * (2 ** attempt), 3.0))
+                continue
+
+            return {
+                "status": status,
+                "headers": resp_headers,
+                "headers_lower": headers_lower,
+                "set_cookies": set_cookies,
+                "body": raw_bytes.decode("utf-8", errors="ignore"),
+                "bytes": raw_bytes,
+                "truncated": truncated,
+                "elapsed": elapsed,
+                "protocol": proto,
+                "url": url,
+            }
         self.telemetry.record(error=True)
         raise last_exc
 

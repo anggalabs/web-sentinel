@@ -1,0 +1,22 @@
+id: clientaccesspolicy_wildcard
+info:
+  name: Permissive clientaccesspolicy.xml Policy
+  severity: low
+  category: Misconfiguration
+  tags: policy,xml,misconfig
+  description: Silverlight clientaccesspolicy.xml allows wildcard cross-domain requests (`uri="*"`).
+  classification:
+    cwe-id: CWE-942
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/clientaccesspolicy.xml"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "<access-policy"
+          - 'uri="*"'

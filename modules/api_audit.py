@@ -1,7 +1,14 @@
 """
-API-Aware Discovery & Schema Parser Module.
-Discovers OpenAPI 3.x / Swagger 2.0 specifications and GraphQL schemas, parses endpoints,
-methods, query parameters, and JSON request body schemas into structured vectors for DAST.
+API-Aware Discovery, OpenAPI Security Coverage & GraphQL Deep Audit Module.
+
+Capabilities:
+- Discovers and parses OpenAPI 3.x / Swagger 2.0 specs into structured JSON DAST vectors
+- Audits OpenAPI specs for write operations missing declared security schemes
+- Deep-audits GraphQL endpoints (/graphql, /api/graphql, /v1/graphql):
+  * Schema Introspection (POST JSON) & Query/Mutation discovery
+  * Field-suggestion disclosure (schema leakage via error hints)
+  * Query batching acceptance (DoS / rate-limit amplification hygiene)
+- Attaches redacted `poc_curl` reproducers to every finding
 """
 
 import json
@@ -9,7 +16,7 @@ from urllib.parse import urljoin, urlparse
 
 from core.config import DEFAULT_TIMEOUT
 from core.concurrency import ScanCancelled
-from core.http_client import PersistentSession, managed_session, normalize_url
+from core.http_client import PersistentSession, managed_session, normalize_url, build_curl_reproducer
 from core.ui import print_info, print_success, print_warning, Colors
 
 COMMON_SPEC_PATHS = [
@@ -20,6 +27,12 @@ COMMON_SPEC_PATHS = [
     "/api/openapi.json",
     "/api/swagger.json",
     "/docs/openapi.json",
+]
+
+COMMON_GRAPHQL_PATHS = [
+    "/graphql",
+    "/api/graphql",
+    "/v1/graphql",
 ]
 
 SAMPLE_BY_TYPE = {
@@ -33,7 +46,6 @@ SAMPLE_BY_TYPE = {
 
 
 def _resolve_ref(doc: dict, schema: dict) -> dict:
-    """Resolve local JSON Pointer $ref (e.g. '#/components/schemas/User') one level."""
     if not isinstance(schema, dict):
         return {}
     ref = schema.get("$ref")
@@ -49,14 +61,17 @@ def _resolve_ref(doc: dict, schema: dict) -> dict:
 
 
 def parse_openapi_spec(spec: dict, base_url: str) -> dict:
-    """Parse an OpenAPI 3.x or Swagger 2.0 JSON object into endpoints & DAST vectors."""
+    """Parse an OpenAPI 3.x or Swagger 2.0 JSON object into endpoints, DAST vectors & security gaps."""
     if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
-        return {"endpoints": [], "vectors": [], "version": "", "title": ""}
+        return {"endpoints": [], "vectors": [], "unauthenticated_ops": [], "version": "", "title": ""}
 
     version = str(spec.get("openapi") or spec.get("swagger") or "")
     title = str((spec.get("info") or {}).get("title") or "API")
+    global_security = spec.get("security") or []
+    has_security_schemes = bool(
+        ((spec.get("components") or {}).get("securitySchemes")) or spec.get("securityDefinitions")
+    )
 
-    # Determine API base path
     api_base = base_url.rstrip("/")
     if spec.get("servers") and isinstance(spec["servers"], list):
         srv_url = str((spec["servers"][0] or {}).get("url") or "")
@@ -67,11 +82,11 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
 
     endpoints = []
     vectors = []
+    unauth_ops = []
 
     for raw_path, methods_obj in list(spec["paths"].items())[:80]:
         if not isinstance(methods_obj, dict):
             continue
-        # Replace path templates like /users/{id} with concrete sample value
         concrete_path = raw_path
         while "{" in concrete_path and "}" in concrete_path:
             start = concrete_path.index("{")
@@ -85,7 +100,14 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                 continue
             endpoints.append(f"{m_upper} {full_url}")
 
-            # Query parameters (OpenAPI 3 & Swagger 2)
+            # OpenAPI security coverage check for write operations
+            op_sec = op.get("security")
+            if m_upper in ("POST", "PUT", "PATCH", "DELETE"):
+                is_explicit_empty = isinstance(op_sec, list) and len(op_sec) == 0
+                lacks_auth = is_explicit_empty or (op_sec is None and not global_security)
+                if lacks_auth and not any(pub in raw_path.lower() for pub in ("login", "register", "signup", "token", "health")):
+                    unauth_ops.append(f"{m_upper} {raw_path}")
+
             for p in op.get("parameters") or []:
                 p = _resolve_ref(spec, p)
                 if p.get("in") == "query" and p.get("name"):
@@ -96,7 +118,6 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                         "sibling_fields": {},
                         "content_type": "form",
                     })
-                # Swagger 2 body parameter
                 elif p.get("in") == "body" and isinstance(p.get("schema"), dict):
                     schema = _resolve_ref(spec, p["schema"])
                     props = schema.get("properties") or {}
@@ -111,7 +132,6 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                             "content_type": "json",
                         })
 
-            # OpenAPI 3 requestBody JSON schema
             req_body = _resolve_ref(spec, op.get("requestBody") or {})
             content = req_body.get("content") or {}
             json_media = content.get("application/json") or content.get("*/*")
@@ -132,9 +152,91 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
     return {
         "version": version,
         "title": title,
+        "has_security_schemes": has_security_schemes,
         "endpoints": endpoints,
         "vectors": vectors[:60],
+        "unauthenticated_ops": unauth_ops[:25],
     }
+
+
+def audit_graphql_endpoint(session: PersistentSession, gql_url: str) -> dict:
+    """Deep-audit a GraphQL endpoint for introspection, field suggestions, and batching."""
+    findings = []
+    info = {"url": gql_url, "introspection": False, "field_suggestions": False, "batching": False, "types_count": 0}
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+
+    # 1. Introspection check
+    intro_body = json.dumps({"query": "{__schema{queryType{name} mutationType{name} types{name}}}"})
+    try:
+        resp = session.request("POST", gql_url, headers=hdrs, body=intro_body, follow_redirects=False)
+        if resp["status"] == 200 and '"__schema"' in resp.get("body", ""):
+            data = json.loads(resp["body"])
+            schema = ((data.get("data") or {}).get("__schema")) or {}
+            if schema:
+                types = schema.get("types") or []
+                info["introspection"] = True
+                info["types_count"] = len(types)
+                findings.append({
+                    "name": "GraphQL Introspection Enabled (POST)",
+                    "severity": "MEDIUM",
+                    "url": gql_url,
+                    "confidence": "confirmed",
+                    "evidence": f"GraphQL introspection exposed {len(types)} schema types.",
+                    "poc_curl": build_curl_reproducer("POST", gql_url, headers=hdrs, body=intro_body),
+                })
+    except ScanCancelled:
+        raise
+    except Exception:
+        return {"detected": False, "info": info, "findings": []}
+
+    # Check if endpoint actually speaks GraphQL before extra checks
+    is_gql = info["introspection"]
+    probe_body = json.dumps({"query": "{ __ws_nonexistent_field_probe }"})
+    try:
+        p_resp = session.request("POST", gql_url, headers=hdrs, body=probe_body, follow_redirects=False)
+        p_text = p_resp.get("body", "")
+        if '"errors"' in p_text:
+            is_gql = True
+            if "did you mean" in p_text.lower():
+                info["field_suggestions"] = True
+                findings.append({
+                    "name": "GraphQL Field Suggestion Schema Disclosure",
+                    "severity": "LOW",
+                    "url": gql_url,
+                    "confidence": "confirmed",
+                    "evidence": "GraphQL error message returns 'Did you mean ...' field hints, enabling schema discovery.",
+                    "poc_curl": build_curl_reproducer("POST", gql_url, headers=hdrs, body=probe_body),
+                })
+    except ScanCancelled:
+        raise
+    except Exception:
+        pass
+
+    if not is_gql:
+        return {"detected": False, "info": info, "findings": []}
+
+    # 3. Query Batching check
+    batch_body = json.dumps([{"query": "{__typename}"}, {"query": "{__typename}"}])
+    try:
+        b_resp = session.request("POST", gql_url, headers=hdrs, body=batch_body, follow_redirects=False)
+        if b_resp["status"] == 200 and b_resp.get("body", "").lstrip().startswith("["):
+            arr = json.loads(b_resp["body"])
+            if isinstance(arr, list) and len(arr) >= 2:
+                info["batching"] = True
+                findings.append({
+                    "name": "GraphQL Query Batching Enabled",
+                    "severity": "LOW",
+                    "url": gql_url,
+                    "confidence": "confirmed",
+                    "evidence": "Endpoint executes batched JSON query arrays; enforce batch limits to mitigate rate-limit amplification.",
+                    "poc_curl": build_curl_reproducer("POST", gql_url, headers=hdrs, body=batch_body),
+                })
+    except ScanCancelled:
+        raise
+    except Exception:
+        pass
+
+    return {"detected": True, "info": info, "findings": findings}
 
 
 def run_api_discovery(
@@ -145,19 +247,23 @@ def run_api_discovery(
     timeout: float = DEFAULT_TIMEOUT,
     cancel_event=None,
 ) -> dict:
-    """Discover OpenAPI/Swagger specifications and extract structured JSON vectors for DAST."""
+    """Discover OpenAPI/Swagger specs & GraphQL endpoints, audit security coverage & extract DAST vectors."""
     base_url = normalize_url(base_url)
     parsed = urlparse(base_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
 
     probe_urls = [urljoin(origin + "/", p.lstrip("/")) for p in COMMON_SPEC_PATHS]
+    gql_urls = [urljoin(origin + "/", p.lstrip("/")) for p in COMMON_GRAPHQL_PATHS]
+
     for u in (candidate_urls or []):
         low = u.lower()
-        if any(tok in low for tok in ("openapi", "swagger", "api-docs")):
-            if u not in probe_urls:
-                probe_urls.append(u)
+        if any(tok in low for tok in ("openapi", "swagger", "api-docs")) and u not in probe_urls:
+            probe_urls.append(u)
+        if "graphql" in low and u.split("?")[0] not in gql_urls:
+            gql_urls.append(u.split("?")[0])
 
     specs_found = []
+    graphql_found = []
     all_endpoints = []
     all_vectors = []
     findings = []
@@ -181,6 +287,7 @@ def run_api_discovery(
                     "version": parsed_spec["version"],
                     "endpoints_count": len(parsed_spec["endpoints"]),
                     "vectors_count": len(parsed_spec["vectors"]),
+                    "unauthenticated_ops_count": len(parsed_spec["unauthenticated_ops"]),
                 })
                 all_endpoints.extend(parsed_spec["endpoints"])
                 all_vectors.extend(parsed_spec["vectors"])
@@ -188,11 +295,22 @@ def run_api_discovery(
                     "name": f"Exposed OpenAPI/Swagger Schema ({parsed_spec['title']})",
                     "severity": "MEDIUM",
                     "url": spec_url,
+                    "confidence": "confirmed",
                     "evidence": (
                         f"Spec {parsed_spec['version']} exposes {len(parsed_spec['endpoints'])} operations "
                         f"and {len(parsed_spec['vectors'])} input fields."
                     ),
+                    "poc_curl": build_curl_reproducer("GET", spec_url),
                 })
+                if parsed_spec["unauthenticated_ops"]:
+                    sample_ops = ", ".join(parsed_spec["unauthenticated_ops"][:5])
+                    findings.append({
+                        "name": "OpenAPI Write Operations Missing Security Scheme",
+                        "severity": "LOW",
+                        "url": spec_url,
+                        "confidence": "likely",
+                        "evidence": f"{len(parsed_spec['unauthenticated_ops'])} write operation(s) omit security requirements: {sample_ops}",
+                    })
                 print_warning(
                     f"Discovered OpenAPI/Swagger spec @ {spec_url} "
                     f"({len(parsed_spec['endpoints'])} endpoints, {len(parsed_spec['vectors'])} DAST vectors)"
@@ -202,13 +320,31 @@ def run_api_discovery(
             except Exception:
                 continue
 
-    if specs_found:
-        print_success(f"API discovery extracted {len(all_vectors)} structured API vectors from {len(specs_found)} spec(s).")
+        # GraphQL deep audit
+        for gql_url in gql_urls[:5]:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            res = audit_graphql_endpoint(sess, gql_url)
+            if res["detected"]:
+                graphql_found.append(res["info"])
+                findings.extend(res["findings"])
+                print_warning(
+                    f"GraphQL endpoint audited @ {gql_url} "
+                    f"(introspection={res['info']['introspection']}, batching={res['info']['batching']}, "
+                    f"suggestions={res['info']['field_suggestions']})"
+                )
+
+    if specs_found or graphql_found:
+        print_success(
+            f"API discovery complete: {len(specs_found)} OpenAPI spec(s), "
+            f"{len(graphql_found)} GraphQL endpoint(s), {len(all_vectors)} DAST vector(s)."
+        )
     else:
-        print_info("No public OpenAPI/Swagger specification discovered.")
+        print_info("No public OpenAPI/Swagger specification or GraphQL endpoint discovered.")
 
     return {
         "specs_found": specs_found,
+        "graphql_endpoints": graphql_found,
         "endpoints": all_endpoints[:100],
         "api_vectors": all_vectors[:60],
         "findings": findings,

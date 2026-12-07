@@ -1,0 +1,22 @@
+id: django_debug_mode_exposure
+info:
+  name: Django Debug Error Page Disclosure
+  severity: high
+  category: Misconfiguration
+  tags: python,django,debug,exposure
+  description: Django DEBUG=True traceback page exposes internal URLconf routes, settings keys, and stack frames.
+  classification:
+    cwe-id: CWE-215
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/ws-django-debug-check-404/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [404, 500]
+      - type: word
+        condition: and
+        words:
+          - "Django tried these URL patterns"
+          - "DEBUG = True"

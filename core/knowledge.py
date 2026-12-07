@@ -1,16 +1,21 @@
 """
-Remediation knowledge base: maps Web-Sentinel finding types to OWASP / CWE
-references and concrete fix guidance. Pure data, no network or side effects.
+Enterprise Remediation & Compliance Knowledge Base.
 
-enrich_finding() attaches 'owasp', 'cwe', 'remediation' and 'references' to a
-finding dict so Markdown / HTML / SARIF reports and the Web Dashboard render
-client-ready guidance.
+Maps Web-Sentinel finding categories to:
+- OWASP Top 10 (2021)
+- OWASP API Security Top 10 (2023)
+- OWASP ASVS v4.0 control IDs
+- CWE identifiers & CVSS 3.1 baseline scores
+- Actionable remediation guidance & authoritative references
 """
 
 KB = {
     "sql injection": {
         "cwe": "CWE-89",
         "owasp": "A03:2021 Injection",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V5.3.4",
+        "cvss_score": 9.8,
         "remediation": (
             "Gunakan parameterized queries / prepared statements, jangan merangkai "
             "SQL dari input. Terapkan validasi tipe input dan prinsip least-privilege "
@@ -23,6 +28,9 @@ KB = {
     "cross-site scripting": {
         "cwe": "CWE-79",
         "owasp": "A03:2021 Injection",
+        "owasp_api": "",
+        "asvs": "V5.3.3",
+        "cvss_score": 6.1,
         "remediation": (
             "Lakukan output encoding sesuai konteks (HTML, atribut, JS, URL) dan "
             "terapkan Content-Security-Policy yang ketat. Hindari innerHTML untuk data "
@@ -32,9 +40,26 @@ KB = {
             "https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html",
         ],
     },
+    "dom sink": {
+        "cwe": "CWE-79",
+        "owasp": "A03:2021 Injection",
+        "owasp_api": "",
+        "asvs": "V5.3.6",
+        "cvss_score": 6.1,
+        "remediation": (
+            "Hindari mengalirkan data dari location.search/hash ke innerHTML, document.write, "
+            "eval, atau dangerouslySetInnerHTML. Gunakan textContent atau sanitizer seperti DOMPurify."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/DOM_based_XSS_Prevention_Cheat_Sheet.html",
+        ],
+    },
     "server-side template injection": {
         "cwe": "CWE-1336",
         "owasp": "A03:2021 Injection",
+        "owasp_api": "",
+        "asvs": "V5.2.5",
+        "cvss_score": 9.8,
         "remediation": (
             "Jangan masukkan input pengguna ke dalam template yang dievaluasi. Gunakan "
             "logic-less templating atau sandbox engine, dan pisahkan data dari template."
@@ -46,6 +71,9 @@ KB = {
     "command injection": {
         "cwe": "CWE-78",
         "owasp": "A03:2021 Injection",
+        "owasp_api": "",
+        "asvs": "V5.3.8",
+        "cvss_score": 9.8,
         "remediation": (
             "Hindari pemanggilan shell dengan input pengguna. Gunakan API yang memisahkan "
             "argumen (mis. list argv tanpa shell=True), allowlist nilai, dan escaping ketat."
@@ -57,6 +85,9 @@ KB = {
     "path traversal": {
         "cwe": "CWE-22",
         "owasp": "A01:2021 Broken Access Control",
+        "owasp_api": "API1:2023 Broken Object Level Authorization",
+        "asvs": "V12.3.1",
+        "cvss_score": 8.6,
         "remediation": (
             "Kanonikalisasi path lalu pastikan tetap di dalam direktori yang diizinkan. "
             "Gunakan allowlist nama file dan tolak sekuens '../'."
@@ -65,9 +96,40 @@ KB = {
             "https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html",
         ],
     },
+    "broken access control": {
+        "cwe": "CWE-284",
+        "owasp": "A01:2021 Broken Access Control",
+        "owasp_api": "API1:2023 Broken Object Level Authorization",
+        "asvs": "V4.1.1",
+        "cvss_score": 7.5,
+        "remediation": (
+            "Terapkan pemeriksaan autentikasi dan otorisasi berbasis peran/kepemilikan di sisi "
+            "server pada setiap endpoint sensitif dan API; terapkan prinsip deny-by-default."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html",
+        ],
+    },
+    "jwt hygiene": {
+        "cwe": "CWE-347",
+        "owasp": "A07:2021 Identification and Authentication Failures",
+        "owasp_api": "API2:2023 Broken Authentication",
+        "asvs": "V3.5.3",
+        "cvss_score": 7.5,
+        "remediation": (
+            "Tetapkan allowlist algoritma JWT secara eksplisit (tolak alg=none), wajibkan "
+            "klaim exp berumur pendek dengan refresh rotation, dan jangan simpan PII/rahasia di payload JWT."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html",
+        ],
+    },
     "open redirect": {
         "cwe": "CWE-601",
         "owasp": "A01:2021 Broken Access Control",
+        "owasp_api": "",
+        "asvs": "V5.1.5",
+        "cvss_score": 6.1,
         "remediation": (
             "Jangan redirect ke URL dari input mentah. Gunakan allowlist tujuan atau "
             "peta token internal ke URL, dan tolak skema/host eksternal."
@@ -79,6 +141,9 @@ KB = {
     "csrf": {
         "cwe": "CWE-352",
         "owasp": "A01:2021 Broken Access Control",
+        "owasp_api": "",
+        "asvs": "V4.2.2",
+        "cvss_score": 4.3,
         "remediation": (
             "Tambahkan anti-CSRF token unik per sesi pada setiap form/endpoint yang mengubah state, "
             "dan setel flag SameSite=Lax atau Strict pada cookie sesi."
@@ -90,6 +155,9 @@ KB = {
     "cors": {
         "cwe": "CWE-942",
         "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V14.5.3",
+        "cvss_score": 7.5,
         "remediation": (
             "Jangan merefleksikan Origin sembarang dengan Access-Control-Allow-Credentials: "
             "true. Pakai allowlist origin eksplisit dan tolak Origin: null."
@@ -101,6 +169,9 @@ KB = {
     "clickjacking": {
         "cwe": "CWE-1021",
         "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "",
+        "asvs": "V14.4.7",
+        "cvss_score": 4.3,
         "remediation": (
             "Set X-Frame-Options: DENY atau SAMEORIGIN, dan "
             "Content-Security-Policy: frame-ancestors 'none'."
@@ -112,12 +183,18 @@ KB = {
     "http methods": {
         "cwe": "CWE-16",
         "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V14.5.1",
+        "cvss_score": 4.3,
         "remediation": "Nonaktifkan metode berisiko (TRACE/PUT/DELETE) di web server kecuali benar-benar diperlukan.",
         "references": [],
     },
     "weak security headers": {
         "cwe": "CWE-693",
         "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V14.4.3",
+        "cvss_score": 4.3,
         "remediation": (
             "Perketat nilai security header yang lemah: hapus 'unsafe-inline'/'unsafe-eval' atau "
             "wildcard '*' dari CSP, set HSTS max-age >= 15552000 (6 bulan), dan pastikan X-Content-Type-Options: nosniff."
@@ -129,6 +206,9 @@ KB = {
     "security headers": {
         "cwe": "CWE-693",
         "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V14.4.1",
+        "cvss_score": 3.7,
         "remediation": (
             "Tambahkan header keamanan yang hilang: HSTS, CSP, X-Content-Type-Options, "
             "X-Frame-Options, Referrer-Policy, Permissions-Policy."
@@ -140,12 +220,18 @@ KB = {
     "cookie": {
         "cwe": "CWE-614",
         "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "",
+        "asvs": "V3.4.1",
+        "cvss_score": 3.7,
         "remediation": "Set flag HttpOnly, Secure, dan SameSite pada cookie sesi.",
         "references": [],
     },
     "tls certificate": {
         "cwe": "CWE-295",
         "owasp": "A02:2021 Cryptographic Failures",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V9.1.1",
+        "cvss_score": 7.4,
         "remediation": (
             "Perbarui sertifikat TLS yang kedaluwarsa/segera habis, gunakan CA tepercaya, "
             "pastikan hostname tercantum di SAN, dan aktifkan auto-renewal (mis. ACME/Let's Encrypt)."
@@ -157,6 +243,9 @@ KB = {
     "tls protocol": {
         "cwe": "CWE-327",
         "owasp": "A02:2021 Cryptographic Failures",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V9.1.2",
+        "cvss_score": 7.4,
         "remediation": (
             "Nonaktifkan TLS 1.0/1.1 dan cipher lemah (RC4, 3DES, NULL, EXPORT). "
             "Aktifkan TLS 1.2+ dengan AEAD cipher (AES-GCM / ChaCha20-Poly1305) dan TLS 1.3."
@@ -168,6 +257,9 @@ KB = {
     "dangling cname": {
         "cwe": "CWE-350",
         "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "",
+        "asvs": "V14.1.4",
+        "cvss_score": 7.5,
         "remediation": (
             "Hapus record DNS CNAME yang menunjuk ke layanan cloud yang tidak lagi diklaim "
             "atau klaim ulang resource pada penyedia layanan terkait."
@@ -179,6 +271,9 @@ KB = {
     "dns email": {
         "cwe": "CWE-290",
         "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "",
+        "asvs": "V14.1.1",
+        "cvss_score": 4.3,
         "remediation": (
             "Konfigurasikan DNS SPF (-all atau ~all), DMARC (_dmarc dengan p=quarantine/reject), "
             "DKIM, dan CAA record untuk mencegah spoofing email dan penerbitan sertifikat tak sah."
@@ -187,12 +282,29 @@ KB = {
             "https://dmarc.org/overview/",
         ],
     },
+    "graphql": {
+        "cwe": "CWE-200",
+        "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "API4:2023 Unrestricted Resource Consumption",
+        "asvs": "V13.4.1",
+        "cvss_score": 5.3,
+        "remediation": (
+            "Nonaktifkan GraphQL introspection & field suggestion di produksi, batasi query depth/"
+            "complexity, dan terapkan batas jumlah query batching per request."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/GraphQL_Cheat_Sheet.html",
+        ],
+    },
     "api schema": {
         "cwe": "CWE-200",
         "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "API9:2023 Improper Inventory Management",
+        "asvs": "V13.1.1",
+        "cvss_score": 5.3,
         "remediation": (
-            "Batasi akses ke dokumen OpenAPI/Swagger dan GraphQL introspection di lingkungan produksi, "
-            "dan pastikan setiap endpoint menerapkan autentikasi serta otorisasi eksplisit."
+            "Batasi akses ke dokumen OpenAPI/Swagger di produksi dan pastikan seluruh operasi "
+            "write/sensitif mendeklarasikan serta menerapkan skema autentikasi eksplisit."
         ),
         "references": [
             "https://owasp.org/API-Security/",
@@ -201,12 +313,18 @@ KB = {
     "sourcemap": {
         "cwe": "CWE-540",
         "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "",
+        "asvs": "V14.2.1",
+        "cvss_score": 5.3,
         "remediation": "Jangan deploy file .js.map ke produksi; ia membocorkan struktur & kode sumber asli.",
         "references": [],
     },
     "exposure": {
         "cwe": "CWE-200",
         "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V14.3.3",
+        "cvss_score": 7.5,
         "remediation": (
             "Hapus file/endpoint sensitif dari akar web, batasi akses, dan rotasi kredensial "
             "yang mungkin sudah bocor."
@@ -216,6 +334,9 @@ KB = {
     "hardcoded secret": {
         "cwe": "CWE-798",
         "owasp": "A07:2021 Identification and Authentication Failures",
+        "owasp_api": "API2:2023 Broken Authentication",
+        "asvs": "V2.10.4",
+        "cvss_score": 8.6,
         "remediation": (
             "Jangan menaruh kredensial di kode frontend/JS. Pindahkan ke server, gunakan "
             "variabel lingkungan atau secret manager, dan rotasi kunci yang sudah bocor."
@@ -227,6 +348,9 @@ KB = {
     "cve": {
         "cwe": "CWE-1035",
         "owasp": "A06:2021 Vulnerable and Outdated Components",
+        "owasp_api": "",
+        "asvs": "V14.2.1",
+        "cvss_score": 7.5,
         "remediation": "Perbarui komponen ke versi yang sudah dipatch dan pantau advisory keamanan.",
         "references": [
             "https://owasp.org/www-project-dependency-check/",
@@ -238,27 +362,33 @@ _MATCH_ORDER = [
     ("server-side template injection", ("template injection", "ssti")),
     ("command injection", ("command injection", "os command", "remote code")),
     ("sql injection", ("sql injection", "sqli")),
+    ("dom sink", ("dom sink", "dangerouslysetinnerhtml", "dynamic evaluation")),
     ("cross-site scripting", ("cross-site scripting", "xss")),
     ("path traversal", ("path traversal", "lfi", "local file inclusion")),
+    ("broken access control", ("broken access control", "access control", "bola", "idor")),
+    ("jwt hygiene", ("jwt", "json web token")),
     ("open redirect", ("open redirect",)),
     ("csrf", ("csrf", "anti-csrf", "cross-site request forgery")),
     ("cors", ("cors",)),
     ("clickjacking", ("clickjacking",)),
     ("http methods", ("http method", "trace method")),
     ("dangling cname", ("dangling cname", "subdomain takeover")),
-    ("dns email", ("spf", "dmarc", "caa record", "dns security", "email security")),
+    ("dns email", ("spf", "dmarc", "caa record", "dns security", "email security", "nameserver")),
     ("tls certificate", ("certificate", "sertifikat", "tls cert", "expired cert", "self-signed")),
-    ("tls protocol", ("tls ", "ssl ", "weak cipher", "deprecated protocol")),
+    ("tls protocol", ("tls ", "ssl ", "weak cipher", "deprecated protocol", "unencrypted http")),
     ("weak security headers", ("weak security header", "weak csp", "weak hsts", "permissive csp")),
     ("hardcoded secret", ("hardcoded secret",)),
     ("sourcemap", ("sourcemap", "source map")),
-    ("api schema", ("openapi", "swagger", "graphql", "api schema")),
+    ("graphql", ("graphql", "graphiql")),
+    ("api schema", ("openapi", "swagger", "api schema")),
     ("security headers", ("security header", "recommended security headers")),
     ("cookie", ("cookie",)),
     ("cve", ("cve", "advisory", "known vuln")),
     ("exposure", ("exposure", "leak", "exposed", "disclosure", "public", "open ",
-                  ".env", ".git", "backup", "actuator", "registry", "introspection")),
+                  ".env", ".git", "backup", "actuator", "registry", "introspection", "tfstate", "kubeconfig")),
 ]
+
+_SEV_DEFAULT_CVSS = {"CRITICAL": 9.5, "HIGH": 7.8, "MEDIUM": 5.3, "LOW": 3.1, "INFO": 0.0}
 
 
 def classify(title: str, module: str = "", detail: str = "") -> str:
@@ -271,19 +401,32 @@ def classify(title: str, module: str = "", detail: str = "") -> str:
 
 
 def enrich_finding(finding: dict) -> dict:
-    """Attach owasp/cwe/remediation/references to a finding (in place) and return it."""
-    if finding.get("remediation"):
-        return finding
+    """Attach OWASP Top 10, OWASP API, ASVS, CWE, CVSS baseline & remediation to a finding."""
     key = classify(finding.get("title", ""), finding.get("module", ""), finding.get("detail", ""))
     kb = KB.get(key)
+    sev = str(finding.get("severity", "INFO")).upper()
     if kb:
-        finding.setdefault("cwe", kb["cwe"])
-        finding.setdefault("owasp", kb["owasp"])
-        finding.setdefault("remediation", kb["remediation"])
-        finding.setdefault("references", list(kb["references"]))
+        if not finding.get("cwe"):
+            finding["cwe"] = kb["cwe"]
+        if not finding.get("owasp"):
+            finding["owasp"] = kb["owasp"]
+        if not finding.get("owasp_api"):
+            finding["owasp_api"] = kb.get("owasp_api", "")
+        if not finding.get("asvs"):
+            finding["asvs"] = kb.get("asvs", "")
+        if not finding.get("cvss_score"):
+            finding["cvss_score"] = kb.get("cvss_score", _SEV_DEFAULT_CVSS.get(sev, 0.0))
+        if not finding.get("remediation"):
+            finding["remediation"] = kb["remediation"]
+        if not finding.get("references"):
+            finding["references"] = list(kb["references"])
     else:
         finding.setdefault("cwe", "")
         finding.setdefault("owasp", "")
+        finding.setdefault("owasp_api", "")
+        finding.setdefault("asvs", "")
+        finding.setdefault("cvss_score", _SEV_DEFAULT_CVSS.get(sev, 0.0))
         finding.setdefault("remediation", "")
         finding.setdefault("references", [])
+    finding.setdefault("confidence", "likely")
     return finding

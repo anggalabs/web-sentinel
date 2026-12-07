@@ -1,0 +1,22 @@
+id: tomcat_status_exposure
+info:
+  name: Apache Tomcat Manager / Status Panel Exposure
+  severity: medium
+  category: Misconfiguration
+  tags: java,tomcat,panel,exposure
+  description: Apache Tomcat status or manager web application is publicly reachable.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/manager/status"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "Apache Tomcat"
+          - "Server Status"

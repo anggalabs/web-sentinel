@@ -1,0 +1,22 @@
+id: terraform_state_exposure
+info:
+  name: Terraform State File (terraform.tfstate) Exposure
+  severity: critical
+  category: Cloud Configuration
+  tags: cloud,terraform,devops,exposure
+  description: Exposed terraform.tfstate files frequently contain cloud infrastructure topology, resource IDs, and plaintext configuration secrets.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/terraform.tfstate"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - '"terraform_version"'
+          - '"resources"'

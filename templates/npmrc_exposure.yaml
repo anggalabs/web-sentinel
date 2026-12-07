@@ -1,0 +1,23 @@
+id: npmrc_exposure
+info:
+  name: NPM Configuration (.npmrc) Exposure
+  severity: high
+  category: Information Disclosure
+  tags: nodejs,npm,credentials,exposure
+  description: Exposed .npmrc configuration may contain private registry URLs or authentication tokens.
+  classification:
+    cwe-id: CWE-522
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.npmrc"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: or
+        words:
+          - "_authToken"
+          - "registry="
+          - "//registry.npmjs.org/"

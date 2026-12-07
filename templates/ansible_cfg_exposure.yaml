@@ -1,0 +1,22 @@
+id: ansible_cfg_exposure
+info:
+  name: Ansible Configuration (ansible.cfg) Exposure
+  severity: medium
+  category: Information Disclosure
+  tags: ansible,devops,config,exposure
+  description: Publicly readable ansible.cfg reveals inventory locations, SSH settings, and automation defaults.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/ansible.cfg"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "[defaults]"
+          - "inventory"

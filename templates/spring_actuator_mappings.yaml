@@ -1,0 +1,22 @@
+id: spring_actuator_mappings
+info:
+  name: Spring Boot Actuator Mappings Exposure
+  severity: medium
+  category: Misconfiguration
+  tags: java,spring,actuator,exposure
+  description: Spring Boot /actuator/mappings reveals all internal HTTP controller routes and handler signatures.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/actuator/mappings"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - '"contexts"'
+          - '"dispatcherServlets"'

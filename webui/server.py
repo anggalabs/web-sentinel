@@ -31,19 +31,22 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from core.config import DEFAULT_TIMEOUT, DEFAULT_THREADS, DEFAULT_DELAY, VERSION  # noqa: E402
+from core.capabilities import detect_capabilities  # noqa: E402
 from core.concurrency import ScanCancelled, set_thread_sink, get_thread_sink  # noqa: E402
+from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint  # noqa: E402
+from core.plugin_loader import discover_plugins, execute_plugin  # noqa: E402
 from core.http_client import parse_cli_headers  # noqa: E402
 from core.reporter import Reporter  # noqa: E402
 from core.storage import SentinelStore, compute_risk_score  # noqa: E402
 from core.monitor import ScheduleRunner, evaluate_and_alert_diff  # noqa: E402
 from core.ui import print_info, print_success, print_warning, Colors  # noqa: E402
-from modules.templates_scanner import validate_template, load_templates  # noqa: E402
+from modules.templates_scanner import validate_template, parse_template_text, TEMPLATE_EXTENSIONS  # noqa: E402
 
 UI_VERSION = VERSION
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 TEMPLATES_DIR = os.path.join(ROOT_DIR, "templates")
 
-SAFE_REPORT_NAME = re.compile(r"^[A-Za-z0-9._\-]+\.(json|md|html|sarif)$")
+SAFE_REPORT_NAME = re.compile(r"^[A-Za-z0-9._\-]+\.(json|md|html|sarif|xml|csv)$")
 SAFE_STATIC_NAME = re.compile(r"^[A-Za-z0-9._\-]+\.(html|css|js|svg)$")
 SAFE_TEMPLATE_ID = re.compile(r"^[A-Za-z0-9_\-]{2,64}$")
 TARGET_REGEX = re.compile(r"^(https?://)?[A-Za-z0-9.\-_\[\]:]+(/\S*)?$")
@@ -59,6 +62,8 @@ REPORT_TYPES = {
     ".md": "text/markdown; charset=utf-8",
     ".html": "text/html; charset=utf-8",
     ".sarif": "application/json; charset=utf-8",
+    ".xml": "application/xml; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
 }
 
 APP_CSP = (
@@ -91,6 +96,8 @@ MODULES = [
      "kind": "passive", "desc": "Audit sertifikat, masa berlaku, SAN subdomain, protokol & cipher TLS."},
     {"id": "11", "key": "DNS & Email Security", "name": "DNS & Email Hygiene", "short": "DNS/Email",
      "kind": "passive", "desc": "Audit SPF, DMARC, CAA, redundansi NS & deteksi dangling CNAME."},
+    {"id": "12", "key": "Authentication & Access Control", "name": "Auth, JWT & Access Control", "short": "Auth/JWT",
+     "kind": "active", "desc": "Audit higienitas JWT & replay diferensial akses (OWASP API1 / A01).", "depends": ["4"]},
 ]
 MODULE_IDS = [m["id"] for m in MODULES]
 MODULE_BY_ID = {m["id"]: m for m in MODULES}
@@ -100,13 +107,13 @@ PRESETS = [
      "desc": "Pengintaian minim-noise: subdomain, headers, CVE, TLS & DNS hygiene."},
     {"id": "web", "name": "Audit Web", "modules": ["3", "4", "5", "6", "7", "10"],
      "desc": "Audit aplikasi web lengkap tanpa injeksi payload aktif."},
-    {"id": "api", "name": "API & DAST", "modules": ["3", "4", "7", "9"],
-     "desc": "Fokus crawling, skema OpenAPI/JSON, template & pengujian DAST."},
+    {"id": "api", "name": "API & Auth", "modules": ["3", "4", "7", "9", "12"],
+     "desc": "OpenAPI/GraphQL, template v3, DAST JSON & Access-Control / JWT audit."},
     {"id": "full", "name": "Full Pipeline", "modules": list(MODULE_IDS),
-     "desc": "Seluruh modul 1-11 dengan korelasi hasil antar modul."},
+     "desc": "Seluruh modul 1-12 dengan korelasi hasil antar modul."},
 ]
 
-REPORT_FORMATS = ("all", "json", "html", "md", "sarif", "none")
+REPORT_FORMATS = ("all", "full", "json", "html", "md", "sarif", "junit", "csv", "none")
 FINAL_STATES = ("done", "cancelled", "error")
 
 
@@ -164,13 +171,15 @@ def install_stdout_router() -> StdoutRouter:
 class ScanJob:
     MAX_LOG_LINES = 5000
 
-    def __init__(self, target: str, modules: list, options: dict, schedule_id: str = None, notify_channels: list = None):
-        self.id = uuid.uuid4().hex[:12]
+    def __init__(self, target: str, modules: list, options: dict, schedule_id: str = None,
+                 notify_channels: list = None, resume_checkpoint: dict = None):
+        self.id = (resume_checkpoint["scan_id"] if resume_checkpoint else uuid.uuid4().hex[:12])
         self.target = target
         self.modules = modules
         self.options = options
         self.schedule_id = schedule_id
         self.notify_channels = list(notify_channels or [])
+        self.resume_checkpoint = resume_checkpoint
         self.domain = None
         self.url = None
         self.status = "queued"
@@ -236,8 +245,9 @@ class ScanJob:
         modules = json.loads(json.dumps(reporter.report_data.get("modules", {}), default=str))
         findings = reporter.extract_security_findings()
         counts = reporter.summarize_severities(findings)
+        compliance = reporter.compliance_summary(findings)
         with self._cond:
-            self.results = {"modules": modules, "findings": findings, "counts": counts}
+            self.results = {"modules": modules, "findings": findings, "counts": counts, "compliance": compliance}
             if telemetry is not None:
                 self.telemetry = dict(telemetry)
             self.results_version += 1
@@ -308,12 +318,14 @@ class JobManager:
         router: StdoutRouter,
         store: SentinelStore = None,
         custom_templates_dir: str = None,
+        plugins_dir: str = None,
         max_concurrent: int = 2,
     ):
         self.output_dir = output_dir
         self.router = router
         self.store = store
         self.custom_templates_dir = custom_templates_dir
+        self.plugins_dir = plugins_dir
         self.max_concurrent = max(1, int(max_concurrent or 2))
         self.jobs = OrderedDict()
         self._queue = queue.Queue()
@@ -394,6 +406,7 @@ class JobManager:
 
         set_thread_sink(job)
         ctx = None
+        final_status = "error"
         try:
             opts = job.options
             domain, url = sentinel.clean_target(job.target)
@@ -417,12 +430,23 @@ class JobManager:
                 templates_dir=self.custom_templates_dir,
                 template_tags=list(opts.get("tags") or []),
                 template_severities=list(opts.get("severity") or []),
+                http2=bool(opts.get("http2")),
+                enable_spa=bool(opts.get("spa")),
+                plugins_dir=self.plugins_dir,
                 cancel_event=job.cancel_event,
             )
+            if job.resume_checkpoint:
+                restore_context_state(ctx, job.resume_checkpoint.get("state") or {})
+                job.completed = list(job.resume_checkpoint.get("completed_modules") or [])
+                print_info(f"Melanjutkan scan dari checkpoint '{job.id}' (selesai: {', '.join(job.completed) or '-'})")
+            sentinel.prepare_auth(ctx)
+
             print_info(f"Web-Sentinel UI: scan dimulai untuk {Colors.BOLD}{url}{Colors.RESET} "
                        f"(modul {', '.join(job.modules)})")
 
             for mid in job.modules:
+                if mid in job.completed:
+                    continue
                 if job.cancel_event.is_set():
                     print_warning("Scan dihentikan oleh pengguna.")
                     break
@@ -440,6 +464,14 @@ class JobManager:
                     print(traceback.format_exc(limit=4))
                 job.completed.append(mid)
                 job.snapshot_results(ctx.reporter, ctx.telemetry.snapshot())
+                save_scan_checkpoint(self.store, job.id, job.target, ctx, job.modules, job.completed)
+
+            if not job.cancel_event.is_set():
+                for plugin in discover_plugins(self.plugins_dir):
+                    if job.cancel_event.is_set():
+                        break
+                    execute_plugin(plugin, ctx)
+                    job.snapshot_results(ctx.reporter, ctx.telemetry.snapshot())
 
             if not job.cancel_event.is_set() and "1" in job.completed and ctx.discovered_subdomains:
                 job.current = "subscan"
@@ -459,10 +491,12 @@ class JobManager:
                 for path in job.saved_files:
                     print_success(f"Laporan tersimpan: {path}")
 
-            job.status = "cancelled" if job.cancel_event.is_set() else "done"
-            print_success("Scan selesai." if job.status == "done" else "Scan dibatalkan; hasil parsial disimpan.")
+            final_status = "cancelled" if job.cancel_event.is_set() else "done"
+            if final_status == "done":
+                clear_scan_checkpoint(self.store, job.id)
+            print_success("Scan selesai." if final_status == "done" else "Scan dibatalkan; checkpoint & hasil parsial disimpan.")
         except Exception as exc:
-            job.status = "error"
+            final_status = "error"
             job.error = f"{type(exc).__name__}: {exc}"
             print(traceback.format_exc(limit=4))
         finally:
@@ -480,7 +514,7 @@ class JobManager:
                             target=job.target,
                             domain=job.domain or job.target,
                             url=job.url or job.target,
-                            status=job.status,
+                            status=final_status,
                             modules=job.modules,
                             options=job.summary().get("options", {}),
                             counts=counts,
@@ -492,7 +526,7 @@ class JobManager:
                             started_at=job.started,
                             finished_at=job.finished,
                         )
-                        if job.schedule_id and job.status == "done":
+                        if job.schedule_id and final_status == "done":
                             delta = evaluate_and_alert_diff(
                                 self.store,
                                 job.domain or job.target,
@@ -506,6 +540,9 @@ class JobManager:
                     except Exception as exc:
                         print_warning(f"Gagal menyimpan riwayat SQLite: {exc}")
             job.flush_log()
+            with job._cond:
+                job.status = final_status
+                job._notify()
             set_thread_sink(None)
 
 
@@ -614,6 +651,8 @@ def parse_scan_request(payload: dict):
         "max_sub_scan": max_sub_scan,
         "tags": tags,
         "severity": severity,
+        "http2": bool(payload.get("http2")),
+        "spa": bool(payload.get("spa")),
     }
     return target, modules, options
 
@@ -712,7 +751,7 @@ class ReportStore:
         reporter = Reporter(target=data.get("target", "-"))
         base = name[:-5]
         files = {}
-        for ext in ("json", "md", "html", "sarif"):
+        for ext in ("json", "md", "html", "sarif", "xml", "csv"):
             if self.safe_path(f"{base}.{ext}"):
                 files[ext] = f"{base}.{ext}"
         counts = reporter.summarize_severities(findings)
@@ -727,6 +766,7 @@ class ReportStore:
                 "modules": data.get("modules") or {},
                 "findings": findings,
                 "counts": counts,
+                "compliance": reporter.compliance_summary(findings),
             },
         }
 
@@ -755,14 +795,17 @@ def load_template_catalog(custom_dir: str = None) -> list:
         if not os.path.isdir(dpath):
             continue
         for fname in sorted(os.listdir(dpath)):
-            if not fname.endswith(".json"):
+            if not fname.endswith(TEMPLATE_EXTENSIONS):
                 continue
             try:
                 with open(os.path.join(dpath, fname), "r", encoding="utf-8") as fh:
-                    tmpl = json.load(fh)
+                    tmpl = parse_template_text(fh.read(), filename=fname)
+                if not isinstance(tmpl, dict):
+                    continue
             except Exception:
                 continue
             tmpl["file"] = fname
+            tmpl["format"] = "yaml" if fname.endswith((".yaml", ".yml")) else "json"
             tmpl["custom"] = is_custom
             items.append(tmpl)
     items.sort(key=lambda t: (order.get(str(t.get("severity", "")).upper(), 5), str(t.get("name", ""))))
@@ -934,6 +977,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._json(200, {
                     "version": UI_VERSION,
                     "auth_required": bool(self.server.auth_token),
+                    "capabilities": detect_capabilities(),
+                    "plugins": [p.meta() for p in discover_plugins(self.server.manager.plugins_dir)],
                     "modules": MODULES,
                     "presets": PRESETS,
                     "formats": list(REPORT_FORMATS),
@@ -943,6 +988,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     },
                     "reports_dir": self.server.reports.output_dir,
                 })
+            if path == "/api/checkpoints":
+                return self._json(200, {"checkpoints": self.server.store.list_checkpoints()})
             if path == "/api/status":
                 return self._json(200, self.server.manager.status())
             if path == "/api/jobs":
@@ -1069,24 +1116,46 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.server.store.update_schedule_run(sched["id"], job.id, diff_summary=None)
                 return self._json(201, job.summary())
 
+            m = re.match(r"^/api/checkpoints/([a-f0-9]{12})/resume$", path)
+            if m:
+                ckpt = self.server.store.load_checkpoint(m.group(1))
+                if not ckpt:
+                    return self._error(404, "Checkpoint tidak ditemukan.")
+                opts = {
+                    "threads": DEFAULT_THREADS, "timeout": DEFAULT_TIMEOUT,
+                    "delay": DEFAULT_DELAY, "format": "all", "max_sub_scan": 5,
+                }
+                job = self.server.manager.submit(
+                    ScanJob(ckpt["target"], ckpt["planned_modules"], opts, resume_checkpoint=ckpt)
+                )
+                return self._json(201, job.summary())
+
             if path == "/api/templates/validate":
                 payload = self._read_json()
-                ok, errs = validate_template(payload)
-                return self._json(200, {"valid": ok, "errors": errs})
+                tmpl_obj = parse_template_text(payload["raw"], filename="custom.yaml") if isinstance(payload.get("raw"), str) else payload
+                ok, errs = validate_template(tmpl_obj)
+                return self._json(200, {"valid": ok, "errors": errs, "normalized": tmpl_obj if ok else None})
 
             if path == "/api/templates":
                 payload = self._read_json()
-                ok, errs = validate_template(payload)
+                raw_text = payload.get("raw") if isinstance(payload.get("raw"), str) else None
+                tmpl_obj = parse_template_text(raw_text, filename="custom.yaml") if raw_text else payload
+                ok, errs = validate_template(tmpl_obj)
                 if not ok:
                     return self._error(400, "; ".join(errs))
-                tid = str(payload.get("id", "")).strip()
+                tid = str(tmpl_obj.get("id", "")).strip()
                 if not SAFE_TEMPLATE_ID.match(tid):
                     return self._error(400, "ID template hanya boleh huruf, angka, _ atau - (2-64 karakter).")
                 os.makedirs(self.server.custom_templates_dir, exist_ok=True)
-                fpath = os.path.join(self.server.custom_templates_dir, f"{tid}.json")
-                with open(fpath, "w", encoding="utf-8") as fh:
-                    json.dump(payload, fh, indent=2)
-                return self._json(201, {"saved": f"{tid}.json", "template": payload})
+                if raw_text and not raw_text.lstrip().startswith("{"):
+                    fname = f"{tid}.yaml"
+                    with open(os.path.join(self.server.custom_templates_dir, fname), "w", encoding="utf-8") as fh:
+                        fh.write(raw_text)
+                else:
+                    fname = f"{tid}.json"
+                    with open(os.path.join(self.server.custom_templates_dir, fname), "w", encoding="utf-8") as fh:
+                        json.dump(tmpl_obj, fh, indent=2)
+                return self._json(201, {"saved": fname, "template": tmpl_obj})
 
             return self._error(404, "Tidak ditemukan.")
         except ValueError as exc:
@@ -1173,6 +1242,7 @@ def create_server(
     port_attempts: int = 10,
     auth_token: str = None,
     db_path: str = None,
+    plugins_dir: str = None,
     max_concurrent: int = 2,
     start_scheduler: bool = True,
 ) -> DashboardServer:
@@ -1183,7 +1253,8 @@ def create_server(
     store = SentinelStore(db_path or os.path.join(output_dir, "websentinel.db"))
     router = install_stdout_router()
     manager = JobManager(
-        output_dir, router, store=store, custom_templates_dir=custom_tpl_dir, max_concurrent=max_concurrent
+        output_dir, router, store=store, custom_templates_dir=custom_tpl_dir,
+        plugins_dir=plugins_dir, max_concurrent=max_concurrent,
     )
     reports = ReportStore(output_dir, store=store)
     effective_token = auth_token or os.environ.get("WEBSENTINEL_UI_TOKEN") or None
@@ -1218,8 +1289,9 @@ def serve(
     open_browser: bool = True,
     auth_token: str = None,
     db_path: str = None,
+    plugins_dir: str = None,
 ):
-    httpd = create_server(host, port, output_dir, auth_token=auth_token, db_path=db_path)
+    httpd = create_server(host, port, output_dir, auth_token=auth_token, db_path=db_path, plugins_dir=plugins_dir)
     url = httpd.public_url
     print_success(f"Web-Sentinel Dashboard v{UI_VERSION} berjalan di {Colors.BOLD}{Colors.CYAN}{url}{Colors.RESET}")
     print_info(f"Laporan disimpan di: {httpd.reports.output_dir}")

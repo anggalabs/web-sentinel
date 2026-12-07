@@ -1,0 +1,23 @@
+id: graphiql_console_exposure
+info:
+  name: GraphiQL / GraphQL Playground Console Exposure
+  severity: medium
+  category: API Exposure
+  tags: api,graphql,debug,exposure
+  description: Interactive GraphQL developer console is enabled in production.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/graphiql"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: or
+        words:
+          - "GraphiQL"
+          - "graphql-playground"
+          - "Apollo Sandbox"

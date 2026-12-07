@@ -1,14 +1,15 @@
 """
-Report generator for Web-Sentinel results.
-Generates clean structured Markdown, JSON, Executive HTML, and SARIF 2.1.0 reports
-with ANSI color stripping, strict HTML escaping, OWASP/CWE enrichment, risk score,
-HTTP telemetry, and suppression baseline support.
+Enterprise Report Generator v3 for Web-Sentinel.
+Generates Markdown, JSON, Executive HTML (with Compliance Scorecard & PoC curl),
+SARIF 2.1.0, JUnit XML (CI test integration), and CSV (formula-injection safe).
 """
 
 import os
 import re
+import csv
 import json
 import html
+import xml.etree.ElementTree as ET
 from datetime import datetime
 
 from core.config import VERSION
@@ -31,7 +32,6 @@ def strip_ansi(obj):
 
 
 def _security_severity(sev: str) -> str:
-    """Map a severity band to a numeric GitHub security-severity (0-10)."""
     return {"CRITICAL": "9.5", "HIGH": "8.0", "MEDIUM": "5.5", "LOW": "3.0", "INFO": "1.0"}.get(
         str(sev or "INFO").upper(), "1.0"
     )
@@ -40,6 +40,14 @@ def _security_severity(sev: str) -> str:
 def esc(value) -> str:
     """Safely HTML-escape any value before rendering into HTML reports."""
     return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def csv_safe(value) -> str:
+    """Neutralize spreadsheet formula injection (=, +, -, @, tab, CR) in CSV cells."""
+    s = str(value if value is not None else "")
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
 
 
 class Reporter:
@@ -80,12 +88,20 @@ class Reporter:
         return os.path.join(output_dir, f"{base}.{ext}")
 
     def extract_security_findings(self, include_suppressed: bool = False) -> list:
-        """Aggregate normalized security findings across all completed modules."""
+        """Aggregate normalized security findings across all completed modules & plugins."""
         findings = []
         modules = self.report_data.get("modules", {})
 
-        for mod_key in ("Template Vulnerability Audit", "DAST Injection Audit", "TLS/SSL Audit",
-                        "DNS & Email Security", "API Security Audit"):
+        finding_list_mods = [
+            "Template Vulnerability Audit", "DAST Injection Audit", "TLS/SSL Audit",
+            "DNS & Email Security", "API Security Audit", "Authentication & Access Control",
+            "SPA Crawler",
+        ]
+        for mk in modules.keys():
+            if mk.startswith("Plugin:") and mk not in finding_list_mods:
+                finding_list_mods.append(mk)
+
+        for mod_key in finding_list_mods:
             mod = modules.get(mod_key, {})
             for f in mod.get("findings", []) if isinstance(mod, dict) else []:
                 detail = f.get("evidence") or f.get("description") or f.get("detail") or "-"
@@ -93,25 +109,37 @@ class Reporter:
                 if extracted:
                     ext_str = ", ".join(str(x) for x in extracted[:5])
                     detail = f"{detail} | Extracted: {ext_str}" if detail and detail != "-" else f"Extracted: {ext_str}"
-                findings.append({
+                entry = {
                     "severity": str(f.get("severity", "INFO")).upper(),
                     "module": mod_key,
                     "title": f.get("name") or f.get("title") or f.get("type") or "Vulnerability",
                     "location": f.get("url") or f.get("location") or f.get("path") or self.target,
                     "detail": detail,
-                })
+                    "confidence": f.get("confidence", "confirmed" if mod_key == "Template Vulnerability Audit" else "likely"),
+                }
+                if f.get("poc_curl"):
+                    entry["poc_curl"] = f["poc_curl"]
+                if f.get("cwe"):
+                    entry["cwe"] = f["cwe"]
+                if f.get("references"):
+                    entry["references"] = list(f["references"])
+                findings.append(entry)
 
         mis = modules.get("Misconfiguration Audit", {})
         if isinstance(mis, dict):
             for check_name, item in mis.items():
                 if isinstance(item, dict) and item.get("vulnerable"):
-                    findings.append({
+                    entry = {
                         "severity": str(item.get("severity", "MEDIUM")).upper(),
                         "module": "Misconfiguration Audit",
                         "title": check_name.replace("_", " ").title(),
                         "location": self.target,
                         "detail": item.get("detail", "-"),
-                    })
+                        "confidence": "confirmed",
+                    }
+                    if item.get("poc_curl"):
+                        entry["poc_curl"] = item["poc_curl"]
+                    findings.append(entry)
 
         hdr = modules.get("Security Headers & Tech", {})
         if isinstance(hdr, dict):
@@ -123,6 +151,7 @@ class Reporter:
                     "title": f"Missing {len(missing)} Recommended Security Headers",
                     "location": hdr.get("final_url", self.target),
                     "detail": ", ".join(missing),
+                    "confidence": "confirmed",
                 })
             for hw in hdr.get("header_warnings", []):
                 findings.append({
@@ -131,6 +160,7 @@ class Reporter:
                     "title": f"Weak Security Header: {hw.get('header', 'Header')}",
                     "location": hdr.get("final_url", self.target),
                     "detail": hw.get("issue", "-"),
+                    "confidence": "confirmed",
                 })
             for ci in hdr.get("cookie_issues", []):
                 findings.append({
@@ -139,6 +169,7 @@ class Reporter:
                     "title": f"Cookie '{ci.get('cookie')}' Missing Flags",
                     "location": hdr.get("final_url", self.target),
                     "detail": ", ".join(ci.get("missing_flags", [])),
+                    "confidence": "confirmed",
                 })
 
         crawl = modules.get("Web Crawler", {})
@@ -150,6 +181,7 @@ class Reporter:
                     "title": "Publicly Exposed JS SourceMap",
                     "location": sm.get("url", "-"),
                     "detail": f"Exposes {sm.get('sources_count', 0)} original source paths",
+                    "confidence": "confirmed",
                 })
             for sec in crawl.get("exposed_secrets", []):
                 ent = f", entropy: {sec['entropy']}" if sec.get("entropy") is not None else ""
@@ -159,6 +191,7 @@ class Reporter:
                     "title": f"Hardcoded Secret: {sec.get('type', 'Secret')}",
                     "location": sec.get("source", "-"),
                     "detail": f"{sec.get('evidence', '')} (confidence: {sec.get('confidence', 'medium')}{ent})",
+                    "confidence": "confirmed" if sec.get("confidence") == "high" else "likely",
                 })
             for csrf in crawl.get("csrf_issues", []):
                 findings.append({
@@ -167,6 +200,7 @@ class Reporter:
                     "title": "POST Form Missing Anti-CSRF Token",
                     "location": csrf.get("action", "-"),
                     "detail": csrf.get("detail", "No CSRF token field detected in POST form"),
+                    "confidence": "tentative",
                 })
 
         fuzz = modules.get("Directory Fuzzer", {})
@@ -186,6 +220,7 @@ class Reporter:
                     "title": f"Exposed Sensitive Path: {path}",
                     "location": entry.get("url", path),
                     "detail": detail,
+                    "confidence": "confirmed",
                 })
 
         subscan = modules.get("Subdomain Deep Scan", {})
@@ -201,6 +236,7 @@ class Reporter:
                     "title": f.get("name") or f.get("type") or "Finding",
                     "location": f.get("url") or host or "-",
                     "detail": (f"[{host}] " if host else "") + detail,
+                    "confidence": f.get("confidence", "confirmed"),
                 })
 
         intel = modules.get("Threat Intelligence & CVE Hunter", {})
@@ -214,6 +250,7 @@ class Reporter:
                         "title": f"Known CVE / Advisory: {cve.get('cve', '-')}",
                         "location": cve.get("source") or intel.get("ip", self.target),
                         "detail": cve.get("detail", "-"),
+                        "confidence": "confirmed",
                     })
             else:
                 for cve_entry in intel.get("cve_list", []):
@@ -223,6 +260,7 @@ class Reporter:
                         "title": "Known CVE / Advisory",
                         "location": intel.get("ip", self.target),
                         "detail": cve_entry,
+                        "confidence": "likely",
                     })
 
         for f in findings:
@@ -237,7 +275,6 @@ class Reporter:
         return result
 
     def summarize_severities(self, findings: list = None) -> dict:
-        """Count findings grouped by severity level."""
         items = findings if findings is not None else self.extract_security_findings()
         counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
         for f in items:
@@ -246,6 +283,25 @@ class Reporter:
             sev = f.get("severity", "INFO")
             counts[sev] = counts.get(sev, 0) + 1
         return counts
+
+    def compliance_summary(self, findings: list = None) -> dict:
+        """Aggregate findings by OWASP Top 10 (2021), OWASP API (2023), and ASVS v4.0 controls."""
+        items = [f for f in (findings if findings is not None else self.extract_security_findings()) if not f.get("suppressed")]
+        owasp = {}
+        owasp_api = {}
+        asvs = {}
+        for f in items:
+            if f.get("owasp"):
+                owasp[f["owasp"]] = owasp.get(f["owasp"], 0) + 1
+            if f.get("owasp_api"):
+                owasp_api[f["owasp_api"]] = owasp_api.get(f["owasp_api"], 0) + 1
+            if f.get("asvs"):
+                asvs[f["asvs"]] = asvs.get(f["asvs"], 0) + 1
+        return {
+            "owasp_top10": dict(sorted(owasp.items(), key=lambda kv: -kv[1])),
+            "owasp_api": dict(sorted(owasp_api.items(), key=lambda kv: -kv[1])),
+            "asvs": dict(sorted(asvs.items(), key=lambda kv: -kv[1])),
+        }
 
     def save_json(self, output_dir: str = "reports", filename_prefix: str = None) -> str:
         filepath = self._build_filepath(output_dir, "json", filename_prefix)
@@ -259,6 +315,7 @@ class Reporter:
                 "risk_score": compute_risk_score(counts),
                 "severity_counts": counts,
                 "suppressed_count": len(suppressed),
+                "compliance": self.compliance_summary(active),
                 "aggregated_findings": active,
                 "suppressed_findings": suppressed,
             },
@@ -277,6 +334,7 @@ class Reporter:
         filepath = self._build_filepath(output_dir, "md", filename_prefix)
         findings = self.extract_security_findings()
         counts = self.summarize_severities(findings)
+        comp = self.compliance_summary(findings)
         risk_score = compute_risk_score(counts)
         tel = self.report_data.get("telemetry") or {}
 
@@ -302,17 +360,33 @@ class Reporter:
             "",
         ])
 
+        if comp["owasp_top10"]:
+            md_lines.append("## Compliance Scorecard (OWASP Top 10 / ASVS)")
+            for cat, n in comp["owasp_top10"].items():
+                md_lines.append(f"- **{cat}**: {n} finding(s)")
+            if comp["asvs"]:
+                md_lines.append("- **ASVS Controls Impacted:** " + ", ".join(f"`{k}` ({v})" for k, v in comp["asvs"].items()))
+            md_lines.append("")
+
         if findings:
             md_lines.append("## Aggregated Findings")
-            md_lines.append("| Severity | Module | Finding | OWASP / CWE | Location | Detail |")
-            md_lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
+            md_lines.append("| Severity | CVSS | Confidence | Module | Finding | OWASP / ASVS / CWE | Location | Detail |")
+            md_lines.append("| :--- | :---: | :--- | :--- | :--- | :--- | :--- | :--- |")
             for f in findings:
-                ref = " / ".join(x for x in (f.get("owasp"), f.get("cwe")) if x) or "-"
+                ref = " / ".join(x for x in (f.get("owasp"), f.get("asvs"), f.get("cwe")) if x) or "-"
                 md_lines.append(
-                    f"| **{f['severity']}** | {f['module']} | {f['title']} | {ref} "
-                    f"| `{f['location']}` | {f['detail']} |"
+                    f"| **{f['severity']}** | {f.get('cvss_score', '-')} | {f.get('confidence', 'likely')} "
+                    f"| {f['module']} | {f['title']} | {ref} | `{f['location']}` | {f['detail']} |"
                 )
             md_lines.append("")
+
+            pocs = [f for f in findings if f.get("poc_curl")]
+            if pocs:
+                md_lines.append("### Proof-of-Concept Reproducers (`curl`)")
+                for f in pocs[:20]:
+                    md_lines.append(f"- **{f['title']}** (`{f['location']}`):\n  ```bash\n  {f['poc_curl']}\n  ```")
+                md_lines.append("")
+
             md_lines.append("### Remediation Guidance")
             seen_remed = set()
             for f in findings:
@@ -355,10 +429,11 @@ class Reporter:
         return filepath
 
     def save_html(self, output_dir: str = "reports", filename_prefix: str = None) -> str:
-        """Render a self-contained executive HTML security report with strict XSS escaping."""
+        """Render a self-contained executive HTML security report with Compliance Scorecard & PoC curl."""
         filepath = self._build_filepath(output_dir, "html", filename_prefix)
         findings = self.extract_security_findings()
         counts = self.summarize_severities(findings)
+        comp = self.compliance_summary(findings)
         risk_score = compute_risk_score(counts)
         tel = self.report_data.get("telemetry") or {}
         tel_html = ""
@@ -368,14 +443,33 @@ class Reporter:
                 f"(avg {esc(tel.get('avg_latency_ms', 0))} ms)"
             )
 
+        comp_items = "".join(
+            f"<span class='ref'>{esc(cat)}: <strong>{n}</strong></span> "
+            for cat, n in comp["owasp_top10"].items()
+        )
+        asvs_items = "".join(
+            f"<span class='ref'>ASVS {esc(ctrl)}: <strong>{n}</strong></span> "
+            for ctrl, n in comp["asvs"].items()
+        )
+        compliance_html = ""
+        if comp_items or asvs_items:
+            compliance_html = (
+                "<section class='module-card'><strong>Compliance Scorecard</strong>"
+                f"<div style='margin-top:8px'>{comp_items}{asvs_items}</div></section>"
+            )
+
         sev_rows = []
         for f in findings:
             sev = f["severity"]
             ref_bits = []
             if f.get("owasp"):
                 ref_bits.append(f"<span class='ref'>{esc(f['owasp'])}</span>")
+            if f.get("asvs"):
+                ref_bits.append(f"<span class='ref'>ASVS {esc(f['asvs'])}</span>")
             if f.get("cwe"):
                 ref_bits.append(f"<span class='ref'>{esc(f['cwe'])}</span>")
+            if f.get("cvss_score"):
+                ref_bits.append(f"<span class='ref'>CVSS {esc(f['cvss_score'])}</span>")
             ref_html = "<br>".join(ref_bits) or "-"
             remed = esc(f.get("remediation") or "-")
             links = "".join(
@@ -383,11 +477,14 @@ class Reporter:
                 for u in f.get("references", [])
             )
             detail_html = esc(f["detail"])
+            if f.get("poc_curl"):
+                detail_html += f"<details class='remed'><summary>PoC (curl)</summary><code>{esc(f['poc_curl'])}</code></details>"
             if f.get("remediation"):
                 detail_html += f"<div class='remed'><strong>Perbaikan:</strong> {remed} {links}</div>"
             sev_rows.append(
                 "<tr>"
-                f"<td><span class='badge sev-{esc(sev.lower())}'>{esc(sev)}</span></td>"
+                f"<td><span class='badge sev-{esc(sev.lower())}'>{esc(sev)}</span>"
+                f"<div class='meta' style='font-size:0.75rem;margin-top:4px'>{esc(f.get('confidence', 'likely'))}</div></td>"
                 f"<td>{esc(f['module'])}</td>"
                 f"<td><strong>{esc(f['title'])}</strong></td>"
                 f"<td>{ref_html}</td>"
@@ -398,7 +495,7 @@ class Reporter:
 
         findings_html = (
             "<table><thead><tr><th>Severity</th><th>Module</th><th>Finding</th>"
-            "<th>OWASP / CWE</th><th>Location</th><th>Detail &amp; Remediation</th></tr></thead>"
+            "<th>Compliance / CVSS</th><th>Location</th><th>Detail, PoC &amp; Remediation</th></tr></thead>"
             f"<tbody>{''.join(sev_rows)}</tbody></table>"
             if sev_rows
             else "<p class='empty'>No security findings flagged across executed modules.</p>"
@@ -423,12 +520,12 @@ class Reporter:
   :root {{ --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --border:#334155; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; padding:24px; }}
-  .container {{ max-width:1120px; margin:0 auto; }}
+  .container {{ max-width:1160px; margin:0 auto; }}
   header {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:20px 24px; margin-bottom:20px; }}
   h1 {{ margin:0 0 8px 0; font-size:1.6rem; color:#38bdf8; }}
   h2 {{ margin:24px 0 12px 0; font-size:1.2rem; border-bottom:1px solid var(--border); padding-bottom:6px; }}
   .meta {{ color:var(--muted); font-size:0.92rem; }}
-  .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:12px; margin-bottom:24px; }}
+  .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:12px; margin-bottom:20px; }}
   .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; text-align:center; }}
   .card .num {{ font-size:1.8rem; font-weight:700; }}
   .card .lbl {{ font-size:0.8rem; color:var(--muted); letter-spacing:0.05em; }}
@@ -442,18 +539,18 @@ class Reporter:
   .sev-medium {{ background:#713f12; color:#fef08a; }}
   .sev-low {{ background:#1e3a8a; color:#bfdbfe; }}
   .sev-info {{ background:#334155; color:#e2e8f0; }}
-  .module-card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; margin-bottom:10px; padding:10px 14px; }}
+  .module-card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; margin-bottom:12px; padding:12px 14px; }}
   .module-card summary {{ cursor:pointer; font-weight:600; color:#38bdf8; }}
   pre {{ background:#0b1220; padding:12px; border-radius:6px; overflow-x:auto; white-space:pre-wrap; word-break:break-word; font-size:0.82rem; }}
   .empty {{ color:var(--muted); font-style:italic; }}
-  .ref {{ display:inline-block; font-size:0.72rem; background:#0b1220; color:#cbd5e1; padding:1px 6px; border-radius:4px; white-space:nowrap; }}
+  .ref {{ display:inline-block; font-size:0.72rem; background:#0b1220; color:#cbd5e1; padding:2px 6px; border-radius:4px; white-space:nowrap; margin:2px 2px 0 0; }}
   .remed {{ margin-top:6px; font-size:0.82rem; color:#cbd5e1; border-left:2px solid #334155; padding-left:8px; }}
   .remed a {{ color:#7dd3fc; margin-right:4px; }}
   @media print {{
     body {{ background:#ffffff; color:#0f172a; padding:0; }}
     header, .card, table, .module-card {{ background:#ffffff; border-color:#cbd5e1; color:#0f172a; }}
     th {{ background:#f1f5f9; color:#0f172a; }}
-    pre, code {{ background:#f8fafc; color:#0f172a; }}
+    pre, code, .ref {{ background:#f8fafc; color:#0f172a; }}
   }}
 </style>
 </head>
@@ -461,7 +558,7 @@ class Reporter:
 <div class="container">
   <header>
     <h1>Web-Sentinel Security Audit Report</h1>
-    <div class="meta">Target: <strong>{esc(self.target)}</strong> &nbsp;|&nbsp; Scan Date: {esc(self.timestamp)}{tel_html}</div>
+    <div class="meta">Target: <strong>{esc(self.target)}</strong> &nbsp;|&nbsp; Scan Date: {esc(self.timestamp)} &nbsp;|&nbsp; v{esc(VERSION)}{tel_html}</div>
   </header>
   <section class="cards">
     <div class="card"><div class="num" style="color:{risk_color}">{risk_score}</div><div class="lbl">RISK SCORE</div></div>
@@ -471,6 +568,7 @@ class Reporter:
     <div class="card"><div class="num" style="color:#60a5fa">{counts['LOW']}</div><div class="lbl">LOW</div></div>
     <div class="card"><div class="num" style="color:#94a3b8">{counts['INFO']}</div><div class="lbl">INFO</div></div>
   </section>
+  {compliance_html}
   <h2>Aggregated Security Findings</h2>
   {findings_html}
   <h2>Module Details</h2>
@@ -484,7 +582,7 @@ class Reporter:
         return filepath
 
     def save_sarif(self, output_dir: str = "reports", filename_prefix: str = None) -> str:
-        """Write findings as SARIF 2.1.0 so GitHub code scanning / CI can ingest them."""
+        """Write findings as SARIF 2.1.0 for GitHub Code Scanning / CI ingestion."""
         filepath = self._build_filepath(output_dir, "sarif", filename_prefix)
         findings = self.extract_security_findings()
         sarif_level = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning",
@@ -513,8 +611,15 @@ class Reporter:
                         "artifactLocation": {"uri": f.get("location") or self.target}
                     }
                 }],
-                "properties": {"severity": f.get("severity"), "module": f.get("module"),
-                               "owasp": f.get("owasp"), "cwe": f.get("cwe")},
+                "properties": {
+                    "severity": f.get("severity"),
+                    "confidence": f.get("confidence", "likely"),
+                    "cvss": f.get("cvss_score"),
+                    "module": f.get("module"),
+                    "owasp": f.get("owasp"),
+                    "asvs": f.get("asvs"),
+                    "cwe": f.get("cwe"),
+                },
             })
 
         sarif = {
@@ -533,4 +638,63 @@ class Reporter:
         }
         with open(filepath, "w", encoding="utf-8") as f:
             json.dump(sarif, f, indent=2)
+        return filepath
+
+    def save_junit(self, output_dir: str = "reports", filename_prefix: str = None) -> str:
+        """Export findings as JUnit XML for Jenkins, GitLab CI, Azure DevOps, and CircleCI."""
+        filepath = self._build_filepath(output_dir, "xml", filename_prefix)
+        findings = self.extract_security_findings()
+        modules = list(self.report_data.get("modules", {}).keys()) or ["Web-Sentinel"]
+
+        suite = ET.Element(
+            "testsuite",
+            attrib={
+                "name": f"Web-Sentinel ({self.target})",
+                "tests": str(max(len(findings), len(modules))),
+                "failures": str(len(findings)),
+                "timestamp": self.timestamp,
+            },
+        )
+        if not findings:
+            for m in modules:
+                ET.SubElement(suite, "testcase", attrib={"classname": m, "name": f"{m} passed"})
+        else:
+            for f in findings:
+                tc = ET.SubElement(
+                    suite,
+                    "testcase",
+                    attrib={"classname": f.get("module", "Web-Sentinel"), "name": f"{f['severity']}: {f['title']}"},
+                )
+                fail = ET.SubElement(
+                    tc,
+                    "failure",
+                    attrib={"type": f.get("cwe") or f["severity"], "message": f.get("detail", "")[:400]},
+                )
+                lines = [
+                    f"Severity: {f['severity']} (CVSS {f.get('cvss_score', '-')}, confidence: {f.get('confidence', 'likely')})",
+                    f"Location: {f.get('location', '-')}",
+                    f"Compliance: {f.get('owasp', '-')} | ASVS {f.get('asvs', '-')} | {f.get('cwe', '-')}",
+                    f"Remediation: {f.get('remediation', '-')}",
+                ]
+                if f.get("poc_curl"):
+                    lines.append(f"PoC: {f['poc_curl']}")
+                fail.text = "\n".join(lines)
+
+        tree = ET.ElementTree(suite)
+        tree.write(filepath, encoding="utf-8", xml_declaration=True)
+        return filepath
+
+    def save_csv(self, output_dir: str = "reports", filename_prefix: str = None) -> str:
+        """Export findings as RFC-4180 CSV with formula-injection neutralization."""
+        filepath = self._build_filepath(output_dir, "csv", filename_prefix)
+        findings = self.extract_security_findings()
+        cols = [
+            "severity", "cvss_score", "confidence", "module", "title", "location",
+            "owasp", "owasp_api", "asvs", "cwe", "detail", "poc_curl", "remediation", "fingerprint",
+        ]
+        with open(filepath, "w", encoding="utf-8", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(cols)
+            for f in findings:
+                writer.writerow([csv_safe(f.get(c, "")) for c in cols])
         return filepath
