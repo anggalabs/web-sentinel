@@ -1,0 +1,23 @@
+{
+  "id": "htaccess_exposure",
+  "name": "Apache .htaccess File Exposure",
+  "severity": "MEDIUM",
+  "category": "Information Disclosure",
+  "tags": ["apache", "config", "exposure"],
+  "request": {
+    "method": "GET",
+    "path": "/.htaccess"
+  },
+  "matchers": [
+    {
+      "type": "status",
+      "values": [200]
+    },
+    {
+      "type": "word",
+      "condition": "or",
+      "words": ["RewriteEngine", "RewriteRule", "AuthUserFile", "Options "]
+    }
+  ],
+  "description": "Publicly readable .htaccess exposes rewrite rules, auth file paths, and web server directives."
+}

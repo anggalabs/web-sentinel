@@ -1,0 +1,23 @@
+{
+  "id": "apache_server_info",
+  "name": "Apache mod_info (/server-info) Exposure",
+  "severity": "MEDIUM",
+  "category": "Information Disclosure",
+  "tags": ["apache", "config", "exposure"],
+  "request": {
+    "method": "GET",
+    "path": "/server-info"
+  },
+  "matchers": [
+    {
+      "type": "status",
+      "values": [200]
+    },
+    {
+      "type": "word",
+      "condition": "and",
+      "words": ["Apache Server Information", "Server Settings"]
+    }
+  ],
+  "description": "Apache mod_info endpoint is publicly accessible, exposing loaded modules and server configuration."
+}

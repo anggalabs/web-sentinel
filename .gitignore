@@ -4,6 +4,10 @@ reports/*.json
 reports/*.md
 reports/*.html
 reports/*.sarif
+reports/*.db
+reports/*.db-wal
+reports/*.db-shm
+reports/custom_templates/
 !reports/.gitkeep
 
 # Build artifacts

@@ -1,7 +1,8 @@
 """
 Report generator for Web-Sentinel results.
-Generates clean structured Markdown, JSON, and Executive HTML reports
-with ANSI color stripping and strict HTML escaping.
+Generates clean structured Markdown, JSON, Executive HTML, and SARIF 2.1.0 reports
+with ANSI color stripping, strict HTML escaping, OWASP/CWE enrichment, risk score,
+HTTP telemetry, and suppression baseline support.
 """
 
 import os
@@ -12,6 +13,8 @@ from datetime import datetime
 
 from core.config import VERSION
 from core.knowledge import enrich_finding
+from core.config_profile import apply_suppressions, finding_fingerprint
+from core.storage import compute_risk_score
 
 ANSI_CLEANER = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -30,7 +33,8 @@ def strip_ansi(obj):
 def _security_severity(sev: str) -> str:
     """Map a severity band to a numeric GitHub security-severity (0-10)."""
     return {"CRITICAL": "9.5", "HIGH": "8.0", "MEDIUM": "5.5", "LOW": "3.0", "INFO": "1.0"}.get(
-        str(sev or "INFO").upper(), "1.0")
+        str(sev or "INFO").upper(), "1.0"
+    )
 
 
 def esc(value) -> str:
@@ -39,19 +43,31 @@ def esc(value) -> str:
 
 
 class Reporter:
-    def __init__(self, target: str, timestamp_filenames: bool = True):
+    def __init__(
+        self,
+        target: str,
+        timestamp_filenames: bool = True,
+        ignore_rules: list = None,
+        triage_map: dict = None,
+    ):
         self.target = target
+        self.ignore_rules = list(ignore_rules or [])
+        self.triage_map = dict(triage_map or {})
         now = datetime.now()
         self.timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
         self.file_timestamp = now.strftime("%Y%m%d_%H%M%S") if timestamp_filenames else ""
         self.report_data = {
             "target": target,
             "scan_time": self.timestamp,
+            "telemetry": {},
             "modules": {},
         }
 
     def add_result(self, module_name: str, data: dict):
         self.report_data["modules"][module_name] = strip_ansi(data)
+
+    def set_telemetry(self, telemetry: dict):
+        self.report_data["telemetry"] = strip_ansi(telemetry or {})
 
     def _build_filepath(self, output_dir: str, ext: str, filename_prefix: str = None) -> str:
         os.makedirs(output_dir, exist_ok=True)
@@ -63,20 +79,26 @@ class Reporter:
             base = f"report_{safe_name}{suffix}"
         return os.path.join(output_dir, f"{base}.{ext}")
 
-    def extract_security_findings(self) -> list:
+    def extract_security_findings(self, include_suppressed: bool = False) -> list:
         """Aggregate normalized security findings across all completed modules."""
         findings = []
         modules = self.report_data.get("modules", {})
 
-        for mod_key in ("Template Vulnerability Audit", "DAST Injection Audit"):
+        for mod_key in ("Template Vulnerability Audit", "DAST Injection Audit", "TLS/SSL Audit",
+                        "DNS & Email Security", "API Security Audit"):
             mod = modules.get(mod_key, {})
             for f in mod.get("findings", []) if isinstance(mod, dict) else []:
+                detail = f.get("evidence") or f.get("description") or f.get("detail") or "-"
+                extracted = f.get("extracted")
+                if extracted:
+                    ext_str = ", ".join(str(x) for x in extracted[:5])
+                    detail = f"{detail} | Extracted: {ext_str}" if detail and detail != "-" else f"Extracted: {ext_str}"
                 findings.append({
                     "severity": str(f.get("severity", "INFO")).upper(),
                     "module": mod_key,
-                    "title": f.get("name") or f.get("type") or "Vulnerability",
-                    "location": f.get("url") or f.get("path") or "-",
-                    "detail": f.get("evidence") or f.get("description") or "-",
+                    "title": f.get("name") or f.get("title") or f.get("type") or "Vulnerability",
+                    "location": f.get("url") or f.get("location") or f.get("path") or self.target,
+                    "detail": detail,
                 })
 
         mis = modules.get("Misconfiguration Audit", {})
@@ -102,6 +124,14 @@ class Reporter:
                     "location": hdr.get("final_url", self.target),
                     "detail": ", ".join(missing),
                 })
+            for hw in hdr.get("header_warnings", []):
+                findings.append({
+                    "severity": str(hw.get("severity", "LOW")).upper(),
+                    "module": "Security Headers & Tech",
+                    "title": f"Weak Security Header: {hw.get('header', 'Header')}",
+                    "location": hdr.get("final_url", self.target),
+                    "detail": hw.get("issue", "-"),
+                })
             for ci in hdr.get("cookie_issues", []):
                 findings.append({
                     "severity": "LOW",
@@ -122,12 +152,21 @@ class Reporter:
                     "detail": f"Exposes {sm.get('sources_count', 0)} original source paths",
                 })
             for sec in crawl.get("exposed_secrets", []):
+                ent = f", entropy: {sec['entropy']}" if sec.get("entropy") is not None else ""
                 findings.append({
                     "severity": str(sec.get("severity", "MEDIUM")).upper(),
                     "module": "Web Crawler",
                     "title": f"Hardcoded Secret: {sec.get('type', 'Secret')}",
                     "location": sec.get("source", "-"),
-                    "detail": f"{sec.get('evidence', '')} (confidence: {sec.get('confidence', 'medium')})",
+                    "detail": f"{sec.get('evidence', '')} (confidence: {sec.get('confidence', 'medium')}{ent})",
+                })
+            for csrf in crawl.get("csrf_issues", []):
+                findings.append({
+                    "severity": str(csrf.get("severity", "LOW")).upper(),
+                    "module": "Web Crawler",
+                    "title": "POST Form Missing Anti-CSRF Token",
+                    "location": csrf.get("action", "-"),
+                    "detail": csrf.get("detail", "No CSRF token field detected in POST form"),
                 })
 
         fuzz = modules.get("Directory Fuzzer", {})
@@ -135,7 +174,6 @@ class Reporter:
             for entry in fuzz.get("entries", []):
                 status = entry.get("status")
                 path = entry.get("path", "-")
-                # 200/redirect to a sensitive path is an exposure; 401/403 is informational.
                 if status in (401, 403):
                     sev = "INFO"
                     detail = f"Restricted (HTTP {status}) — path exists but requires auth."
@@ -154,18 +192,21 @@ class Reporter:
         if isinstance(subscan, dict):
             for f in subscan.get("findings", []):
                 host = f.get("host", "")
+                detail = f.get("evidence") or f.get("description") or "-"
+                if f.get("extracted"):
+                    detail += " | Extracted: " + ", ".join(str(x) for x in f["extracted"][:5])
                 findings.append({
                     "severity": str(f.get("severity", "MEDIUM")).upper(),
                     "module": "Subdomain Deep Scan",
                     "title": f.get("name") or f.get("type") or "Finding",
                     "location": f.get("url") or host or "-",
-                    "detail": (f"[{host}] " if host else "") + (f.get("evidence") or f.get("description") or "-"),
+                    "detail": (f"[{host}] " if host else "") + detail,
                 })
 
         intel = modules.get("Threat Intelligence & CVE Hunter", {})
         if isinstance(intel, dict):
             structured = intel.get("cve_findings")
-            if structured:  # richer entries carry real severity from OSV/Shodan
+            if structured:
                 for cve in structured:
                     findings.append({
                         "severity": str(cve.get("severity", "MEDIUM")).upper(),
@@ -186,27 +227,40 @@ class Reporter:
 
         for f in findings:
             enrich_finding(f)
+            f["fingerprint"] = finding_fingerprint(f)
+
+        active, suppressed = apply_suppressions(findings, self.ignore_rules, self.triage_map)
+        result = (active + suppressed) if include_suppressed else active
 
         sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
-        findings.sort(key=lambda x: sev_order.get(x["severity"], 5))
-        return findings
+        result.sort(key=lambda x: sev_order.get(x["severity"], 5))
+        return result
 
     def summarize_severities(self, findings: list = None) -> dict:
         """Count findings grouped by severity level."""
         items = findings if findings is not None else self.extract_security_findings()
         counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
         for f in items:
+            if f.get("suppressed"):
+                continue
             sev = f.get("severity", "INFO")
             counts[sev] = counts.get(sev, 0) + 1
         return counts
 
     def save_json(self, output_dir: str = "reports", filename_prefix: str = None) -> str:
         filepath = self._build_filepath(output_dir, "json", filename_prefix)
+        all_findings = self.extract_security_findings(include_suppressed=True)
+        active = [f for f in all_findings if not f.get("suppressed")]
+        suppressed = [f for f in all_findings if f.get("suppressed")]
+        counts = self.summarize_severities(active)
         payload = {
             **self.report_data,
             "summary": {
-                "severity_counts": self.summarize_severities(),
-                "aggregated_findings": self.extract_security_findings(),
+                "risk_score": compute_risk_score(counts),
+                "severity_counts": counts,
+                "suppressed_count": len(suppressed),
+                "aggregated_findings": active,
+                "suppressed_findings": suppressed,
             },
         }
         with open(filepath, "w", encoding="utf-8") as f:
@@ -223,19 +277,30 @@ class Reporter:
         filepath = self._build_filepath(output_dir, "md", filename_prefix)
         findings = self.extract_security_findings()
         counts = self.summarize_severities(findings)
+        risk_score = compute_risk_score(counts)
+        tel = self.report_data.get("telemetry") or {}
 
         md_lines = [
             "# Web-Sentinel Security Audit Report",
             f"- **Target:** `{self.target}`",
             f"- **Scan Date:** {self.timestamp}",
-            "- **Generated By:** Web-Sentinel CLI",
+            f"- **Risk Score:** `{risk_score}/100`",
+            f"- **Generated By:** Web-Sentinel v{VERSION}",
+        ]
+        if tel.get("requests"):
+            md_lines.append(
+                f"- **HTTP Telemetry:** `{tel['requests']}` requests | "
+                f"avg `{tel.get('avg_latency_ms', 0)} ms` | "
+                f"`{tel.get('errors', 0)}` errors | `{tel.get('throttled', 0)}` throttled"
+            )
+        md_lines.extend([
             "",
             "## Executive Severity Summary",
             "| CRITICAL | HIGH | MEDIUM | LOW | INFO |",
             "| :---: | :---: | :---: | :---: | :---: |",
             f"| {counts['CRITICAL']} | {counts['HIGH']} | {counts['MEDIUM']} | {counts['LOW']} | {counts['INFO']} |",
             "",
-        ]
+        ])
 
         if findings:
             md_lines.append("## Aggregated Findings")
@@ -294,6 +359,14 @@ class Reporter:
         filepath = self._build_filepath(output_dir, "html", filename_prefix)
         findings = self.extract_security_findings()
         counts = self.summarize_severities(findings)
+        risk_score = compute_risk_score(counts)
+        tel = self.report_data.get("telemetry") or {}
+        tel_html = ""
+        if tel.get("requests"):
+            tel_html = (
+                f" &nbsp;|&nbsp; Requests: <strong>{esc(tel['requests'])}</strong> "
+                f"(avg {esc(tel.get('avg_latency_ms', 0))} ms)"
+            )
 
         sev_rows = []
         for f in findings:
@@ -339,6 +412,7 @@ class Reporter:
                 f"<pre>{pretty_json}</pre></details>"
             )
 
+        risk_color = "#f87171" if risk_score >= 60 else "#fb923c" if risk_score >= 30 else "#34d399"
         html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -354,7 +428,7 @@ class Reporter:
   h1 {{ margin:0 0 8px 0; font-size:1.6rem; color:#38bdf8; }}
   h2 {{ margin:24px 0 12px 0; font-size:1.2rem; border-bottom:1px solid var(--border); padding-bottom:6px; }}
   .meta {{ color:var(--muted); font-size:0.92rem; }}
-  .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:12px; margin-bottom:24px; }}
+  .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:12px; margin-bottom:24px; }}
   .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; text-align:center; }}
   .card .num {{ font-size:1.8rem; font-weight:700; }}
   .card .lbl {{ font-size:0.8rem; color:var(--muted); letter-spacing:0.05em; }}
@@ -387,9 +461,10 @@ class Reporter:
 <div class="container">
   <header>
     <h1>Web-Sentinel Security Audit Report</h1>
-    <div class="meta">Target: <strong>{esc(self.target)}</strong> &nbsp;|&nbsp; Scan Date: {esc(self.timestamp)}</div>
+    <div class="meta">Target: <strong>{esc(self.target)}</strong> &nbsp;|&nbsp; Scan Date: {esc(self.timestamp)}{tel_html}</div>
   </header>
   <section class="cards">
+    <div class="card"><div class="num" style="color:{risk_color}">{risk_score}</div><div class="lbl">RISK SCORE</div></div>
     <div class="card"><div class="num" style="color:#f87171">{counts['CRITICAL']}</div><div class="lbl">CRITICAL</div></div>
     <div class="card"><div class="num" style="color:#fb923c">{counts['HIGH']}</div><div class="lbl">HIGH</div></div>
     <div class="card"><div class="num" style="color:#facc15">{counts['MEDIUM']}</div><div class="lbl">MEDIUM</div></div>
@@ -432,6 +507,7 @@ class Reporter:
                 "ruleId": rule_id,
                 "level": sarif_level.get(f.get("severity", "INFO"), "note"),
                 "message": {"text": f"{f.get('title', 'Finding')}: {f.get('detail', '')}".strip()},
+                "partialFingerprints": {"primaryLocationLineHash": f.get("fingerprint", "")},
                 "locations": [{
                     "physicalLocation": {
                         "artifactLocation": {"uri": f.get("location") or self.target}

@@ -1,0 +1,31 @@
+{
+  "id": "package_json_exposure",
+  "name": "Node.js package.json Exposure",
+  "severity": "LOW",
+  "category": "Information Disclosure",
+  "tags": ["nodejs", "javascript", "exposure"],
+  "request": {
+    "method": "GET",
+    "path": "/package.json"
+  },
+  "matchers": [
+    {
+      "type": "status",
+      "values": [200]
+    },
+    {
+      "type": "word",
+      "condition": "and",
+      "words": ["\"name\"", "\"dependencies\""]
+    }
+  ],
+  "extractors": [
+    {
+      "name": "pkg_name",
+      "part": "body",
+      "regex": ["\"name\"\\s*:\\s*\"([^\"]+)\""],
+      "group": 1
+    }
+  ],
+  "description": "Publicly readable package.json reveals application dependencies and exact library versions."
+}

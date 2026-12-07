@@ -1,24 +1,34 @@
 """
-Web Spider & Crawler Module.
-Parses HTML, forms (<input>, <textarea>, <select>), and external JavaScript bundles
-to discover internal endpoints, query parameters, forms, and exposed SourceMaps (.js.map).
+Web Spider & Crawler Module v2 (Concurrent BFS, robots.txt & sitemap.xml seeding).
+
+Parses HTML, forms (<input>, <textarea>, <select>), external JS bundles, and SourceMaps
+(.js.map), detects hardcoded secrets, extracts JS library versions across all crawled pages,
+audits POST forms for anti-CSRF token hygiene, and runs multi-endpoint parameter mining.
 """
 
 import re
 import json
+import threading
+from collections import deque
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse, parse_qs
+from concurrent.futures import as_completed
 
 from core.config import DEFAULT_TIMEOUT
+from core.concurrency import ScanThreadPool, ScanCancelled
 from core.http_client import PersistentSession, managed_session, normalize_url
+from core.scope import is_excluded as _scope_excluded
 from core.secrets import scan_secrets
 from core.ui import print_info, print_success, print_warning, print_table, Colors
+from modules.headers_tech import JS_LIB_VERSION_REGEX
 from modules.param_miner import mine_parameters
 
 JS_ENDPOINT_REGEX = re.compile(
     r"""(?i)["']((?:/api/|/v[0-9]+/|/graphql|/rest/|/auth/|/[a-zA-Z0-9_\-\.]+\.(?:json|php|action|do|jsp|asp|aspx))[a-zA-Z0-9_\-\./\?&=]*)["']"""
 )
 STATIC_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".mp4", ".webp")
+CSRF_FIELD_HINTS = ("csrf", "xsrf", "_token", "authenticity_token", "__requestverificationtoken", "nonce", "antiforgery")
+SITEMAP_LOC_REGEX = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.I)
 
 
 class LinkExtractor(HTMLParser):
@@ -79,180 +89,339 @@ def _extract_query_params(url: str, params_set: set):
                 params_set.add(param)
 
 
+def _is_excluded(url: str, exclude: list) -> bool:
+    """Delegate to unified core.scope.is_excluded."""
+    return _scope_excluded(url, exclude)
+
+
+def _audit_form_csrf(form: dict):
+    """Passive CSRF hygiene audit for state-changing POST forms."""
+    if form.get("method", "GET").upper() != "POST":
+        return None
+    inputs = form.get("inputs", [])
+    if not inputs:
+        return None
+    for inp in inputs:
+        name = str(inp.get("name", "")).lower()
+        if any(hint in name for hint in CSRF_FIELD_HINTS):
+            return None
+    field_names = ", ".join(inp["name"] for inp in inputs[:6])
+    return {
+        "action": form.get("action", "-"),
+        "severity": "LOW",
+        "detail": f"POST form ({field_names}) has no apparent anti-CSRF hidden token field.",
+    }
+
+
+def _seed_robots_and_sitemap(session: PersistentSession, base_url: str, target_domain: str, exclude: list) -> list:
+    """Harvest seed URLs from /robots.txt (Allow/Disallow/Sitemap) and /sitemap.xml."""
+    parsed = urlparse(base_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    seeds = []
+    sitemap_urls = [f"{origin}/sitemap.xml"]
+
+    try:
+        r = session.request("GET", f"{origin}/robots.txt", follow_redirects=True)
+        if r["status"] == 200 and r["body"] and "<html" not in r["body"][:256].lower():
+            for line in r["body"].splitlines():
+                line = line.split("#", 1)[0].strip()
+                if not line or ":" not in line:
+                    continue
+                key, val = line.split(":", 1)
+                k = key.strip().lower()
+                v = val.strip()
+                if not v:
+                    continue
+                if k == "sitemap":
+                    sm = urljoin(origin + "/", v)
+                    if is_same_domain(sm, target_domain) and sm not in sitemap_urls:
+                        sitemap_urls.append(sm)
+                elif k in ("allow", "disallow") and v.startswith("/") and "*" not in v and len(v) > 1:
+                    full = urljoin(origin + "/", v)
+                    if not _is_excluded(full, exclude) and not full.lower().endswith(STATIC_EXTENSIONS):
+                        seeds.append(full)
+    except ScanCancelled:
+        raise
+    except Exception:
+        pass
+
+    for sm_url in sitemap_urls[:3]:
+        try:
+            r = session.request("GET", sm_url, follow_redirects=True)
+            if r["status"] == 200 and "<loc>" in r["body"].lower():
+                for loc in SITEMAP_LOC_REGEX.findall(r["body"])[:40]:
+                    loc = loc.strip()
+                    if is_same_domain(loc, target_domain) and not _is_excluded(loc, exclude):
+                        if not loc.lower().split("?")[0].endswith(STATIC_EXTENSIONS):
+                            seeds.append(loc)
+        except ScanCancelled:
+            raise
+        except Exception:
+            pass
+
+    return list(dict.fromkeys(seeds))[:30]
+
+
+def _inspect_single_script(session: PersistentSession, js_url: str) -> dict:
+    """Fetch one JS bundle, extract endpoints/secrets/versions, and probe its .js.map."""
+    out = {"endpoints": [], "secrets": [], "packages": {}, "sourcemap": None}
+    try:
+        resp = session.request("GET", js_url, follow_redirects=True)
+        if resp["status"] == 200:
+            body = resp["body"]
+            for jm in JS_ENDPOINT_REGEX.findall(body):
+                out["endpoints"].append(urljoin(js_url, jm))
+            out["secrets"] = scan_secrets(body, source=js_url)
+            for pkg, ver in JS_LIB_VERSION_REGEX.findall(body[:65536]):
+                out["packages"][pkg.lower()] = ver
+    except ScanCancelled:
+        raise
+    except Exception:
+        pass
+
+    if js_url.split("?")[0].endswith(".js"):
+        map_url = js_url.split("?")[0] + ".map"
+        try:
+            m_resp = session.request("GET", map_url, follow_redirects=False)
+            if m_resp["status"] == 200 and '"sources"' in m_resp["body"] and '"mappings"' in m_resp["body"]:
+                data = json.loads(m_resp["body"])
+                sources = data.get("sources", [])
+                out["sourcemap"] = {
+                    "url": map_url,
+                    "sources_count": len(sources),
+                    "sample_sources": sources[:10],
+                }
+        except ScanCancelled:
+            raise
+        except Exception:
+            pass
+    return out
+
+
 def _inspect_external_scripts(
     session: PersistentSession,
     script_urls: set,
     target_domain: str,
     discovered_endpoints: set,
     exposed_secrets: list = None,
+    detected_packages: dict = None,
     max_scripts: int = 15,
+    threads: int = 8,
+    cancel_event=None,
 ) -> list:
-    """Fetch in-scope external JS bundles to harvest API endpoints, scan for hardcoded
-    secrets, and check exposed .js.map files."""
+    """Concurrently fetch in-scope external JS bundles to harvest API endpoints,
+    secrets, library versions, and exposed .js.map files."""
+    in_scope_scripts = [u for u in sorted(script_urls) if is_same_domain(u, target_domain)][:max_scripts]
+    if not in_scope_scripts:
+        return []
+
     exposed_sourcemaps = []
-    inspected = 0
     seen_secret_keys = {(s["type"], s["evidence"]) for s in (exposed_secrets or [])}
 
-    for js_url in sorted(script_urls):
-        if inspected >= max_scripts:
-            break
-        if not is_same_domain(js_url, target_domain):
-            continue
-        inspected += 1
-
-        try:
-            resp = session.request("GET", js_url, follow_redirects=True)
-            if resp["status"] == 200:
-                for jm in JS_ENDPOINT_REGEX.findall(resp["body"]):
-                    discovered_endpoints.add(urljoin(js_url, jm))
-                if exposed_secrets is not None:
-                    for sec in scan_secrets(resp["body"], source=js_url):
-                        key = (sec["type"], sec["evidence"])
-                        if key not in seen_secret_keys:
-                            seen_secret_keys.add(key)
-                            exposed_secrets.append(sec)
-                            print_warning(f"Hardcoded secret in JS: {sec['type']} ({sec['evidence']}) @ {js_url}")
-        except Exception:
-            pass
-
-        # Check if corresponding SourceMap (.js.map) is publicly exposed
-        if js_url.split("?")[0].endswith(".js"):
-            map_url = js_url.split("?")[0] + ".map"
+    with ScanThreadPool(max_workers=min(threads, len(in_scope_scripts)), cancel_event=cancel_event) as pool:
+        futures = {pool.submit(_inspect_single_script, session, u): u for u in in_scope_scripts}
+        for fut in as_completed(futures):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            js_url = futures[fut]
             try:
-                m_resp = session.request("GET", map_url, follow_redirects=False)
-                if m_resp["status"] == 200 and '"sources"' in m_resp["body"] and '"mappings"' in m_resp["body"]:
-                    data = json.loads(m_resp["body"])
-                    sources = data.get("sources", [])
-                    exposed_sourcemaps.append({
-                        "url": map_url,
-                        "sources_count": len(sources),
-                        "sample_sources": sources[:10],
-                    })
-                    print_warning(f"Exposed SourceMap found: {map_url} ({len(sources)} source files)")
+                res = fut.result()
+            except ScanCancelled:
+                break
             except Exception:
-                pass
+                continue
+            if not res:
+                continue
+            for ep in res["endpoints"]:
+                discovered_endpoints.add(ep)
+            if detected_packages is not None:
+                detected_packages.update(res["packages"])
+            if exposed_secrets is not None:
+                for sec in res["secrets"]:
+                    key = (sec["type"], sec["evidence"])
+                    if key not in seen_secret_keys:
+                        seen_secret_keys.add(key)
+                        exposed_secrets.append(sec)
+                        print_warning(f"Hardcoded secret in JS: {sec['type']} ({sec['evidence']}) @ {js_url}")
+            if res["sourcemap"]:
+                sm = res["sourcemap"]
+                exposed_sourcemaps.append(sm)
+                print_warning(f"Exposed SourceMap found: {sm['url']} ({sm['sources_count']} source files)")
 
     return exposed_sourcemaps
-
-
-def _is_excluded(url: str, exclude: list) -> bool:
-    """True if url path/URL matches any --exclude glob (keeps crawler out of logout etc.)."""
-    if not exclude:
-        return False
-    import fnmatch
-    path = urlparse(url).path or "/"
-    for pat in exclude:
-        if fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(url, pat) or pat.strip("/*") in path:
-            return True
-    return False
 
 
 def run_web_crawler(
     target_url: str,
     max_pages: int = 30,
+    max_depth: int = 3,
     proxy: str = None,
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
     exclude: list = None,
     threads: int = 15,
     mine_params: bool = True,
+    cancel_event=None,
 ):
     """
-    Crawl internal pages starting from target_url, follow initial redirects,
-    inspect external JS files and SourceMaps, and extract endpoints, forms, and parameters.
-    Links matching any `exclude` glob (e.g. /logout, /admin/delete*) are never requested.
+    Concurrent BFS crawler starting from target_url (+ robots.txt / sitemap.xml seeds),
+    inspecting HTML, forms, external JS, SourceMaps, secrets, JS library versions,
+    CSRF form hygiene, and hidden query parameters.
     """
     target_url = normalize_url(target_url)
     target_domain = urlparse(target_url).hostname
 
-    print_info(f"Initiating Web Crawler on: {Colors.BOLD}{target_url}{Colors.RESET} (Limit: {max_pages} pages)")
-
-    queue = [target_url]
-    visited = set()
+    print_info(
+        f"Initiating Web Crawler on: {Colors.BOLD}{target_url}{Colors.RESET} "
+        f"(Limit: {max_pages} pages, depth: {max_depth}, threads: {threads})"
+    )
 
     discovered_endpoints = set()
     parameterized_endpoints = set()
     discovered_params = set()
     discovered_forms = []
     seen_form_keys = set()
+    csrf_issues = []
+    seen_csrf_actions = set()
     discovered_scripts = set()
     exposed_secrets = []
     seen_secret_keys = set()
+    detected_packages = {}
+    robots_seeds = []
 
-    with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=True) as sess:
-        while queue and len(visited) < max_pages:
-            current_url = queue.pop(0)
-            if _is_excluded(current_url, exclude):
-                continue
-            if current_url in visited:
-                continue
-            visited.add(current_url)
+    visited = set()
+    queued = set()
+    frontier = deque([(target_url, 0)])
+    queued.add(target_url)
+    lock = threading.Lock()
 
+    with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=True,
+                         cancel_event=cancel_event) as sess:
+        # Seed from robots.txt & sitemap.xml
+        robots_seeds = _seed_robots_and_sitemap(sess, target_url, target_domain, exclude)
+        for seed in robots_seeds:
+            if seed not in queued:
+                queued.add(seed)
+                frontier.append((seed, 1))
+        if robots_seeds:
+            print_info(f"Seeded {len(robots_seeds)} URL(s) from robots.txt / sitemap.xml.")
+
+        def _fetch_page(item):
+            url_item, depth = item
+            if _is_excluded(url_item, exclude):
+                return None
             try:
-                resp = sess.request("GET", current_url, follow_redirects=True)
-                final_url = resp.get("url", current_url)
-                if not is_same_domain(final_url, target_domain):
-                    continue
-                if resp["status"] >= 400:
-                    continue
-
-                body = resp["body"]
-                # Scan inline page content for hardcoded secrets.
-                for sec in scan_secrets(body, source=final_url):
-                    key = (sec["type"], sec["evidence"])
-                    if key not in seen_secret_keys:
-                        seen_secret_keys.add(key)
-                        exposed_secrets.append(sec)
-                        print_warning(f"Hardcoded secret in page: {sec['type']} ({sec['evidence']}) @ {final_url}")
-                _extract_query_params(final_url, discovered_params)
-                if urlparse(final_url).query:
-                    parameterized_endpoints.add(final_url)
-                    discovered_endpoints.add(final_url)
-
-                extractor = LinkExtractor(final_url)
-                extractor.feed(body)
-
-                for form in extractor.forms:
-                    form_key = (form["action"], form["method"], tuple(i["name"] for i in form["inputs"]))
-                    if form_key not in seen_form_keys:
-                        seen_form_keys.add(form_key)
-                        discovered_forms.append(form)
-                    discovered_endpoints.add(form["action"])
-                    for inp in form["inputs"]:
-                        discovered_params.add(inp["name"])
-
-                for jm in JS_ENDPOINT_REGEX.findall(body):
-                    full_api_route = urljoin(final_url, jm)
-                    discovered_endpoints.add(full_api_route)
-                    if urlparse(full_api_route).query:
-                        parameterized_endpoints.add(full_api_route)
-                    _extract_query_params(full_api_route, discovered_params)
-
-                for sc in extractor.scripts:
-                    discovered_scripts.add(sc)
-
-                for link in extractor.links:
-                    link_clean = link.split("#")[0]
-                    if not is_same_domain(link_clean, target_domain):
-                        continue
-                    if link_clean.lower().split("?")[0].endswith(STATIC_EXTENSIONS):
-                        continue
-                    if _is_excluded(link_clean, exclude):
-                        continue
-
-                    discovered_endpoints.add(link_clean)
-                    _extract_query_params(link_clean, discovered_params)
-                    if urlparse(link_clean).query:
-                        parameterized_endpoints.add(link_clean)
-
-                    if link_clean not in visited and link_clean not in queue:
-                        queue.append(link_clean)
-
+                resp = sess.request("GET", url_item, follow_redirects=True)
+                return (url_item, depth, resp)
+            except ScanCancelled:
+                raise
             except Exception:
-                pass
+                return None
+
+        worker_count = max(1, min(threads, 10))
+        with ScanThreadPool(max_workers=worker_count, cancel_event=cancel_event) as pool:
+            while frontier and len(visited) < max_pages:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                batch = []
+                while frontier and len(batch) < worker_count and (len(visited) + len(batch)) < max_pages:
+                    u, d = frontier.popleft()
+                    if u in visited or _is_excluded(u, exclude):
+                        continue
+                    visited.add(u)
+                    batch.append((u, d))
+                if not batch:
+                    break
+
+                futures = [pool.submit(_fetch_page, item) for item in batch]
+                for fut in as_completed(futures):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    try:
+                        result = fut.result()
+                    except ScanCancelled:
+                        break
+                    if not result:
+                        continue
+
+                    _, depth, resp = result
+                    final_url = resp.get("url", "")
+                    if not is_same_domain(final_url, target_domain) or resp["status"] >= 400:
+                        continue
+
+                    body = resp["body"]
+                    with lock:
+                        for sec in scan_secrets(body, source=final_url):
+                            key = (sec["type"], sec["evidence"])
+                            if key not in seen_secret_keys:
+                                seen_secret_keys.add(key)
+                                exposed_secrets.append(sec)
+                                print_warning(f"Hardcoded secret in page: {sec['type']} ({sec['evidence']}) @ {final_url}")
+
+                        for pkg, ver in JS_LIB_VERSION_REGEX.findall(body[:65536]):
+                            detected_packages[pkg.lower()] = ver
+
+                        _extract_query_params(final_url, discovered_params)
+                        if urlparse(final_url).query:
+                            parameterized_endpoints.add(final_url)
+                            discovered_endpoints.add(final_url)
+
+                        extractor = LinkExtractor(final_url)
+                        try:
+                            extractor.feed(body)
+                        except Exception:
+                            pass
+
+                        for form in extractor.forms:
+                            form_key = (form["action"], form["method"], tuple(i["name"] for i in form["inputs"]))
+                            if form_key not in seen_form_keys:
+                                seen_form_keys.add(form_key)
+                                discovered_forms.append(form)
+                                csrf = _audit_form_csrf(form)
+                                if csrf and csrf["action"] not in seen_csrf_actions:
+                                    seen_csrf_actions.add(csrf["action"])
+                                    csrf_issues.append(csrf)
+                            discovered_endpoints.add(form["action"])
+                            for inp in form["inputs"]:
+                                discovered_params.add(inp["name"])
+
+                        for jm in JS_ENDPOINT_REGEX.findall(body):
+                            full_api_route = urljoin(final_url, jm)
+                            discovered_endpoints.add(full_api_route)
+                            if urlparse(full_api_route).query:
+                                parameterized_endpoints.add(full_api_route)
+                            _extract_query_params(full_api_route, discovered_params)
+
+                        for sc in extractor.scripts:
+                            discovered_scripts.add(sc)
+
+                        for link in extractor.links:
+                            link_clean = link.split("#")[0]
+                            if not is_same_domain(link_clean, target_domain):
+                                continue
+                            if link_clean.lower().split("?")[0].endswith(STATIC_EXTENSIONS):
+                                continue
+                            if _is_excluded(link_clean, exclude):
+                                continue
+
+                            discovered_endpoints.add(link_clean)
+                            _extract_query_params(link_clean, discovered_params)
+                            if urlparse(link_clean).query:
+                                parameterized_endpoints.add(link_clean)
+
+                            if depth + 1 <= max_depth and link_clean not in visited and link_clean not in queued:
+                                queued.add(link_clean)
+                                frontier.append((link_clean, depth + 1))
 
         exposed_sourcemaps = _inspect_external_scripts(
-            sess, discovered_scripts, target_domain, discovered_endpoints, exposed_secrets
+            sess,
+            discovered_scripts,
+            target_domain,
+            discovered_endpoints,
+            exposed_secrets=exposed_secrets,
+            detected_packages=detected_packages,
+            threads=threads,
+            cancel_event=cancel_event,
         )
 
     print_success(f"Crawling complete: Inspected {len(visited)} pages & {len(discovered_scripts)} JS references.")
@@ -269,14 +438,32 @@ def run_web_crawler(
         print("\n")
         print_table(["Sample Discovered Endpoints / Routes"], table_rows)
 
-    # Parameter mining: discover hidden params and merge them for DAST.
-    mined = {"discovered": [], "parameters": []}
-    if mine_params:
+    # Parameter mining on target_url plus up to 2 discovered non-parameterized internal endpoints
+    mined_discovered = []
+    if mine_params and not (cancel_event is not None and cancel_event.is_set()):
+        mine_targets = [target_url]
+        for ep in sorted(discovered_endpoints):
+            if len(mine_targets) >= 3:
+                break
+            p_ep = urlparse(ep)
+            if p_ep.query or p_ep.path in ("", "/"):
+                continue
+            if is_same_domain(ep, target_domain) and not _is_excluded(ep, exclude) and ep not in mine_targets:
+                mine_targets.append(ep)
         try:
-            with managed_session(session, timeout=timeout, proxy_url=proxy) as msess:
-                mined = mine_parameters(target_url, session=msess, timeout=timeout, threads=threads)
-            for p in mined.get("parameters", []):
-                discovered_params.add(p)
+            with managed_session(session, timeout=timeout, proxy_url=proxy, cancel_event=cancel_event) as msess:
+                for m_url in mine_targets:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    m_res = mine_parameters(m_url, session=msess, timeout=timeout, threads=threads,
+                                            cancel_event=cancel_event)
+                    for item in m_res.get("discovered", []):
+                        mined_discovered.append(item)
+                        discovered_params.add(item["param"])
+                        sep = "&" if urlparse(m_url).query else "?"
+                        parameterized_endpoints.add(f"{m_url}{sep}{item['param']}=1")
+        except ScanCancelled:
+            pass
         except Exception as e:
             print_warning(f"Parameter mining skipped: {e}")
 
@@ -285,13 +472,16 @@ def run_web_crawler(
 
     return {
         "pages_visited": len(visited),
+        "robots_sitemap_seeds": len(robots_seeds),
         "total_endpoints": len(discovered_endpoints),
         "endpoints": sorted(discovered_endpoints),
         "parameterized_endpoints": sorted(parameterized_endpoints),
         "parameters": sorted(discovered_params),
         "forms": discovered_forms,
+        "csrf_issues": csrf_issues,
         "scripts": sorted(discovered_scripts),
+        "detected_packages": detected_packages,
         "exposed_sourcemaps": exposed_sourcemaps,
         "exposed_secrets": exposed_secrets,
-        "mined_parameters": mined.get("discovered", []),
+        "mined_parameters": mined_discovered,
     }

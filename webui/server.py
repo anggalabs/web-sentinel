@@ -1,23 +1,20 @@
 """
-Web-Sentinel Web Dashboard (pure Python standard library).
+Web-Sentinel Web Dashboard v2 (Pure Python Standard Library).
 
-Serves an interactive single-page dashboard on localhost and exposes a small
-JSON API that drives the exact same scan pipeline used by the CLI (sentinel.py).
-
-Launch:
-    python sentinel.py --web                 # http://127.0.0.1:8765
-    python sentinel.py --web --port 9000 --no-browser
-    python -m webui.server
-
-Security notes:
-  * Binds to 127.0.0.1 by default. The Host header is validated to block DNS rebinding.
-  * State-changing requests must be JSON and same-origin (blocks CSRF from other sites).
-  * Scan output is attacker-controlled data: the frontend renders everything as text.
+Upgrades in v4.0:
+- Concurrent multi-scan worker pool with thread-scoped StdoutRouter (no interleaved logs)
+- Cooperative mid-module scan cancellation via ScanContext.cancel_event
+- Real-time Server-Sent Events (SSE) endpoint (/api/jobs/<id>/stream) + polling fallback
+- SQLite persistence (scan history, risk trends, finding triage, monitoring schedules)
+- Background ScheduleRunner for continuous diff-alert monitoring
+- Custom template validator & saver (/api/templates/validate, POST /api/templates)
+- Optional Bearer / query token authentication (--auth-token / WEBSENTINEL_UI_TOKEN)
 """
 
 import os
 import re
 import sys
+import hmac
 import json
 import time
 import uuid
@@ -33,17 +30,22 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from core.config import DEFAULT_TIMEOUT, DEFAULT_THREADS, DEFAULT_DELAY  # noqa: E402
+from core.config import DEFAULT_TIMEOUT, DEFAULT_THREADS, DEFAULT_DELAY, VERSION  # noqa: E402
+from core.concurrency import ScanCancelled, set_thread_sink, get_thread_sink  # noqa: E402
 from core.http_client import parse_cli_headers  # noqa: E402
 from core.reporter import Reporter  # noqa: E402
+from core.storage import SentinelStore, compute_risk_score  # noqa: E402
+from core.monitor import ScheduleRunner, evaluate_and_alert_diff  # noqa: E402
 from core.ui import print_info, print_success, print_warning, Colors  # noqa: E402
+from modules.templates_scanner import validate_template, load_templates  # noqa: E402
 
-UI_VERSION = "1.0.0"
+UI_VERSION = VERSION
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 TEMPLATES_DIR = os.path.join(ROOT_DIR, "templates")
 
 SAFE_REPORT_NAME = re.compile(r"^[A-Za-z0-9._\-]+\.(json|md|html|sarif)$")
 SAFE_STATIC_NAME = re.compile(r"^[A-Za-z0-9._\-]+\.(html|css|js|svg)$")
+SAFE_TEMPLATE_ID = re.compile(r"^[A-Za-z0-9_\-]{2,64}$")
 TARGET_REGEX = re.compile(r"^(https?://)?[A-Za-z0-9.\-_\[\]:]+(/\S*)?$")
 
 STATIC_TYPES = {
@@ -63,41 +65,45 @@ APP_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
-# Generated reports embed scanned data: sandbox them (no scripts, opaque origin).
 REPORT_CSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'"
 
-# Module catalogue shown in the UI. `key` must match Reporter.add_result() names in sentinel.py.
 MODULES = [
     {"id": "1", "key": "Subdomain Enumeration", "name": "Subdomain Enumeration", "short": "Subdomain",
-     "kind": "passive", "desc": "Certificate Transparency (crt.sh) + resolusi DNS yang aman dari wildcard."},
+     "kind": "passive", "desc": "OSINT (crt.sh, Wayback, OTX, HackerTarget, RapidDNS) + DNS wildcard-safe."},
     {"id": "2", "key": "Port Scanner", "name": "Port & Service Scanner", "short": "Ports",
      "kind": "active", "desc": "Probe banner-first pada port web & infrastruktur populer."},
     {"id": "3", "key": "Security Headers & Tech", "name": "Security Headers & Tech Stack", "short": "Headers",
-     "kind": "passive", "desc": "Audit security headers, WAF, cookie flags & versi teknologi."},
-    {"id": "4", "key": "Web Crawler", "name": "Web Spider & Crawler", "short": "Crawler",
-     "kind": "active", "desc": "Link, form, JS eksternal, endpoint API tersembunyi & SourceMap."},
+     "kind": "passive", "desc": "Audit kualitas security headers, WAF, cookie flags & versi teknologi."},
+    {"id": "4", "key": "Web Crawler", "name": "Spider, Secrets & API Discovery", "short": "Crawler",
+     "kind": "active", "desc": "Crawler paralel, robots/sitemap, secret JS, CSRF, OpenAPI & param mining."},
     {"id": "5", "key": "Directory Fuzzer", "name": "Sensitive Files & Dir Fuzzer", "short": "Fuzzer",
      "kind": "active", "desc": "File sensitif & direktori dengan kalibrasi soft-404."},
     {"id": "6", "key": "Misconfiguration Audit", "name": "Misconfiguration Audit", "short": "Misconfig",
      "kind": "active", "desc": "CORS, clickjacking & HTTP methods berisiko (OPTIONS/TRACE)."},
-    {"id": "7", "key": "Template Vulnerability Audit", "name": "Critical/High Template Scanner", "short": "Templates",
-     "kind": "active", "desc": "Rule JSON: .env, .git, actuator, GraphQL, Firebase, dll."},
+    {"id": "7", "key": "Template Vulnerability Audit", "name": "Template Scanner v2 (35 Rules)", "short": "Templates",
+     "kind": "active", "desc": "Engine v2: multi-step, extractor, tags, size/duration matcher & custom rules."},
     {"id": "8", "key": "Threat Intelligence & CVE Hunter", "name": "Threat Intel & CVE Hunter", "short": "Threat Intel",
-     "kind": "passive", "desc": "Shodan InternetDB + OSV.dev (severity dari skor CVSS asli).", "depends": ["3"]},
+     "kind": "passive", "desc": "Shodan InternetDB + OSV.dev (JS library & server banner CVSS).", "depends": ["3"]},
     {"id": "9", "key": "DAST Injection Audit", "name": "Active DAST Injection", "short": "DAST",
-     "kind": "intrusive", "desc": "SQLi (error/boolean/time), XSS, LFI, open redirect, SSTI & command injection.",
+     "kind": "intrusive", "desc": "SQLi, XSS, LFI, redirect, SSTI & cmd injection (GET/POST/JSON API).",
      "depends": ["4"]},
+    {"id": "10", "key": "TLS/SSL Audit", "name": "TLS/SSL & Certificate Audit", "short": "TLS/SSL",
+     "kind": "passive", "desc": "Audit sertifikat, masa berlaku, SAN subdomain, protokol & cipher TLS."},
+    {"id": "11", "key": "DNS & Email Security", "name": "DNS & Email Hygiene", "short": "DNS/Email",
+     "kind": "passive", "desc": "Audit SPF, DMARC, CAA, redundansi NS & deteksi dangling CNAME."},
 ]
 MODULE_IDS = [m["id"] for m in MODULES]
 MODULE_BY_ID = {m["id"]: m for m in MODULES}
 
 PRESETS = [
-    {"id": "recon", "name": "Recon Pasif", "modules": ["1", "3", "8"],
-     "desc": "Pengintaian minim-noise: subdomain, headers & intel CVE."},
-    {"id": "web", "name": "Audit Web", "modules": ["3", "4", "5", "6", "7"],
-     "desc": "Audit aplikasi web tanpa injeksi payload aktif."},
+    {"id": "recon", "name": "Recon Pasif", "modules": ["1", "3", "8", "10", "11"],
+     "desc": "Pengintaian minim-noise: subdomain, headers, CVE, TLS & DNS hygiene."},
+    {"id": "web", "name": "Audit Web", "modules": ["3", "4", "5", "6", "7", "10"],
+     "desc": "Audit aplikasi web lengkap tanpa injeksi payload aktif."},
+    {"id": "api", "name": "API & DAST", "modules": ["3", "4", "7", "9"],
+     "desc": "Fokus crawling, skema OpenAPI/JSON, template & pengujian DAST."},
     {"id": "full", "name": "Full Pipeline", "modules": list(MODULE_IDS),
-     "desc": "Seluruh modul 1-9 dengan korelasi hasil antar modul."},
+     "desc": "Seluruh modul 1-11 dengan korelasi hasil antar modul."},
 ]
 
 REPORT_FORMATS = ("all", "json", "html", "md", "sarif", "none")
@@ -105,15 +111,14 @@ FINAL_STATES = ("done", "cancelled", "error")
 
 
 # ---------------------------------------------------------------------------
-# Stdout capture: route module prints into the running job's live console.
+# Thread-scoped Stdout capture (enables concurrent scans cleanly)
 # ---------------------------------------------------------------------------
 class StdoutRouter:
-    """Tee for sys.stdout. Scan modules print from many worker threads, so the
-    active sink is global (only one scan runs at a time)."""
+    """Tee for sys.stdout that routes prints per thread via core.concurrency thread sinks."""
 
     def __init__(self, original):
         self.original = original
-        self.sink = None
+        self.sink = None  # optional fallback sink
 
     def write(self, text):
         if not isinstance(text, str):
@@ -122,7 +127,7 @@ class StdoutRouter:
             self.original.write(text)
         except Exception:
             pass
-        sink = self.sink
+        sink = get_thread_sink() or self.sink
         if sink is not None:
             sink.append_log(text)
         return len(text)
@@ -145,7 +150,6 @@ def install_stdout_router() -> StdoutRouter:
         return sys.stdout
     original = sys.stdout
     try:
-        # Windows consoles (cp1252) choke on box-drawing chars used by core.ui.
         original.reconfigure(errors="replace")
     except Exception:
         pass
@@ -155,16 +159,18 @@ def install_stdout_router() -> StdoutRouter:
 
 
 # ---------------------------------------------------------------------------
-# Scan jobs
+# Scan jobs & concurrent JobManager
 # ---------------------------------------------------------------------------
 class ScanJob:
     MAX_LOG_LINES = 5000
 
-    def __init__(self, target: str, modules: list, options: dict):
+    def __init__(self, target: str, modules: list, options: dict, schedule_id: str = None, notify_channels: list = None):
         self.id = uuid.uuid4().hex[:12]
         self.target = target
         self.modules = modules
         self.options = options
+        self.schedule_id = schedule_id
+        self.notify_channels = list(notify_channels or [])
         self.domain = None
         self.url = None
         self.status = "queued"
@@ -173,6 +179,7 @@ class ScanJob:
         self.failed = {}
         self.error = None
         self.saved_files = []
+        self.telemetry = {}
         self.created = time.time()
         self.started = None
         self.finished = None
@@ -180,13 +187,16 @@ class ScanJob:
         self.results_version = 0
         self.results = {"modules": {}, "findings": [], "counts": _empty_counts()}
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)  # wakes SSE listeners immediately
         self._lines = []
         self._partial = ""
         self._dropped = 0
 
-    # -- console ---------------------------------------------------------
+    def _notify(self):
+        self._cond.notify_all()
+
     def append_log(self, text: str):
-        with self._lock:
+        with self._cond:
             data = (self._partial + text).replace("\r\n", "\n").replace("\r", "\n")
             parts = data.split("\n")
             self._partial = parts.pop()
@@ -195,12 +205,15 @@ class ScanJob:
             if overflow > 0:
                 del self._lines[:overflow]
                 self._dropped += overflow
+            if parts:
+                self._notify()
 
     def flush_log(self):
-        with self._lock:
+        with self._cond:
             if self._partial:
                 self._lines.append(self._partial)
                 self._partial = ""
+            self._notify()
 
     def log_since(self, since: int):
         with self._lock:
@@ -208,19 +221,32 @@ class ScanJob:
             lines = self._lines[start:]
             return lines, self._dropped + len(self._lines), self._dropped
 
-    # -- results ---------------------------------------------------------
-    def snapshot_results(self, reporter: Reporter):
+    def wait_update(self, since: int, rv: int, last_state_key: tuple, timeout: float = 2.0):
+        """Block until new log lines, results, or status change occur (used by SSE)."""
+        with self._cond:
+            def _changed():
+                nxt = self._dropped + len(self._lines)
+                st = (self.status, self.current, len(self.completed), self.cancel_event.is_set())
+                return nxt > since or self.results_version != rv or st != last_state_key or self.status in FINAL_STATES
+
+            if not _changed():
+                self._cond.wait(timeout=timeout)
+
+    def snapshot_results(self, reporter: Reporter, telemetry: dict = None):
         modules = json.loads(json.dumps(reporter.report_data.get("modules", {}), default=str))
         findings = reporter.extract_security_findings()
         counts = reporter.summarize_severities(findings)
-        with self._lock:
+        with self._cond:
             self.results = {"modules": modules, "findings": findings, "counts": counts}
+            if telemetry is not None:
+                self.telemetry = dict(telemetry)
             self.results_version += 1
+            self._notify()
 
-    # -- serialisation ---------------------------------------------------
     def summary(self) -> dict:
         with self._lock:
             counts = dict(self.results["counts"])
+            tel = dict(self.telemetry)
         return {
             "id": self.id,
             "target": self.target,
@@ -236,6 +262,8 @@ class ScanJob:
             "started": self.started,
             "finished": self.finished,
             "counts": counts,
+            "risk_score": compute_risk_score(counts),
+            "telemetry": tel,
             "saved_files": [os.path.basename(p) for p in self.saved_files],
             "cancel_requested": self.cancel_event.is_set(),
             "options": {
@@ -248,6 +276,8 @@ class ScanJob:
                 "exclude": list(self.options.get("exclude") or []),
                 "blind": not self.options.get("no_blind"),
                 "max_sub_scan": self.options.get("max_sub_scan", 5),
+                "tags": list(self.options.get("tags") or []),
+                "severity": list(self.options.get("severity") or []),
                 "auth_headers": len(self.options.get("headers") or []) + (1 if self.options.get("cookie") else 0),
             },
         }
@@ -268,23 +298,35 @@ def _empty_counts() -> dict:
 
 
 class JobManager:
-    """Runs scans one at a time (module output capture is process-wide)."""
+    """Runs multiple scan jobs concurrently using thread-scoped stdout routing."""
 
-    MAX_JOBS = 50
+    MAX_JOBS = 100
 
-    def __init__(self, output_dir: str, router: StdoutRouter):
+    def __init__(
+        self,
+        output_dir: str,
+        router: StdoutRouter,
+        store: SentinelStore = None,
+        custom_templates_dir: str = None,
+        max_concurrent: int = 2,
+    ):
         self.output_dir = output_dir
         self.router = router
+        self.store = store
+        self.custom_templates_dir = custom_templates_dir
+        self.max_concurrent = max(1, int(max_concurrent or 2))
         self.jobs = OrderedDict()
         self._queue = queue.Queue()
         self._lock = threading.Lock()
-        self._worker = threading.Thread(target=self._work, name="ws-scan-worker", daemon=True)
-        self._worker.start()
+        self._workers = []
+        for idx in range(self.max_concurrent):
+            t = threading.Thread(target=self._work, name=f"ws-scan-worker-{idx + 1}", daemon=True)
+            t.start()
+            self._workers.append(t)
 
     def submit(self, job: ScanJob) -> ScanJob:
         with self._lock:
             self.jobs[job.id] = job
-            # Forget the oldest finished jobs to keep memory bounded.
             while len(self.jobs) > self.MAX_JOBS:
                 oldest = next((j for j in self.jobs.values() if j.status in FINAL_STATES), None)
                 if oldest is None:
@@ -307,13 +349,18 @@ class JobManager:
         if job.status == "queued":
             job.status = "cancelled"
             job.finished = time.time()
+        with job._cond:
+            job._notify()
 
     def status(self) -> dict:
         with self._lock:
             jobs = list(self.jobs.values())
-        running = next((j for j in jobs if j.status == "running"), None)
+        running_list = [j.summary() for j in jobs if j.status == "running"]
         return {
-            "running": running.summary() if running else None,
+            "running": running_list[0] if running_list else None,
+            "running_jobs": running_list,
+            "running_count": len(running_list),
+            "max_concurrent": self.max_concurrent,
             "queued": sum(1 for j in jobs if j.status == "queued"),
             "total": len(jobs),
         }
@@ -323,28 +370,39 @@ class JobManager:
             job = self._queue.get()
             try:
                 if job.cancel_event.is_set():
+                    if job.status != "cancelled":
+                        job.status = "cancelled"
+                        job.finished = time.time()
+                    with job._cond:
+                        job._notify()
                     continue
                 self._run(job)
             except Exception:  # pragma: no cover - defensive
                 job.status = "error"
                 job.error = traceback.format_exc(limit=3)
                 job.finished = time.time()
+                with job._cond:
+                    job._notify()
 
     def _run(self, job: ScanJob):
-        import sentinel  # reuse the CLI pipeline (execute_module / ScanContext / export_reports)
+        import sentinel
 
         job.status = "running"
         job.started = time.time()
-        self.router.sink = job
+        with job._cond:
+            job._notify()
+
+        set_thread_sink(job)
         ctx = None
         try:
             opts = job.options
             domain, url = sentinel.clean_target(job.target)
             job.domain, job.url = domain, url
+            triage_map = self.store.get_triage_map() if self.store else {}
             ctx = sentinel.ScanContext(
                 domain=domain,
                 url=url,
-                reporter=Reporter(target=domain),
+                reporter=Reporter(target=domain, triage_map=triage_map),
                 proxy=opts.get("proxy"),
                 wordlist=opts.get("wordlist"),
                 default_headers=parse_cli_headers(opts.get("headers") or [], opts.get("cookie")),
@@ -356,6 +414,10 @@ class JobManager:
                 exclude=list(opts.get("exclude") or []),
                 enable_blind=not opts.get("no_blind"),
                 max_sub_scan=opts.get("max_sub_scan", 5),
+                templates_dir=self.custom_templates_dir,
+                template_tags=list(opts.get("tags") or []),
+                template_severities=list(opts.get("severity") or []),
+                cancel_event=job.cancel_event,
             )
             print_info(f"Web-Sentinel UI: scan dimulai untuk {Colors.BOLD}{url}{Colors.RESET} "
                        f"(modul {', '.join(job.modules)})")
@@ -365,23 +427,31 @@ class JobManager:
                     print_warning("Scan dihentikan oleh pengguna.")
                     break
                 job.current = mid
+                with job._cond:
+                    job._notify()
                 try:
                     sentinel.execute_module(mid, ctx, show_header=True)
+                except ScanCancelled:
+                    print_warning(f"Modul {mid} dihentikan oleh pengguna.")
+                    break
                 except Exception as exc:
                     job.failed[mid] = f"{type(exc).__name__}: {exc}"
                     print_warning(f"Modul {mid} gagal: {type(exc).__name__}: {exc}")
                     print(traceback.format_exc(limit=4))
                 job.completed.append(mid)
-                job.snapshot_results(ctx.reporter)
+                job.snapshot_results(ctx.reporter, ctx.telemetry.snapshot())
 
-            # Deep-scan live subdomains if module 1 ran and found any.
             if not job.cancel_event.is_set() and "1" in job.completed and ctx.discovered_subdomains:
                 job.current = "subscan"
+                with job._cond:
+                    job._notify()
                 try:
                     sentinel.deep_scan_subdomains(ctx)
+                except ScanCancelled:
+                    print_warning("Subdomain deep scan dihentikan.")
                 except Exception as exc:
                     print_warning(f"Subdomain deep scan gagal: {type(exc).__name__}: {exc}")
-                job.snapshot_results(ctx.reporter)
+                job.snapshot_results(ctx.reporter, ctx.telemetry.snapshot())
 
             job.current = None
             if opts["format"] != "none" and ctx.reporter.report_data["modules"]:
@@ -399,9 +469,44 @@ class JobManager:
             job.current = None
             job.finished = time.time()
             if ctx is not None:
-                job.snapshot_results(ctx.reporter)
+                tel = ctx.telemetry.snapshot()
+                job.snapshot_results(ctx.reporter, tel)
+                if self.store is not None:
+                    try:
+                        findings = job.results.get("findings", [])
+                        counts = job.results.get("counts", _empty_counts())
+                        self.store.save_scan(
+                            scan_id=job.id,
+                            target=job.target,
+                            domain=job.domain or job.target,
+                            url=job.url or job.target,
+                            status=job.status,
+                            modules=job.modules,
+                            options=job.summary().get("options", {}),
+                            counts=counts,
+                            findings=findings,
+                            telemetry=tel,
+                            saved_files=[os.path.basename(p) for p in job.saved_files],
+                            error=job.error,
+                            created_at=job.created,
+                            started_at=job.started,
+                            finished_at=job.finished,
+                        )
+                        if job.schedule_id and job.status == "done":
+                            delta = evaluate_and_alert_diff(
+                                self.store,
+                                job.domain or job.target,
+                                job.id,
+                                findings,
+                                notify_channels=job.notify_channels,
+                                report_links=[os.path.abspath(p) for p in job.saved_files],
+                                proxy=job.options.get("proxy"),
+                            )
+                            self.store.update_schedule_run(job.schedule_id, job.id, diff_summary=delta.get("summary"))
+                    except Exception as exc:
+                        print_warning(f"Gagal menyimpan riwayat SQLite: {exc}")
             job.flush_log()
-            self.router.sink = None
+            set_thread_sink(None)
 
 
 def parse_scan_request(payload: dict):
@@ -422,7 +527,7 @@ def parse_scan_request(payload: dict):
     unknown = wanted - set(MODULE_IDS)
     if unknown:
         raise ValueError(f"Modul tidak dikenal: {', '.join(sorted(unknown))}")
-    modules = [m for m in MODULE_IDS if m in wanted]  # pipeline order matters for correlation
+    modules = [m for m in MODULE_IDS if m in wanted]
     if not modules:
         raise ValueError("Pilih minimal satu modul.")
 
@@ -475,11 +580,15 @@ def parse_scan_request(payload: dict):
     exclude_raw = payload.get("exclude") or []
     if isinstance(exclude_raw, str):
         exclude_raw = exclude_raw.splitlines()
-    exclude = []
-    for pat in exclude_raw:
-        pat = str(pat).strip()
-        if pat and "\n" not in pat and "\r" not in pat:
-            exclude.append(pat)
+    exclude = [str(p).strip() for p in exclude_raw if str(p).strip() and "\n" not in str(p) and "\r" not in str(p)]
+
+    def _csv_list(val):
+        if isinstance(val, list):
+            return [str(x).strip() for x in val if str(x).strip()]
+        return [x.strip() for x in str(val or "").split(",") if x.strip()]
+
+    tags = _csv_list(payload.get("tags"))
+    severity = _csv_list(payload.get("severity"))
 
     no_blind = bool(payload.get("no_blind"))
     try:
@@ -503,6 +612,8 @@ def parse_scan_request(payload: dict):
         "exclude": exclude,
         "no_blind": no_blind,
         "max_sub_scan": max_sub_scan,
+        "tags": tags,
+        "severity": severity,
     }
     return target, modules, options
 
@@ -513,8 +624,9 @@ def parse_scan_request(payload: dict):
 class ReportStore:
     MAX_JSON_BYTES = 25 * 1024 * 1024
 
-    def __init__(self, output_dir: str):
+    def __init__(self, output_dir: str, store: SentinelStore = None):
         self.output_dir = output_dir
+        self.store = store
         self._cache = {}
 
     def safe_path(self, name: str):
@@ -560,6 +672,7 @@ class ReportStore:
                 "target": None,
                 "scan_time": None,
                 "counts": None,
+                "risk_score": None,
                 "modules": [],
             }
             json_name = entry["files"].get("json")
@@ -569,29 +682,31 @@ class ReportStore:
                     item["target"] = data.get("target")
                     item["scan_time"] = data.get("scan_time")
                     item["modules"] = list((data.get("modules") or {}).keys())
-                    item["counts"] = (data.get("summary") or {}).get("severity_counts")
+                    summary = data.get("summary") or {}
+                    item["counts"] = summary.get("severity_counts")
+                    item["risk_score"] = summary.get("risk_score", compute_risk_score(item["counts"]))
                 except Exception:
                     item["broken"] = True
             items.append(item)
         items.sort(key=lambda x: x["mtime"], reverse=True)
         return items
 
-    def _findings_for(self, name: str):
-        """Return (data, findings) for a .json report, or (None, None)."""
+    def _findings_for(self, name: str, include_suppressed: bool = True):
         path = self.safe_path(name)
         if not path or not name.endswith(".json"):
             return None, None
         data = self._load(path)
-        reporter = Reporter(target=data.get("target", "-"))
+        triage_map = self.store.get_triage_map() if self.store else {}
+        reporter = Reporter(target=data.get("target", "-"), triage_map=triage_map)
         reporter.report_data = {
             "target": data.get("target"),
             "scan_time": data.get("scan_time"),
             "modules": data.get("modules") or {},
         }
-        return data, reporter.extract_security_findings()
+        return data, reporter.extract_security_findings(include_suppressed=include_suppressed)
 
     def detail(self, name: str):
-        data, findings = self._findings_for(name)
+        data, findings = self._findings_for(name, include_suppressed=True)
         if data is None:
             return None
         reporter = Reporter(target=data.get("target", "-"))
@@ -600,26 +715,27 @@ class ReportStore:
         for ext in ("json", "md", "html", "sarif"):
             if self.safe_path(f"{base}.{ext}"):
                 files[ext] = f"{base}.{ext}"
+        counts = reporter.summarize_severities(findings)
         return {
             "name": name,
             "target": data.get("target"),
             "scan_time": data.get("scan_time"),
+            "telemetry": data.get("telemetry") or {},
+            "risk_score": compute_risk_score(counts),
             "files": files,
             "results": {
                 "modules": data.get("modules") or {},
                 "findings": findings,
-                "counts": reporter.summarize_severities(findings),
+                "counts": counts,
             },
         }
 
     def diff(self, name: str, other: str):
-        """Compare two .json reports and return their findings delta."""
         from core.diff import diff_findings
-        base_data, base_findings = self._findings_for(name)
-        other_data, other_findings = self._findings_for(other)
+        base_data, base_findings = self._findings_for(name, include_suppressed=False)
+        other_data, other_findings = self._findings_for(other, include_suppressed=False)
         if base_data is None or other_data is None:
             return None
-        # `name` is the newer/current report, `other` is the baseline being compared against.
         delta = diff_findings(other_findings, base_findings)
         return {
             "current": {"name": name, "target": base_data.get("target"), "scan_time": base_data.get("scan_time")},
@@ -628,21 +744,27 @@ class ReportStore:
         }
 
 
-def load_template_catalog() -> list:
+def load_template_catalog(custom_dir: str = None) -> list:
     order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
     items = []
-    if not os.path.isdir(TEMPLATES_DIR):
-        return items
-    for fname in sorted(os.listdir(TEMPLATES_DIR)):
-        if not fname.endswith(".json"):
+    dirs = [(TEMPLATES_DIR, False)]
+    if custom_dir and os.path.isdir(custom_dir):
+        dirs.append((custom_dir, True))
+
+    for dpath, is_custom in dirs:
+        if not os.path.isdir(dpath):
             continue
-        try:
-            with open(os.path.join(TEMPLATES_DIR, fname), "r", encoding="utf-8") as fh:
-                tmpl = json.load(fh)
-        except Exception:
-            continue
-        tmpl["file"] = fname
-        items.append(tmpl)
+        for fname in sorted(os.listdir(dpath)):
+            if not fname.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(dpath, fname), "r", encoding="utf-8") as fh:
+                    tmpl = json.load(fh)
+            except Exception:
+                continue
+            tmpl["file"] = fname
+            tmpl["custom"] = is_custom
+            items.append(tmpl)
     items.sort(key=lambda t: (order.get(str(t.get("severity", "")).upper(), 5), str(t.get("name", ""))))
     return items
 
@@ -654,10 +776,23 @@ class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, address, manager: JobManager, reports: ReportStore):
+    def __init__(
+        self,
+        address,
+        manager: JobManager,
+        reports: ReportStore,
+        store: SentinelStore,
+        custom_templates_dir: str,
+        auth_token: str = None,
+        scheduler: ScheduleRunner = None,
+    ):
         super().__init__(address, DashboardHandler)
         self.manager = manager
         self.reports = reports
+        self.store = store
+        self.custom_templates_dir = custom_templates_dir
+        self.auth_token = auth_token or None
+        self.scheduler = scheduler
         host, port = self.server_address[0], self.server_address[1]
         self.lan_mode = address[0] in ("0.0.0.0", "::", "")
         self.allowed_hosts = {
@@ -665,16 +800,20 @@ class DashboardServer(ThreadingHTTPServer):
         }
         self.public_url = f"http://{'127.0.0.1' if self.lan_mode else address[0]}:{port}/"
 
+    def server_close(self):
+        if self.scheduler:
+            self.scheduler.stop()
+        super().server_close()
+
 
 class DashboardHandler(BaseHTTPRequestHandler):
     server_version = "WebSentinelUI/" + UI_VERSION
     sys_version = ""
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, fmt, *args):  # keep the terminal for scan output
+    def log_message(self, fmt, *args):
         return
 
-    # -- helpers -----------------------------------------------------------
     def _base_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -704,12 +843,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return True
         return (self.headers.get("Host") or "").lower() in self.server.allowed_hosts
 
-    def _same_origin(self) -> bool:
+    def _auth_ok(self, qs: dict = None) -> bool:
+        expected = self.server.auth_token
+        if not expected:
+            return True
+        auth_hdr = self.headers.get("Authorization") or ""
+        candidate = ""
+        if auth_hdr.lower().startswith("bearer "):
+            candidate = auth_hdr[7:].strip()
+        elif self.headers.get("X-API-Token"):
+            candidate = self.headers.get("X-API-Token").strip()
+        elif qs and qs.get("token"):
+            candidate = str(qs["token"][0]).strip()
+        if not candidate:
+            return False
+        return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+    def _same_origin(self, require_json: bool = True) -> bool:
         origin = self.headers.get("Origin")
         if origin and origin.lower() != f"http://{(self.headers.get('Host') or '').lower()}":
             return False
-        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        return ctype == "application/json"
+        if require_json:
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            return ctype == "application/json"
+        return True
 
     def _read_json(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -720,6 +877,39 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return json.loads(raw.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ValueError("Body bukan JSON yang valid.")
+
+    def _stream_job_sse(self, job: ScanJob, since: int = 0):
+        """Stream live console lines, status transitions, and result snapshots via SSE."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self._base_headers()
+        self.end_headers()
+        self.close_connection = True
+
+        rv = -1
+        last_state = None
+        try:
+            while True:
+                payload = job.detail(since=since, results_version=rv)
+                since = payload["log"]["next"]
+                rv = payload["results_version"]
+                cur_state = (payload["status"], payload["current"], len(payload["completed"]), payload["cancel_requested"])
+                data_str = json.dumps(payload, default=str)
+                chunk = f"event: update\ndata: {data_str}\n\n".encode("utf-8")
+                self.wfile.write(chunk)
+                self.wfile.flush()
+
+                if payload["status"] in FINAL_STATES:
+                    self.wfile.write(b"event: done\ndata: {}\n\n")
+                    self.wfile.flush()
+                    break
+
+                last_state = cur_state
+                job.wait_update(since, rv, last_state, timeout=2.0)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
 
     # -- routing -----------------------------------------------------------
     def do_HEAD(self):
@@ -736,21 +926,36 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._static("index.html")
             if path.startswith("/static/"):
                 return self._static(unquote(path[len("/static/"):]))
+
+            if not self._auth_ok(qs):
+                return self._error(401, "Autentikasi diperlukan (setel Bearer token).")
+
             if path == "/api/meta":
                 return self._json(200, {
                     "version": UI_VERSION,
+                    "auth_required": bool(self.server.auth_token),
                     "modules": MODULES,
                     "presets": PRESETS,
                     "formats": list(REPORT_FORMATS),
-                    "defaults": {"threads": DEFAULT_THREADS, "timeout": DEFAULT_TIMEOUT,
-                                 "delay": DEFAULT_DELAY, "format": "all", "max_sub_scan": 5,
-                                 "blind": True},
+                    "defaults": {
+                        "threads": DEFAULT_THREADS, "timeout": DEFAULT_TIMEOUT,
+                        "delay": DEFAULT_DELAY, "format": "all", "max_sub_scan": 5, "blind": True,
+                    },
                     "reports_dir": self.server.reports.output_dir,
                 })
             if path == "/api/status":
                 return self._json(200, self.server.manager.status())
             if path == "/api/jobs":
                 return self._json(200, {"jobs": self.server.manager.list()})
+
+            m = re.match(r"^/api/jobs/([a-f0-9]{12})/stream$", path)
+            if m:
+                job = self.server.manager.get(m.group(1))
+                if not job:
+                    return self._error(404, "Scan tidak ditemukan.")
+                since = _int(qs.get("since", ["0"])[0], 0)
+                return self._stream_job_sse(job, since=since)
+
             m = re.match(r"^/api/jobs/([a-f0-9]{12})$", path)
             if m:
                 job = self.server.manager.get(m.group(1))
@@ -759,9 +964,28 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 since = _int(qs.get("since", ["0"])[0], 0)
                 rv = _int(qs.get("rv", ["-1"])[0], -1)
                 return self._json(200, job.detail(since=since, results_version=rv))
+
+            if path == "/api/history":
+                domain = qs.get("domain", [None])[0]
+                limit = min(200, max(1, _int(qs.get("limit", ["50"])[0], 50)))
+                return self._json(200, {"scans": self.server.store.list_scans(limit=limit, domain=domain)})
+
+            if path == "/api/trends":
+                domain = qs.get("domain", [None])[0]
+                limit = min(100, max(1, _int(qs.get("limit", ["30"])[0], 30)))
+                return self._json(200, {"points": self.server.store.get_trends(domain=domain, limit=limit)})
+
+            if path == "/api/triage":
+                return self._json(200, {"triage": self.server.store.get_triage_map()})
+
+            if path == "/api/schedules":
+                return self._json(200, {"schedules": self.server.store.list_schedules()})
+
             if path == "/api/reports":
-                return self._json(200, {"reports": self.server.reports.list(),
-                                        "dir": self.server.reports.output_dir})
+                return self._json(200, {
+                    "reports": self.server.reports.list(),
+                    "dir": self.server.reports.output_dir,
+                })
             m = re.match(r"^/api/reports/([^/]+)/diff$", path)
             if m:
                 other = qs.get("other", [""])[0]
@@ -781,7 +1005,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if m:
                 return self._report_file(unquote(m.group(1)), download="dl" in qs)
             if path == "/api/templates":
-                return self._json(200, {"templates": load_template_catalog()})
+                return self._json(200, {"templates": load_template_catalog(self.server.custom_templates_dir)})
             return self._error(404, "Tidak ditemukan.")
         except BrokenPipeError:
             return
@@ -791,15 +1015,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._host_ok():
             return self._error(421, "Host tidak diizinkan.")
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        if not self._auth_ok(qs):
+            return self._error(401, "Autentikasi diperlukan.")
         if not self._same_origin():
             return self._error(403, "Request ditolak (cross-origin atau bukan JSON).")
-        path = urlparse(self.path).path
+        path = parsed.path
         try:
             if path == "/api/jobs":
                 payload = self._read_json()
                 target, modules, options = parse_scan_request(payload)
                 job = self.server.manager.submit(ScanJob(target, modules, options))
                 return self._json(201, job.summary())
+
             m = re.match(r"^/api/jobs/([a-f0-9]{12})/cancel$", path)
             if m:
                 job = self.server.manager.get(m.group(1))
@@ -807,13 +1036,85 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     return self._error(404, "Scan tidak ditemukan.")
                 self.server.manager.cancel(job)
                 return self._json(200, job.summary())
+
+            if path == "/api/triage":
+                payload = self._read_json()
+                res = self.server.store.set_triage(
+                    fingerprint=payload.get("fingerprint", ""),
+                    status=payload.get("status", "open"),
+                    note=payload.get("note", ""),
+                    target=payload.get("target", ""),
+                )
+                return self._json(200, res)
+
+            if path == "/api/schedules":
+                payload = self._read_json()
+                target, modules, options = parse_scan_request({**payload, "authorized": payload.get("authorized", True)})
+                interval = _int(payload.get("interval_minutes", 60), 60)
+                notify = payload.get("notify_channels") or []
+                if isinstance(notify, str):
+                    notify = [x.strip() for x in notify.split(",") if x.strip()]
+                sched = self.server.store.create_schedule(
+                    target=target, modules=modules, interval_minutes=interval,
+                    options=options, notify_channels=notify, enabled=bool(payload.get("enabled", True)),
+                )
+                return self._json(201, sched)
+
+            m = re.match(r"^/api/schedules/([a-f0-9]{12})/run$", path)
+            if m:
+                sched = self.server.store.get_schedule(m.group(1))
+                if not sched:
+                    return self._error(404, "Jadwal tidak ditemukan.")
+                job = _submit_schedule_job(self.server.manager, sched)
+                self.server.store.update_schedule_run(sched["id"], job.id, diff_summary=None)
+                return self._json(201, job.summary())
+
+            if path == "/api/templates/validate":
+                payload = self._read_json()
+                ok, errs = validate_template(payload)
+                return self._json(200, {"valid": ok, "errors": errs})
+
+            if path == "/api/templates":
+                payload = self._read_json()
+                ok, errs = validate_template(payload)
+                if not ok:
+                    return self._error(400, "; ".join(errs))
+                tid = str(payload.get("id", "")).strip()
+                if not SAFE_TEMPLATE_ID.match(tid):
+                    return self._error(400, "ID template hanya boleh huruf, angka, _ atau - (2-64 karakter).")
+                os.makedirs(self.server.custom_templates_dir, exist_ok=True)
+                fpath = os.path.join(self.server.custom_templates_dir, f"{tid}.json")
+                with open(fpath, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2)
+                return self._json(201, {"saved": f"{tid}.json", "template": payload})
+
             return self._error(404, "Tidak ditemukan.")
         except ValueError as exc:
             return self._error(400, str(exc))
         except Exception as exc:
             return self._error(500, f"{type(exc).__name__}: {exc}")
 
-    # -- file serving --------------------------------------------------------
+    def do_DELETE(self):
+        if not self._host_ok():
+            return self._error(421, "Host tidak diizinkan.")
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        if not self._auth_ok(qs):
+            return self._error(401, "Autentikasi diperlukan.")
+        if not self._same_origin(require_json=False):
+            return self._error(403, "Request ditolak (cross-origin).")
+        path = parsed.path
+        try:
+            m = re.match(r"^/api/schedules/([a-f0-9]{12})$", path)
+            if m:
+                deleted = self.server.store.delete_schedule(m.group(1))
+                if not deleted:
+                    return self._error(404, "Jadwal tidak ditemukan.")
+                return self._json(200, {"deleted": True, "id": m.group(1)})
+            return self._error(404, "Tidak ditemukan.")
+        except Exception as exc:
+            return self._error(500, f"{type(exc).__name__}: {exc}")
+
     def _static(self, name: str):
         if not SAFE_STATIC_NAME.match(name):
             return self._error(404, "Tidak ditemukan.")
@@ -839,6 +1140,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_bytes(200, body, REPORT_TYPES[ext], extra)
 
 
+def _submit_schedule_job(manager: JobManager, sched: dict) -> ScanJob:
+    opts = dict(sched.get("options") or {})
+    opts.setdefault("threads", DEFAULT_THREADS)
+    opts.setdefault("timeout", DEFAULT_TIMEOUT)
+    opts.setdefault("delay", DEFAULT_DELAY)
+    opts.setdefault("format", "all")
+    job = ScanJob(
+        target=sched["target"],
+        modules=list(sched.get("modules") or ["3", "7", "10"]),
+        options=opts,
+        schedule_id=sched["id"],
+        notify_channels=list(sched.get("notify_channels") or []),
+    )
+    return manager.submit(job)
+
+
 def _int(value, default):
     try:
         return int(value)
@@ -849,18 +1166,44 @@ def _int(value, default):
 # ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
-def create_server(host: str = "127.0.0.1", port: int = 8765, output_dir: str = "reports",
-                  port_attempts: int = 10) -> DashboardServer:
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    output_dir: str = "reports",
+    port_attempts: int = 10,
+    auth_token: str = None,
+    db_path: str = None,
+    max_concurrent: int = 2,
+    start_scheduler: bool = True,
+) -> DashboardServer:
     """Build (but don't start) the dashboard server. Tries successive ports if busy."""
     output_dir = os.path.abspath(output_dir)
     os.makedirs(output_dir, exist_ok=True)
+    custom_tpl_dir = os.path.join(output_dir, "custom_templates")
+    store = SentinelStore(db_path or os.path.join(output_dir, "websentinel.db"))
     router = install_stdout_router()
-    manager = JobManager(output_dir, router)
-    reports = ReportStore(output_dir)
+    manager = JobManager(
+        output_dir, router, store=store, custom_templates_dir=custom_tpl_dir, max_concurrent=max_concurrent
+    )
+    reports = ReportStore(output_dir, store=store)
+    effective_token = auth_token or os.environ.get("WEBSENTINEL_UI_TOKEN") or None
+
+    scheduler = ScheduleRunner(store, lambda sched: _submit_schedule_job(manager, sched), poll_interval=15.0)
+    if start_scheduler:
+        scheduler.start()
+
     last_err = None
     for offset in range(max(1, port_attempts)):
         try:
-            return DashboardServer((host, port + offset if port else 0), manager, reports)
+            return DashboardServer(
+                (host, port + offset if port else 0),
+                manager,
+                reports,
+                store=store,
+                custom_templates_dir=custom_tpl_dir,
+                auth_token=effective_token,
+                scheduler=scheduler,
+            )
         except OSError as exc:
             last_err = exc
             if not port:
@@ -868,13 +1211,23 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, output_dir: str = "
     raise OSError(f"Tidak bisa membuka port {port}-{port + port_attempts - 1}: {last_err}")
 
 
-def serve(host: str = "127.0.0.1", port: int = 8765, output_dir: str = "reports", open_browser: bool = True):
-    httpd = create_server(host, port, output_dir)
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    output_dir: str = "reports",
+    open_browser: bool = True,
+    auth_token: str = None,
+    db_path: str = None,
+):
+    httpd = create_server(host, port, output_dir, auth_token=auth_token, db_path=db_path)
     url = httpd.public_url
-    print_success(f"Web-Sentinel Dashboard berjalan di {Colors.BOLD}{Colors.CYAN}{url}{Colors.RESET}")
+    print_success(f"Web-Sentinel Dashboard v{UI_VERSION} berjalan di {Colors.BOLD}{Colors.CYAN}{url}{Colors.RESET}")
     print_info(f"Laporan disimpan di: {httpd.reports.output_dir}")
-    if httpd.lan_mode:
-        print_warning("Dashboard terbuka untuk jaringan (LAN) tanpa autentikasi. Gunakan hanya di jaringan tepercaya.")
+    print_info(f"Database SQLite: {httpd.store.db_path}")
+    if httpd.auth_token:
+        print_success("Autentikasi Token API: AKTIF (gunakan header Authorization: Bearer <token>).")
+    elif httpd.lan_mode:
+        print_warning("Dashboard terbuka untuk jaringan (LAN) tanpa autentikasi. Gunakan --auth-token untuk keamanan.")
     print_info("Tekan Ctrl+C untuk menghentikan server.")
     if open_browser:
         threading.Timer(0.6, lambda: _open_browser(url)).start()
@@ -896,13 +1249,15 @@ def _open_browser(url: str):
 def main():
     import argparse
 
-    parser = argparse.ArgumentParser(description="Web-Sentinel Web Dashboard")
+    parser = argparse.ArgumentParser(description="Web-Sentinel Web Dashboard v2")
     parser.add_argument("--host", default="127.0.0.1", help="Alamat bind (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Port dashboard (default: 8765)")
     parser.add_argument("-o", "--output", default="reports", help="Direktori laporan (default: reports)")
+    parser.add_argument("--db", default=None, help="Path SQLite database")
+    parser.add_argument("--auth-token", default=None, help="Token autentikasi opsional")
     parser.add_argument("--no-browser", action="store_true", help="Jangan buka browser otomatis")
     args = parser.parse_args()
-    serve(args.host, args.port, args.output, open_browser=not args.no_browser)
+    serve(args.host, args.port, args.output, open_browser=not args.no_browser, auth_token=args.auth_token, db_path=args.db)
 
 
 if __name__ == "__main__":

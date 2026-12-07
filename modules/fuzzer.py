@@ -8,8 +8,9 @@ import uuid
 import hashlib
 from difflib import SequenceMatcher
 from urllib.parse import urljoin, urlparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 
+from core.concurrency import ScanThreadPool, check_cancelled
 from core.http_client import PersistentSession, managed_session, normalize_url
 from core.ui import print_info, print_success, print_warning, print_table
 from core.config import BUILTIN_SENSITIVE_PATHS, DEFAULT_TIMEOUT, load_wordlist_file
@@ -124,6 +125,7 @@ def run_directory_fuzzer(
     proxy: str = None,
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
+    cancel_event=None,
 ):
     """
     Main runner for optimized sensitive file & directory fuzzer.
@@ -157,12 +159,14 @@ def run_directory_fuzzer(
 
         print_info(f"Fuzzing {len(optimized_paths)} paths with Keep-Alive connection pool ({threads} threads)...")
 
-        with ThreadPoolExecutor(max_workers=threads) as executor:
+        with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
             futures = {
                 executor.submit(check_path_persistent, sess, url, p, calibration): p
                 for p in optimized_paths
             }
             for future in as_completed(futures):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 res = future.result()
                 if res:
                     path, status, size, full_url = res

@@ -3,10 +3,10 @@ Remediation knowledge base: maps Web-Sentinel finding types to OWASP / CWE
 references and concrete fix guidance. Pure data, no network or side effects.
 
 enrich_finding() attaches 'owasp', 'cwe', 'remediation' and 'references' to a
-finding dict so Markdown / HTML / SARIF reports can render client-ready output.
+finding dict so Markdown / HTML / SARIF reports and the Web Dashboard render
+client-ready guidance.
 """
 
-# Keyed by a normalized finding signature. Each entry is portable across report formats.
 KB = {
     "sql injection": {
         "cwe": "CWE-89",
@@ -76,6 +76,17 @@ KB = {
             "https://cheatsheetseries.owasp.org/cheatsheets/Unvalidated_Redirects_and_Forwards_Cheat_Sheet.html",
         ],
     },
+    "csrf": {
+        "cwe": "CWE-352",
+        "owasp": "A01:2021 Broken Access Control",
+        "remediation": (
+            "Tambahkan anti-CSRF token unik per sesi pada setiap form/endpoint yang mengubah state, "
+            "dan setel flag SameSite=Lax atau Strict pada cookie sesi."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html",
+        ],
+    },
     "cors": {
         "cwe": "CWE-942",
         "owasp": "A05:2021 Security Misconfiguration",
@@ -104,6 +115,17 @@ KB = {
         "remediation": "Nonaktifkan metode berisiko (TRACE/PUT/DELETE) di web server kecuali benar-benar diperlukan.",
         "references": [],
     },
+    "weak security headers": {
+        "cwe": "CWE-693",
+        "owasp": "A05:2021 Security Misconfiguration",
+        "remediation": (
+            "Perketat nilai security header yang lemah: hapus 'unsafe-inline'/'unsafe-eval' atau "
+            "wildcard '*' dari CSP, set HSTS max-age >= 15552000 (6 bulan), dan pastikan X-Content-Type-Options: nosniff."
+        ),
+        "references": [
+            "https://owasp.org/www-project-secure-headers/",
+        ],
+    },
     "security headers": {
         "cwe": "CWE-693",
         "owasp": "A05:2021 Security Misconfiguration",
@@ -121,13 +143,68 @@ KB = {
         "remediation": "Set flag HttpOnly, Secure, dan SameSite pada cookie sesi.",
         "references": [],
     },
+    "tls certificate": {
+        "cwe": "CWE-295",
+        "owasp": "A02:2021 Cryptographic Failures",
+        "remediation": (
+            "Perbarui sertifikat TLS yang kedaluwarsa/segera habis, gunakan CA tepercaya, "
+            "pastikan hostname tercantum di SAN, dan aktifkan auto-renewal (mis. ACME/Let's Encrypt)."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html",
+        ],
+    },
+    "tls protocol": {
+        "cwe": "CWE-327",
+        "owasp": "A02:2021 Cryptographic Failures",
+        "remediation": (
+            "Nonaktifkan TLS 1.0/1.1 dan cipher lemah (RC4, 3DES, NULL, EXPORT). "
+            "Aktifkan TLS 1.2+ dengan AEAD cipher (AES-GCM / ChaCha20-Poly1305) dan TLS 1.3."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html",
+        ],
+    },
+    "dangling cname": {
+        "cwe": "CWE-350",
+        "owasp": "A05:2021 Security Misconfiguration",
+        "remediation": (
+            "Hapus record DNS CNAME yang menunjuk ke layanan cloud yang tidak lagi diklaim "
+            "atau klaim ulang resource pada penyedia layanan terkait."
+        ),
+        "references": [
+            "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/02-Configuration_and_Deployment_Management_Testing/10-Test_for_Subdomain_Takeover",
+        ],
+    },
+    "dns email": {
+        "cwe": "CWE-290",
+        "owasp": "A05:2021 Security Misconfiguration",
+        "remediation": (
+            "Konfigurasikan DNS SPF (-all atau ~all), DMARC (_dmarc dengan p=quarantine/reject), "
+            "DKIM, dan CAA record untuk mencegah spoofing email dan penerbitan sertifikat tak sah."
+        ),
+        "references": [
+            "https://dmarc.org/overview/",
+        ],
+    },
+    "api schema": {
+        "cwe": "CWE-200",
+        "owasp": "A05:2021 Security Misconfiguration",
+        "remediation": (
+            "Batasi akses ke dokumen OpenAPI/Swagger dan GraphQL introspection di lingkungan produksi, "
+            "dan pastikan setiap endpoint menerapkan autentikasi serta otorisasi eksplisit."
+        ),
+        "references": [
+            "https://owasp.org/API-Security/",
+        ],
+    },
     "sourcemap": {
         "cwe": "CWE-540",
         "owasp": "A05:2021 Security Misconfiguration",
         "remediation": "Jangan deploy file .js.map ke produksi; ia membocorkan struktur & kode sumber asli.",
         "references": [],
     },
-    "exposure": {  # generic info disclosure (.env, .git, backups, actuator, dll.)
+    "exposure": {
         "cwe": "CWE-200",
         "owasp": "A05:2021 Security Misconfiguration",
         "remediation": (
@@ -157,7 +234,6 @@ KB = {
     },
 }
 
-# Order matters: more specific signatures first.
 _MATCH_ORDER = [
     ("server-side template injection", ("template injection", "ssti")),
     ("command injection", ("command injection", "os command", "remote code")),
@@ -165,11 +241,18 @@ _MATCH_ORDER = [
     ("cross-site scripting", ("cross-site scripting", "xss")),
     ("path traversal", ("path traversal", "lfi", "local file inclusion")),
     ("open redirect", ("open redirect",)),
+    ("csrf", ("csrf", "anti-csrf", "cross-site request forgery")),
     ("cors", ("cors",)),
     ("clickjacking", ("clickjacking",)),
     ("http methods", ("http method", "trace method")),
+    ("dangling cname", ("dangling cname", "subdomain takeover")),
+    ("dns email", ("spf", "dmarc", "caa record", "dns security", "email security")),
+    ("tls certificate", ("certificate", "sertifikat", "tls cert", "expired cert", "self-signed")),
+    ("tls protocol", ("tls ", "ssl ", "weak cipher", "deprecated protocol")),
+    ("weak security headers", ("weak security header", "weak csp", "weak hsts", "permissive csp")),
     ("hardcoded secret", ("hardcoded secret",)),
     ("sourcemap", ("sourcemap", "source map")),
+    ("api schema", ("openapi", "swagger", "graphql", "api schema")),
     ("security headers", ("security header", "recommended security headers")),
     ("cookie", ("cookie",)),
     ("cve", ("cve", "advisory", "known vuln")),

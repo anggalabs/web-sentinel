@@ -9,10 +9,14 @@ using non-destructive canary reflection and error anomaly checks:
 """
 
 import re
+import json
 import time
+import threading
+from concurrent.futures import as_completed
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 from core.config import DEFAULT_TIMEOUT
+from core.concurrency import ScanThreadPool, ScanCancelled
 from core.http_client import PersistentSession, managed_session, normalize_url
 from core.ui import print_info, print_success, print_warning, print_danger, print_table, Colors
 
@@ -86,10 +90,19 @@ def inject_param(target_url: str, param_name: str, payload: str) -> str:
 
 
 def _send_vector(session: PersistentSession, vector: dict, payload: str, follow_redirects: bool = True):
-    """Send either a GET query payload or POST form payload for a single audit vector."""
+    """Send a GET query, POST form, or JSON API body payload for a single audit vector."""
     method = vector["method"]
     param = vector["param"]
     base_url = vector["url"]
+    content_type = vector.get("content_type", "form")
+
+    if content_type == "json" and method in ("POST", "PUT", "PATCH"):
+        json_data = dict(vector.get("sibling_fields", {}))
+        json_data[param] = payload
+        body = json.dumps(json_data)
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        resp = session.request(method, base_url, headers=headers, body=body, follow_redirects=follow_redirects)
+        return resp, f"{method} {base_url} [json:{param}]"
 
     if method == "POST":
         form_data = dict(vector.get("sibling_fields", {}))
@@ -313,14 +326,15 @@ def _build_audit_vectors(
     discovered_endpoints: list = None,
     discovered_forms: list = None,
     extra_urls: list = None,
+    api_vectors: list = None,
 ) -> list:
-    """Build deduplicated list of (method, url, param, sibling_fields) audit vectors."""
+    """Build deduplicated list of (method, url, param, sibling_fields, content_type) audit vectors."""
     vectors = []
     seen = set()
 
-    def add_vector(method: str, url: str, param: str, siblings: dict = None):
+    def add_vector(method: str, url: str, param: str, siblings: dict = None, content_type: str = "form"):
         parsed = urlparse(url)
-        key = (method.upper(), parsed.path or "/", param)
+        key = (method.upper(), parsed.path or "/", param, content_type)
         if key not in seen:
             seen.add(key)
             vectors.append({
@@ -328,7 +342,19 @@ def _build_audit_vectors(
                 "url": url,
                 "param": param,
                 "sibling_fields": siblings or {},
+                "content_type": content_type,
             })
+
+    # 0. Structured API vectors discovered from OpenAPI / Swagger schemas
+    for av in list(api_vectors or [])[:40]:
+        if av.get("url") and av.get("param"):
+            add_vector(
+                av.get("method", "POST"),
+                av["url"],
+                av["param"],
+                siblings=av.get("sibling_fields") or {},
+                content_type=av.get("content_type", "json"),
+            )
 
     # 1. Real parameterized endpoints discovered by crawler (+ historical URLs from Wayback)
     for ep in list(discovered_endpoints or [])[:20] + list(extra_urls or [])[:40]:
@@ -376,58 +402,103 @@ def run_dast_audit(
     discovered_endpoints: list = None,
     discovered_forms: list = None,
     extra_urls: list = None,
+    api_vectors: list = None,
     proxy: str = None,
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
+    threads: int = 8,
     enable_blind: bool = True,
     blind_vector_limit: int = 12,
+    cancel_event=None,
 ):
-    """Main runner for DAST active vulnerability audit across discovered endpoints & forms.
+    """Main runner for DAST active vulnerability audit across discovered endpoints, forms & JSON APIs.
 
-    Fast checks (error-based SQLi, XSS, LFI, open redirect, boolean SQLi, SSTI) run on all
-    vectors. Blind time-based checks (SQLi/command injection) are slower and re-confirm, so
-    they run on at most `blind_vector_limit` distinct vectors and can be turned off."""
+    Fast checks run concurrently via ScanThreadPool; timing-sensitive blind checks stay
+    sequential on a bounded set of vectors so latency measurements remain accurate."""
     target_url = normalize_url(target_url)
     print_info(f"Initiating Active DAST Injection Audit on: {Colors.BOLD}{target_url}{Colors.RESET}")
 
-    vectors = _build_audit_vectors(target_url, discovered_params, discovered_endpoints,
-                                   discovered_forms, extra_urls)
+    vectors = _build_audit_vectors(
+        target_url,
+        discovered_params,
+        discovered_endpoints,
+        discovered_forms,
+        extra_urls,
+        api_vectors=api_vectors,
+    )
     types_label = "SQLi (error/boolean/time), XSS, LFI, Open Redirect, SSTI, Command Injection"
     print_info(f"Testing {len(vectors)} parameter vectors across {types_label}...")
 
     findings = []
-    found_keys = set()  # (type, method, param) dedup so one param isn't reported twice
+    found_keys = set()  # (type, method, path, param) dedup per endpoint
+    rec_lock = threading.Lock()
 
-    def record(res):
-        key = (res["type"], res["method"], res["param"])
-        if key in found_keys:
-            return
-        found_keys.add(key)
-        findings.append(res)
+    def record(res, vector):
+        v_path = urlparse(vector["url"]).path or "/"
+        key = (res["type"], res["method"], v_path, res["param"])
+        with rec_lock:
+            if key in found_keys:
+                return
+            found_keys.add(key)
+            findings.append(res)
         sev = res["severity"]
         msg = f"[{sev}] {res['type']} ({res['method']} param '{res['param']}') -> {res['url']}"
         (print_danger if sev == "CRITICAL" else print_warning)(msg)
 
-    # Need timing isolation for blind checks → no artificial request delay skew; the
-    # session's own rate-limit still applies.
     blind_budget = blind_vector_limit if enable_blind else 0
-    blind_seen_params = set()
+    blind_seen_keys = set()
 
-    with managed_session(session, timeout=max(timeout, SLEEP_SECONDS + 3), proxy_url=proxy) as sess:
-        for vector in vectors:
+    with managed_session(session, timeout=max(timeout, SLEEP_SECONDS + 3), proxy_url=proxy,
+                         cancel_event=cancel_event) as sess:
+        # Phase 1: Concurrent fast checks across all vectors
+        def _run_fast_vector(vec):
+            hits = []
             for check_fn in FAST_CHECKS:
-                res = check_fn(sess, vector)
-                if res:
-                    record(res)
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                try:
+                    res = check_fn(sess, vec)
+                    if res:
+                        hits.append(res)
+                except ScanCancelled:
+                    break
+            return vec, hits
 
-            # Run blind checks on a bounded set of distinct params to keep runtime sane.
-            if blind_budget > 0 and vector["param"] not in blind_seen_params:
-                blind_seen_params.add(vector["param"])
+        fast_workers = max(1, min(int(threads or 1), 8, max(1, len(vectors))))
+        with ScanThreadPool(max_workers=fast_workers, cancel_event=cancel_event) as pool:
+            futures = [pool.submit(_run_fast_vector, v) for v in vectors]
+            for fut in as_completed(futures):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                try:
+                    item = fut.result()
+                except ScanCancelled:
+                    break
+                if not item:
+                    continue
+                vec, hits = item
+                for h in hits:
+                    record(h, vec)
+
+        # Phase 2: Sequential timing-isolated blind checks
+        if blind_budget > 0:
+            for vector in vectors:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                bkey = (urlparse(vector["url"]).path or "/", vector["param"])
+                if blind_budget <= 0 or bkey in blind_seen_keys:
+                    continue
+                blind_seen_keys.add(bkey)
                 blind_budget -= 1
                 for check_fn in BLIND_CHECKS:
-                    res = check_fn(sess, vector)
-                    if res:
-                        record(res)
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    try:
+                        res = check_fn(sess, vector)
+                        if res:
+                            record(res, vector)
+                    except ScanCancelled:
+                        break
 
     sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
     findings.sort(key=lambda x: sev_order.get(x["severity"], 4))
@@ -442,7 +513,7 @@ def run_dast_audit(
 
     return {
         "vectors_tested": len(vectors),
-        "blind_tested": len(blind_seen_params),
+        "blind_tested": len(blind_seen_keys),
         "parameters_tested": sorted({v["param"] for v in vectors}),
         "total_vulnerabilities": len(findings),
         "findings": findings,

@@ -10,8 +10,17 @@ from core.config import DEFAULT_TIMEOUT
 from core.http_client import PersistentSession, managed_session
 from core.ui import print_info, print_success, print_danger, print_warning, print_table, Colors
 
-NPM_ECOSYSTEM_HINTS = {"jquery", "bootstrap", "lodash", "axios", "moment", "vue", "react", "angular", "express", "next"}
-PYPI_ECOSYSTEM_HINTS = {"django", "flask", "fastapi", "werkzeug", "requests"}
+NPM_ECOSYSTEM_HINTS = {"jquery", "bootstrap", "lodash", "axios", "moment", "vue", "react", "angular", "express", "next", "dompurify", "handlebars", "underscore"}
+PYPI_ECOSYSTEM_HINTS = {"django", "flask", "fastapi", "werkzeug", "requests", "starlette"}
+BANNER_ECOSYSTEM_MAP = {
+    "php": ("Packagist", "php/php-src"),
+    "apache": ("Debian", "apache2"),
+    "nginx": ("Debian", "nginx"),
+    "openssl": ("OSS-Fuzz", "openssl"),
+    "openssh": ("Debian", "openssh"),
+    "tomcat": ("Maven", "org.apache.tomcat:tomcat"),
+    "jetty": ("Maven", "org.eclipse.jetty:jetty-server"),
+}
 
 
 def _cvss_band(score: float) -> str:
@@ -132,6 +141,7 @@ def query_osv_cve(
 def run_threat_intel_hunter(
     target_host: str,
     detected_versions=None,
+    banner_versions=None,
     proxy: str = None,
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -184,6 +194,21 @@ def run_threat_intel_hunter(
                     for c in found_cves[:5]:
                         print_warning(f"   [{c['severity']}] [{c['id']}] {c['summary']}")
                         cve_findings.append({"source": f"{pkg} v{ver}", "cve": c["id"],
+                                             "detail": c["summary"], "severity": c["severity"]})
+
+        if banner_versions and isinstance(banner_versions, dict):
+            print_info("Cross-referencing server/runtime banner versions with OSV.dev...")
+            for prod, ver in banner_versions.items():
+                mapped = BANNER_ECOSYSTEM_MAP.get(prod.lower())
+                if not mapped:
+                    continue
+                eco, pkg_name = mapped
+                found_cves = query_osv_cve(pkg_name, ver, ecosystem=eco, session=sess, timeout=timeout)
+                if found_cves:
+                    print_danger(f"Found {len(found_cves)} CVEs for server banner {prod}/{ver}:")
+                    for c in found_cves[:5]:
+                        print_warning(f"   [{c['severity']}] [{c['id']}] {c['summary']}")
+                        cve_findings.append({"source": f"{prod}/{ver}", "cve": c["id"],
                                              "detail": c["summary"], "severity": c["severity"]})
 
     if cve_findings:

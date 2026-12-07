@@ -104,7 +104,8 @@ class ReportSarifTests(unittest.TestCase):
         r = self._reporter()
         with tempfile.TemporaryDirectory() as d:
             path = r.save_sarif(output_dir=d)
-            data = json.load(open(path, encoding="utf-8"))
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
         self.assertEqual(data["version"], "2.1.0")
         run = data["runs"][0]
         self.assertEqual(run["tool"]["driver"]["name"], "Web-Sentinel")

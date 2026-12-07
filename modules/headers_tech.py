@@ -1,5 +1,5 @@
 """
-Security Headers, WAF Detection, Cookie Flags & Technology/Version Fingerprinting Module.
+Security Headers (Presence + Policy Quality), WAF Detection, Cookie Flags & Tech/Version Fingerprinting.
 """
 
 import re
@@ -46,13 +46,65 @@ TECH_SIGNATURES = {
     "Django": ["csrftoken", "django"],
     "Node.js / Express": ["x-powered-by: express"],
     "Next.js": ["__next", "_next/static"],
+    "FastAPI / Starlette": ["fastapi", "starlette"],
+    "Spring Boot": ["x-application-context", "whitelabel error page"],
 }
 
-# Match common frontend libraries with explicit semantic versions in script/link URLs
 JS_LIB_VERSION_REGEX = re.compile(
-    r"(?i)(jquery|bootstrap|lodash|axios|moment|vue|react|angular)[-.@/]+v?([0-9]+\.[0-9]+\.[0-9]+)"
+    r"(?i)(jquery|bootstrap|lodash|axios|moment|vue|react|angular|dompurify|handlebars|underscore)[-.@/]+v?([0-9]+\.[0-9]+\.[0-9]+)"
 )
 BANNER_VERSION_REGEX = re.compile(r"([A-Za-z][A-Za-z0-9._-]+)/([0-9]+(?:\.[0-9]+)+)")
+
+
+def inspect_header_quality(headers_lower: dict) -> list:
+    """Inspect present security headers for weak or overly permissive policies."""
+    warnings = []
+
+    hsts = headers_lower.get("strict-transport-security", "")
+    if hsts:
+        m = re.search(r"max-age\s*=\s*(\d+)", hsts, re.I)
+        if not m:
+            warnings.append({"header": "Strict-Transport-Security", "severity": "LOW",
+                             "issue": "HSTS header present without a valid max-age directive."})
+        else:
+            age = int(m.group(1))
+            if age < 15552000:  # < 180 days
+                warnings.append({"header": "Strict-Transport-Security", "severity": "LOW",
+                                 "issue": f"HSTS max-age={age} is below recommended 15552000s (6 months)."})
+
+    csp = headers_lower.get("content-security-policy", "")
+    if csp:
+        low_csp = csp.lower()
+        weak_bits = []
+        if "'unsafe-inline'" in low_csp:
+            weak_bits.append("'unsafe-inline'")
+        if "'unsafe-eval'" in low_csp:
+            weak_bits.append("'unsafe-eval'")
+        if re.search(r"(?:default-src|script-src)[^;]*\s\*(?:\s|;|$)", low_csp):
+            weak_bits.append("wildcard '*'")
+        if weak_bits:
+            warnings.append({
+                "header": "Content-Security-Policy",
+                "severity": "MEDIUM",
+                "issue": f"Permissive CSP directives detected: {', '.join(weak_bits)}.",
+            })
+
+    xfo = headers_lower.get("x-frame-options", "").strip().upper()
+    if xfo and not any(tok in xfo for tok in ("DENY", "SAMEORIGIN")):
+        warnings.append({"header": "X-Frame-Options", "severity": "LOW",
+                         "issue": f"Unrecognized or deprecated X-Frame-Options value: '{xfo}'."})
+
+    xcto = headers_lower.get("x-content-type-options", "").strip().lower()
+    if xcto and xcto != "nosniff":
+        warnings.append({"header": "X-Content-Type-Options", "severity": "LOW",
+                         "issue": f"Expected 'nosniff', found '{xcto}'."})
+
+    refp = headers_lower.get("referrer-policy", "").strip().lower()
+    if refp in ("unsafe-url", "no-referrer-when-downgrade"):
+        warnings.append({"header": "Referrer-Policy", "severity": "LOW",
+                         "issue": f"Weak Referrer-Policy '{refp}' may leak URL paths/queries to third parties."})
+
+    return warnings
 
 
 def detect_waf(headers_lower: dict, body: str) -> list:
@@ -89,10 +141,7 @@ def audit_cookie_flags(set_cookies: list) -> list:
 
 
 def extract_versions(headers_lower: dict, body: str) -> tuple:
-    """
-    Extract server/runtime banner versions and frontend npm package versions.
-    Returns (banner_versions: dict, npm_packages: dict).
-    """
+    """Extract server/runtime banner versions and frontend npm package versions."""
     banner_versions = {}
     for hdr in ("server", "x-powered-by", "x-aspnet-version"):
         val = headers_lower.get(hdr, "")
@@ -112,17 +161,14 @@ def analyze_headers_and_tech(
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
 ):
-    """
-    Fetch headers and page content via PersistentSession to analyze security headers,
-    WAF presence, Set-Cookie flags, and tech stack / library versions.
-    """
+    """Fetch headers and page content to analyze security headers, policy quality,
+    WAF presence, Set-Cookie flags, and tech stack / library versions."""
     url = normalize_url(url)
     print_info(f"Auditing Security Headers & Tech for: {Colors.BOLD}{url}{Colors.RESET}")
 
     with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=True) as sess:
         try:
             resp = sess.request("GET", url, follow_redirects=True)
-            headers = resp["headers"]
             headers_lower = resp["headers_lower"]
             body = resp["body"][:65536]
             set_cookies = resp.get("set_cookies", [])
@@ -130,7 +176,9 @@ def analyze_headers_and_tech(
             print_danger(f"Failed to connect to {url}: {e}")
             return {"error": str(e)}
 
-    # 1. Audit Security Headers
+    header_warnings = inspect_header_quality(headers_lower)
+    weak_headers = {w["header"] for w in header_warnings}
+
     header_rows = []
     headers_audit = {}
     missing_count = 0
@@ -138,9 +186,13 @@ def analyze_headers_and_tech(
     for sec_header, meta in SECURITY_HEADERS.items():
         val = headers_lower.get(sec_header.lower())
         if val:
-            status = f"{Colors.GREEN}PASS{Colors.RESET}"
-            headers_audit[sec_header] = "PASS"
-            val_display = (val[:30] + "...") if len(val) > 30 else val
+            if sec_header in weak_headers:
+                status = f"{Colors.YELLOW}WEAK{Colors.RESET}"
+                headers_audit[sec_header] = "WEAK"
+            else:
+                status = f"{Colors.GREEN}PASS{Colors.RESET}"
+                headers_audit[sec_header] = "PASS"
+            val_display = (val[:32] + "...") if len(val) > 32 else val
         else:
             status = f"{Colors.RED}MISSING{Colors.RESET}"
             headers_audit[sec_header] = "MISSING"
@@ -151,7 +203,9 @@ def analyze_headers_and_tech(
     print("\n")
     print_table(["Security Header", "Status", "Value / Recommendation"], header_rows)
 
-    # 2. Technology Stack, WAF & Versions
+    for hw in header_warnings:
+        print_warning(f"Weak {hw['header']}: {hw['issue']}")
+
     detected_tech = []
     combined_raw = ("\n".join(f"{k}: {v}" for k, v in headers_lower.items()) + "\n" + body).lower()
 
@@ -190,6 +244,8 @@ def analyze_headers_and_tech(
         "x_powered_by": powered_by,
         "waf_detected": wafs,
         "missing_headers_count": missing_count,
+        "weak_headers_count": len(header_warnings),
+        "header_warnings": header_warnings,
         "detected_technologies": detected_tech,
         "banner_versions": banner_versions,
         "detected_packages": npm_packages,

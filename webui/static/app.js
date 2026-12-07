@@ -220,9 +220,20 @@
   const modById = (id) => state.meta.modules.find((m) => m.id === id);
   const modByKey = (key) => state.meta.modules.find((m) => m.key === key);
 
-  // ------------------------------------------------------------------ API & feedback
+  // ------------------------------------------------------------------ API & auth token
+  const TOKEN_KEY = 'ws.auth.token';
+  function getAuthToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; } }
+  function setAuthToken(tok) { try { if (tok) localStorage.setItem(TOKEN_KEY, tok); else localStorage.removeItem(TOKEN_KEY); } catch { /* ignore */ } }
+  function withToken(url) {
+    const tok = getAuthToken();
+    if (!tok) return url;
+    return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(tok);
+  }
+
   async function api(path, { method = 'GET', body } = {}) {
     const opts = { method, headers: { Accept: 'application/json' } };
+    const tok = getAuthToken();
+    if (tok) opts.headers['Authorization'] = `Bearer ${tok}`;
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -243,6 +254,12 @@
       throw err;
     }
     return data;
+  }
+
+  function riskBadge(score) {
+    const n = Number(score || 0);
+    const cls = n >= 60 ? 'high' : n >= 25 ? 'med' : 'low';
+    return el('span', { class: `risk-pill ${cls}`, title: `Skor risiko ${n}/100` }, `Risk ${n}`);
   }
 
   function toast(msg, kind = '') {
@@ -267,8 +284,8 @@
   function fileLinks(files) {
     const order = [['html', 'HTML', 'external'], ['md', 'MD', 'download'], ['json', 'JSON', 'download'], ['sarif', 'SARIF', 'download']];
     return el('span', { class: 'file-links' }, order.filter(([ext]) => files[ext]).map(([ext, label, ico]) => ext === 'html'
-      ? linkBtn(label, `/reports/${encodeURIComponent(files[ext])}`, { ico, target: '_blank', rel: 'noopener', title: 'Buka laporan HTML di tab baru' })
-      : linkBtn(label, `/reports/${encodeURIComponent(files[ext])}?dl=1`, { ico, title: `Unduh ${label}` })));
+      ? linkBtn(label, withToken(`/reports/${encodeURIComponent(files[ext])}`), { ico, target: '_blank', rel: 'noopener', title: 'Buka laporan HTML di tab baru' })
+      : linkBtn(label, withToken(`/reports/${encodeURIComponent(files[ext])}?dl=1`), { ico, title: `Unduh ${label}` })));
   }
 
   // ------------------------------------------------------------------ preferences
@@ -289,6 +306,7 @@
     [/^#\/reports$/, viewReports, 'reports'],
     [/^#\/reports\/([^/]+)$/, (m, life) => viewReport(decodeURIComponent(m[1]), life), 'reports'],
     [/^#\/templates$/, viewTemplates, 'templates'],
+    [/^#\/monitor$/, viewMonitor, 'monitor'],
   ];
 
   function render() {
@@ -388,12 +406,14 @@
       headers: el('textarea', { id: 'f-headers', rows: 3, placeholder: 'Authorization: Bearer eyJ...\nX-Api-Key: ...', spellcheck: 'false' }),
       cookie: el('input', { type: 'text', id: 'f-cookie', placeholder: 'PHPSESSID=abc; token=xyz', spellcheck: 'false', autocomplete: 'off' }),
       wordlist: el('input', { type: 'text', id: 'f-wordlist', placeholder: '/path/to/common.txt', value: prefs.wordlist || '', spellcheck: 'false' }),
+      tags: el('input', { type: 'text', id: 'f-tags', placeholder: 'api, php, exposure', value: prefs.tags || '', spellcheck: 'false' }),
+      severity: el('input', { type: 'text', id: 'f-severity', placeholder: 'critical, high', value: prefs.severity || '', spellcheck: 'false' }),
       exclude: el('textarea', { id: 'f-exclude', rows: 2, placeholder: '/logout\n/admin/delete*', spellcheck: 'false', value: prefs.exclude || '' }),
       blind: el('input', { type: 'checkbox', id: 'f-blind', checked: prefs.blind !== false }),
     };
     const fld = (id, label, input, hint) => el('div', { class: 'field' }, el('label', { for: id }, label), input, hint ? el('div', { class: 'hint' }, hint) : null);
-    const advanced = el('details', { class: 'advanced', open: !!(prefs.proxy || prefs.wordlist || prefs.exclude) },
-      el('summary', {}, 'Opsi lanjutan', el('span', { class: 'muted small' }, '— threads, proxy, scope, autentikasi, wordlist')),
+    const advanced = el('details', { class: 'advanced', open: !!(prefs.proxy || prefs.wordlist || prefs.exclude || prefs.tags) },
+      el('summary', {}, 'Opsi lanjutan', el('span', { class: 'muted small' }, '— threads, proxy, scope, filter template, autentikasi')),
       el('div', { class: 'advanced-body' },
         el('div', { class: 'fields-grid' },
           fld('f-threads', 'Threads', f.threads, 'Worker paralel'),
@@ -403,8 +423,11 @@
         el('div', { class: 'fields-grid' },
           fld('f-proxy', 'Upstream proxy', f.proxy, 'Burp Suite / OWASP ZAP'),
           fld('f-wordlist', 'Custom wordlist', f.wordlist, 'Path lokal untuk modul Fuzzer (5)'),
-          fld('f-maxsub', 'Deep-scan subdomain', f.maxsub, 'Maks. subdomain hidup yang di-scan (0 = mati)')),
-        fld('f-exclude', 'Scope exclude', f.exclude, 'Glob path/URL yang dilewati crawler & DAST. Satu per baris (mis. /logout).'),
+          fld('f-maxsub', 'Deep-scan subdomain', f.maxsub, 'Maks. subdomain hidup (0 = mati)')),
+        el('div', { class: 'fields-grid' },
+          fld('f-tags', 'Filter tag template', f.tags, 'Pisahkan koma (Modul 7)'),
+          fld('f-severity', 'Filter severity template', f.severity, 'Mis. critical,high (Modul 7)')),
+        fld('f-exclude', 'Scope exclude', f.exclude, 'Glob/prefix path yang dilewati crawler & DAST. Satu per baris.'),
         el('label', { class: 'checkline', for: 'f-blind' }, f.blind,
           el('span', {}, 'Aktifkan uji blind time-based (SQLi & command injection). ',
             el('span', { class: 'muted' }, 'Lebih teliti tapi lebih lambat.'))),
@@ -472,6 +495,7 @@
         modules: selected(),
         threads: f.threads.value, timeout: f.timeout.value, delay: f.delay.value, format: f.format.value,
         proxy: f.proxy.value.trim(), headers: f.headers.value, cookie: f.cookie.value.trim(), wordlist: f.wordlist.value.trim(),
+        tags: f.tags.value.trim(), severity: f.severity.value.trim(),
         exclude: f.exclude.value, no_blind: !f.blind.checked, max_sub_scan: f.maxsub.value,
         authorized: true,
       };
@@ -479,7 +503,7 @@
       try {
         const job = await api('/api/jobs', { method: 'POST', body });
         const recent = [target, ...(prefs.recent || []).filter((t) => t !== target)].slice(0, 12);
-        savePrefs({ modules: body.modules, threads: body.threads, timeout: body.timeout, delay: body.delay, format: body.format, proxy: body.proxy, wordlist: body.wordlist, exclude: f.exclude.value, blind: f.blind.checked, maxsub: f.maxsub.value, recent });
+        savePrefs({ modules: body.modules, threads: body.threads, timeout: body.timeout, delay: body.delay, format: body.format, proxy: body.proxy, wordlist: body.wordlist, tags: body.tags, severity: body.severity, exclude: f.exclude.value, blind: f.blind.checked, maxsub: f.maxsub.value, recent });
         toast(job.status === 'queued' && state.lastStatus?.running ? 'Scan masuk antrean' : 'Scan dimulai', 'ok');
         refreshStatus();
         location.hash = `#/scans/${job.id}`;
@@ -493,12 +517,12 @@
     const recentJobs = el('div', { class: 'card list-card' }, el('div', { class: 'card-title' }, el('h3', {}, 'Pemindaian sesi ini'), el('a', { href: '#/scans', class: 'small' }, 'Lihat semua')), el('div', { class: 'row' }, el('div', { class: 'skeleton grow' })));
     const recentReports = el('div', { class: 'card list-card' }, el('div', { class: 'card-title' }, el('h3', {}, 'Laporan terbaru'), el('a', { href: '#/reports', class: 'small' }, 'Lihat semua')), el('div', { class: 'row' }, el('div', { class: 'skeleton grow' })));
     const tips = el('div', { class: 'card stack small' },
-      el('h3', {}, 'Alur korelasi pipeline'),
-      el('div', { class: 'muted' }, 'Modul dijalankan berurutan 1 → 9, dan hasilnya saling mengisi:'),
+      el('h3', {}, 'Alur korelasi pipeline v4'),
+      el('div', { class: 'muted' }, 'Modul berjalan berurutan 1 → 11 dan saling memperkaya:'),
       el('ul', { class: 'muted' },
-        el('li', {}, el('b', {}, '3 → 5'), ' teknologi terdeteksi mempertajam wordlist fuzzer'),
-        el('li', {}, el('b', {}, '3 → 8'), ' versi paket di-cek ke OSV.dev'),
-        el('li', {}, el('b', {}, '4 → 9'), ' form & parameter crawler jadi vektor DAST')));
+        el('li', {}, el('b', {}, '1 & 10 → 11'), ' subdomain & SAN TLS dicek dangling CNAME'),
+        el('li', {}, el('b', {}, '3 & 4 → 8'), ' versi library & banner server dicek ke OSV.dev'),
+        el('li', {}, el('b', {}, '4 → 9'), ' form, param mining & OpenAPI JSON jadi vektor DAST')));
 
     app.append(el('div', { class: 'page' },
       pageHead({ title: 'Scan Baru', sub: 'Pilih target dan modul, lalu pantau hasilnya secara langsung.' }),
@@ -590,11 +614,14 @@
     function drawMeta(j) {
       const dur = j.started ? fmtDur((j.finished || Date.now() / 1000) - j.started) : null;
       const o = j.options;
-      kids(meta, 
+      const tel = j.telemetry || {};
+      kids(meta,
         statusBadge(j.status),
+        riskBadge(j.risk_score),
         el('span', {}, el('b', {}, 'URL '), extLink(j.url || j.target)),
         el('span', {}, el('b', {}, 'Dibuat '), fmtDate(j.created)),
         dur ? el('span', {}, el('b', {}, 'Durasi '), dur) : null,
+        tel.requests ? el('span', {}, el('b', {}, 'HTTP '), `${tel.requests} req · ${tel.avg_latency_ms || 0}ms${tel.throttled ? ` · ${tel.throttled} 429` : ''}`) : null,
         el('span', {}, el('b', {}, 'Threads '), o.threads, ' · ', el('b', {}, 'Timeout '), `${o.timeout}s`, o.delay ? [' · ', el('b', {}, 'Delay '), `${o.delay}s`] : null),
         o.proxy ? el('span', {}, el('b', {}, 'Proxy '), o.proxy) : null,
         o.auth_headers ? el('span', {}, el('b', {}, 'Auth '), `${o.auth_headers} header`) : null,
@@ -649,32 +676,22 @@
       kids(actions, ...acts);
 
       const msgs = [];
-      if (j.status === 'queued') msgs.push(notice('info', 'Menunggu scan lain selesai. Scan dijalankan satu per satu.'));
-      if (j.cancel_requested && j.status === 'running') msgs.push(notice('warn', 'Scan akan berhenti setelah modul yang sedang berjalan selesai.'));
+      if (j.status === 'queued') msgs.push(notice('info', 'Menunggu slot worker tersedia.'));
+      if (j.cancel_requested && j.status === 'running') msgs.push(notice('warn', 'Menghentikan modul yang sedang berjalan secara kooperatif…'));
       if (j.status === 'error') msgs.push(notice('error', el('strong', {}, 'Scan gagal: '), j.error || 'Error tidak diketahui'));
       if (j.status === 'cancelled') msgs.push(notice('warn', 'Scan dibatalkan. Hasil modul yang sempat selesai tetap ditampilkan dan disimpan.'));
       kids(banner, ...msgs);
     }
 
-    poll(life, async () => {
-      let j;
-      try {
-        j = await api(`/api/jobs/${id}?since=${since}&rv=${rv}`);
-      } catch (err) {
-        if (err.status === 404) {
-          kids(app, el('div', { class: 'page' }, pageHead({ crumb: [el('a', { href: '#/scans' }, 'Pemindaian')], title: 'Scan tidak ditemukan' }),
-            empty('Scan ini tidak ada di memori server', 'Server mungkin sudah di-restart. Laporan yang tersimpan tetap bisa dibuka di menu Laporan.'),
-            el('div', {}, linkBtn('Buka Laporan', '#/reports', { kind: 'primary' }))));
-        }
-        throw err;
-      }
-      if (!life.alive) return false;
+    function applyJobUpdate(j) {
       job = j;
-      since = j.log.next;
-      consoleView.push(j.log.lines);
+      if (j.log) {
+        since = j.log.next;
+        consoleView.push(j.log.lines || []);
+      }
       viewer.setProgress({ modules: j.modules, completed: j.completed, current: j.current, failed: j.failed, status: j.status });
       if (j.results) { rv = j.results_version; viewer.update(j.results); }
-      const key = JSON.stringify([j.status, j.current, j.completed, j.cancel_requested, j.saved_files]);
+      const key = JSON.stringify([j.status, j.current, j.completed, j.cancel_requested, j.saved_files, j.telemetry?.requests]);
       if (key !== lastKey) { lastKey = key; drawStatic(j); }
       if (FINAL.includes(j.status)) {
         if (!finalSeen) {
@@ -685,7 +702,48 @@
         return false;
       }
       return true;
-    }, 1000);
+    }
+
+    function startPolling() {
+      poll(life, async () => {
+        let j;
+        try {
+          j = await api(`/api/jobs/${id}?since=${since}&rv=${rv}`);
+        } catch (err) {
+          if (err.status === 404) {
+            kids(app, el('div', { class: 'page' }, pageHead({ crumb: [el('a', { href: '#/scans' }, 'Pemindaian')], title: 'Scan tidak ditemukan' }),
+              empty('Scan ini tidak ada di memori server', 'Server mungkin sudah di-restart. Riwayat & laporan tetap tersedia di menu Monitoring dan Laporan.'),
+              el('div', {}, linkBtn('Buka Laporan', '#/reports', { kind: 'primary' }))));
+          }
+          throw err;
+        }
+        if (!life.alive) return false;
+        return applyJobUpdate(j);
+      }, 1000);
+    }
+
+    if (typeof EventSource !== 'undefined') {
+      let fellBack = false;
+      const es = new EventSource(withToken(`/api/jobs/${id}/stream?since=0`));
+      life.on(() => es.close());
+      es.addEventListener('update', (ev) => {
+        if (!life.alive) { es.close(); return; }
+        try {
+          const j = JSON.parse(ev.data);
+          if (applyJobUpdate(j) === false) es.close();
+        } catch { /* ignore */ }
+      });
+      es.addEventListener('done', () => es.close());
+      es.onerror = () => {
+        es.close();
+        if (life.alive && !finalSeen && !fellBack) {
+          fellBack = true;
+          startPolling();
+        }
+      };
+    } else {
+      startPolling();
+    }
   }
 
   // ================================================================== Console
@@ -860,11 +918,14 @@
   function FindingsPanel(S, onFilterChange, openModule) {
     const chipsBar = el('div', { class: 'chips' });
     const modSel = el('select', { 'aria-label': 'Filter modul', onchange: (e) => { S.f.module = e.target.value; drawTable(); } });
+    let hideSuppressed = false;
+    const hideSupCb = el('input', { type: 'checkbox', onchange: (e) => { hideSuppressed = e.target.checked; drawTable(); } });
     const search = el('input', { type: 'search', class: 'grow', placeholder: 'Cari judul, lokasi, detail…', 'aria-label': 'Cari temuan', 'data-search': '', oninput: (e) => { S.f.q = e.target.value.trim().toLowerCase(); drawTable(); } });
     const info = el('span', { class: 'muted small' });
     const tableHost = el('div');
-    const node = el('div', {}, el('div', { class: 'toolbar' }, chipsBar, modSel, search, info), tableHost);
-    const cols = [['severity', 'Severity'], ['title', 'Temuan'], ['module', 'Modul'], ['owasp', 'OWASP / CWE'], ['location', 'Lokasi'], ['detail', 'Detail & Perbaikan']];
+    const node = el('div', {}, el('div', { class: 'toolbar' }, chipsBar, modSel,
+      el('label', { class: 'checkline small' }, hideSupCb, 'Sembunyikan FP/Accepted'), search, info), tableHost);
+    const cols = [['severity', 'Severity'], ['title', 'Temuan'], ['module', 'Modul'], ['owasp', 'OWASP / CWE'], ['location', 'Lokasi'], ['detail', 'Detail & Perbaikan'], ['triage_status', 'Triage']];
 
     function drawChips() {
       const counts = S.results.counts || {};
@@ -890,11 +951,12 @@
       }
       const { sevs, module, q, sortKey, sortDir } = S.f;
       let rows = all.filter((f) => (!sevs.size || sevs.has(f.severity)) && (!module || f.module === module) &&
+        (!hideSuppressed || !['false_positive', 'accepted_risk'].includes(f.triage_status || 'open')) &&
         (!q || `${f.title} ${f.location} ${f.detail} ${f.module}`.toLowerCase().includes(q)));
       rows = rows.slice().sort((a, b) => {
         const r = sortKey === 'severity'
           ? (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9)
-          : String(a[sortKey]).localeCompare(String(b[sortKey]));
+          : String(a[sortKey] || '').localeCompare(String(b[sortKey] || ''));
         return r * sortDir;
       });
       info.textContent = rows.length === all.length ? `${all.length} temuan` : `${rows.length} dari ${all.length} temuan`;
@@ -902,15 +964,34 @@
         class: 'sortable', 'aria-sort': sortKey === k ? (sortDir > 0 ? 'ascending' : 'descending') : 'none',
         onclick: () => { if (S.f.sortKey === k) S.f.sortDir *= -1; else { S.f.sortKey = k; S.f.sortDir = 1; } drawTable(); },
       }, label, sortKey === k ? el('span', { class: 'arrow' }, sortDir > 0 ? '▲' : '▼') : null)));
-      const body = rows.map((f) => el('tr', {},
-        el('td', {}, sevBadge(f.severity)),
-        el('td', {}, el('strong', {}, f.title)),
-        el('td', { class: 'nowrap' }, el('button', { type: 'button', class: 'link-btn', title: 'Buka hasil modul', onclick: () => openModule(f.module) }, f.module)),
-        el('td', { class: 'nowrap' }, refCell(f)),
-        el('td', { class: 'loc' }, copyable(f.location)),
-        el('td', { class: 'wrap' }, detailCell(f))));
+      const TRIAGE_OPTS = [['open', 'Open'], ['false_positive', 'False Positive'], ['accepted_risk', 'Accepted Risk'], ['fixed', 'Fixed']];
+      const body = rows.map((f) => {
+        const st = f.triage_status || 'open';
+        const isSup = st === 'false_positive' || st === 'accepted_risk';
+        const sel = f.fingerprint ? el('select', {
+          class: 'triage-sel', 'aria-label': 'Status triage',
+          onchange: async (e) => {
+            const nextStatus = e.target.value;
+            try {
+              await api('/api/triage', { method: 'POST', body: { fingerprint: f.fingerprint, status: nextStatus, target: f.location || '' } });
+              f.triage_status = nextStatus;
+              f.suppressed = nextStatus === 'false_positive' || nextStatus === 'accepted_risk';
+              toast(`Triage diperbarui: ${nextStatus}`, 'ok');
+              drawTable();
+            } catch (err) { toast(err.message, 'error'); e.target.value = st; }
+          },
+        }, ...TRIAGE_OPTS.map(([v, lbl]) => el('option', { value: v, selected: st === v }, lbl))) : el('span', { class: 'muted small' }, '—');
+        return el('tr', { class: isSup ? 'suppressed-row' : '' },
+          el('td', {}, sevBadge(f.severity)),
+          el('td', {}, el('strong', {}, f.title)),
+          el('td', { class: 'nowrap' }, el('button', { type: 'button', class: 'link-btn', title: 'Buka hasil modul', onclick: () => openModule(f.module) }, f.module)),
+          el('td', { class: 'nowrap' }, refCell(f)),
+          el('td', { class: 'loc' }, copyable(f.location)),
+          el('td', { class: 'wrap' }, detailCell(f)),
+          el('td', { class: 'nowrap' }, sel));
+      });
       kids(tableHost, el('div', { class: 'table-wrap' }, el('table', { class: 'data' }, el('thead', {}, head),
-        el('tbody', {}, body.length ? body : el('tr', {}, el('td', { colspan: 6, class: 'muted' }, 'Tidak ada temuan yang cocok dengan filter.'))))));
+        el('tbody', {}, body.length ? body : el('tr', {}, el('td', { colspan: 7, class: 'muted' }, 'Tidak ada temuan yang cocok dengan filter.'))))));
     }
 
     function refresh() {
@@ -987,6 +1068,7 @@
       'Subdomain Enumeration': d.total_active, 'Port Scanner': d.total_open, 'Security Headers & Tech': (d.detected_technologies || []).length,
       'Web Crawler': d.total_endpoints, 'Directory Fuzzer': d.found_count, 'Misconfiguration Audit': '✓',
       'Template Vulnerability Audit': d.vulnerabilities_found, 'Threat Intelligence & CVE Hunter': d.cve_count, 'DAST Injection Audit': d.total_vulnerabilities,
+      'TLS/SSL Audit': (d.findings || []).length, 'DNS & Email Security': (d.findings || []).length, 'API Security Audit': (d.specs_found || []).length,
     };
     const v = map[key];
     return v == null ? '·' : v;
@@ -1048,7 +1130,8 @@
 
     'Security Headers & Tech'(d) {
       const audit = Object.entries(d.headers_audit || {});
-      const missing = audit.filter(([, v]) => v !== 'PASS').length;
+      const missing = audit.filter(([, v]) => v === 'MISSING').length;
+      const warnings = d.header_warnings || [];
       const pkgs = Object.entries(d.detected_packages || {});
       const banners = Object.entries(d.banner_versions || {});
       const cookies = d.cookie_issues || [];
@@ -1056,13 +1139,18 @@
         stats([
           ['Server', d.server, null, true], ['X-Powered-By', d.x_powered_by, null, true],
           ['Header hilang', d.missing_headers_count ?? missing, (d.missing_headers_count ?? missing) ? 'bad' : 'good'],
+          ['Header lemah', warnings.length, warnings.length ? 'warn' : 'good'],
           ['WAF', (d.waf_detected || []).join(', ') || 'Tidak terdeteksi', null, true],
         ]),
         d.final_url ? el('div', { class: 'muted small' }, 'URL akhir: ', extLink(d.final_url)) : null,
         section('Security headers', audit.length, audit.length
-          ? dataTable(['Header', 'Status', 'Rekomendasi'], audit.map(([h, v]) => [el('strong', { class: 'mono' }, h),
-            v === 'PASS' ? el('span', { class: 'badge sev-SECURE' }, 'PASS') : el('span', { class: 'badge sev-MEDIUM' }, 'MISSING'),
-            v === 'PASS' ? el('span', { class: 'muted' }, '—') : (HEADER_TIPS[h] || '-')]))
+          ? dataTable(['Header', 'Status', 'Rekomendasi / Catatan'], audit.map(([h, v]) => {
+            const w = warnings.find((x) => x.header === h);
+            const badge = v === 'PASS' ? el('span', { class: 'badge sev-SECURE' }, 'PASS')
+              : v === 'WEAK' ? el('span', { class: 'badge sev-WEAK' }, 'WEAK')
+              : el('span', { class: 'badge sev-MEDIUM' }, 'MISSING');
+            return [el('strong', { class: 'mono' }, h), badge, w ? w.issue : (v === 'PASS' ? el('span', { class: 'muted' }, '—') : (HEADER_TIPS[h] || '-'))];
+          }))
           : empty('Tidak ada data header')),
         section('Teknologi terdeteksi', (d.detected_technologies || []).length, chips(d.detected_technologies, 'good')),
         (d.waf_detected || []).length ? section('WAF', d.waf_detected.length, chips(d.waf_detected, 'warn')) : null,
@@ -1079,9 +1167,26 @@
     'Web Crawler'(d) {
       const forms = d.forms || [];
       const maps = d.exposed_sourcemaps || [];
+      const secrets = d.exposed_secrets || [];
+      const mined = d.mined_parameters || [];
+      const csrfs = d.csrf_issues || [];
       return [
-        stats([['Halaman dikunjungi', d.pages_visited], ['Endpoint', d.total_endpoints ?? (d.endpoints || []).length], ['Form', forms.length],
-          ['Parameter', (d.parameters || []).length], ['Script JS', (d.scripts || []).length], ['SourceMap terekspos', maps.length, maps.length ? 'bad' : 'good']]),
+        stats([
+          ['Halaman', d.pages_visited], ['Endpoint', d.total_endpoints ?? (d.endpoints || []).length],
+          ['Form', forms.length], ['Parameter', (d.parameters || []).length],
+          ['Secret ditemukan', secrets.length, secrets.length ? 'bad' : 'good'],
+          ['Hidden param', mined.length, mined.length ? 'warn' : null],
+          ['SourceMap', maps.length, maps.length ? 'bad' : 'good'],
+        ]),
+        secrets.length ? section('Hardcoded Secrets ditemukan', secrets.length,
+          dataTable(['Severity', 'Tipe', 'Confidence', 'Sumber', 'Bukti (masked)'], secrets.map((s) => [
+            sevBadge(s.severity), el('strong', {}, s.type), `${s.confidence || '-'}${s.entropy ? ` (${s.entropy}b)` : ''}`,
+            copyable(s.source || '-'), mono(s.evidence || '-'),
+          ]))) : null,
+        csrfs.length ? section('Form POST tanpa token Anti-CSRF', csrfs.length,
+          dataTable(['Severity', 'Action', 'Detail'], csrfs.map((c) => [sevBadge(c.severity || 'LOW'), copyable(c.action), c.detail]))) : null,
+        mined.length ? section('Parameter tersembunyi (Param Miner)', mined.length,
+          dataTable(['Parameter', 'Sinyal', 'URL'], mined.map((m) => [mono(m.param), el('span', { class: 'chip warn' }, m.signal), copyable(m.url || '-')]))) : null,
         maps.length ? section('SourceMap terekspos', maps.length, dataTable(['URL', 'Jumlah source', 'Contoh path'], maps.map((m) => [extLink(m.url), m.sources_count, (m.sample_sources || []).slice(0, 5).join(', ')]))) : null,
         section('Parameter', (d.parameters || []).length, chips(d.parameters)),
         section('Form HTML', forms.length, forms.length
@@ -1157,6 +1262,67 @@
             el('span', { class: `chip ${f.confidence === 'confirmed' ? 'good' : ''}` }, f.confidence || 'likely'),
             el('span', { class: 'mono' }, `${f.method || '-'} · ${f.param || '-'}`), copyable(f.url), f.evidence || '-']), { filter: true })
           : empty('Tidak ada injeksi terdeteksi', 'Tidak ada anomali SQLi, XSS, LFI, SSTI, command injection, maupun open redirect.', true)),
+      ];
+    },
+
+    'TLS/SSL Audit'(d) {
+      const fs = d.findings || [];
+      if (d.tls_enabled === false) {
+        return [
+          notice('warn', d.note || d.error || 'TLS tidak aktif pada target ini.'),
+          fs.length ? section('Temuan TLS', fs.length, dataTable(['Severity', 'Temuan', 'Detail'], fs.map((f) => [sevBadge(f.severity), el('strong', {}, f.name), f.evidence || '-']))) : null,
+        ];
+      }
+      return [
+        stats([
+          ['Protokol', d.protocol, null, true],
+          ['Cipher', d.cipher, null, true],
+          ['Sisa hari', d.days_remaining ?? '-', d.days_remaining != null && d.days_remaining <= 30 ? 'bad' : 'good'],
+          ['Chain valid', d.verified ? 'Ya' : 'Tidak', d.verified ? 'good' : 'bad', true],
+          ['SAN', d.san_count ?? (d.sans || []).length],
+        ]),
+        section('Detail Sertifikat', null, dataTable(['Properti', 'Nilai'], [
+          ['Subject CN', mono(d.subject_cn || '-')],
+          ['Issuer', mono(d.issuer_cn || '-')],
+          ['Berlaku mulai', d.not_before || '-'],
+          ['Kedaluwarsa', d.not_after || '-'],
+        ])),
+        (d.sans || []).length ? section('Subject Alternative Names (SAN)', d.sans.length, chips(d.sans)) : null,
+        section('Temuan TLS/SSL', fs.length, fs.length
+          ? dataTable(['Severity', 'Temuan', 'Detail'], fs.map((f) => [sevBadge(f.severity), el('strong', {}, f.name), f.evidence || '-']))
+          : empty('Konfigurasi TLS & sertifikat sehat', null, true)),
+      ];
+    },
+
+    'DNS & Email Security'(d) {
+      if (d.skipped) return [notice('info', `Audit DNS dilewati (${d.note || 'target lokal/IP'}).`)];
+      const fs = d.findings || [];
+      const dang = d.dangling_cnames || [];
+      return [
+        stats([
+          ['SPF', d.spf?.status || '-', d.spf?.status === 'CONFIGURED' ? 'good' : 'warn', true],
+          ['DMARC', d.dmarc?.status || '-', String(d.dmarc?.status || '').includes('STRICT') || String(d.dmarc?.status || '').includes('ENFORCED') ? 'good' : 'warn', true],
+          ['CAA', d.caa?.status || '-', d.caa?.status === 'CONFIGURED' ? 'good' : null, true],
+          ['Dangling CNAME', dang.length, dang.length ? 'bad' : 'good'],
+        ]),
+        (d.spf?.records || []).length ? section('Record SPF', d.spf.records.length, chips(d.spf.records)) : null,
+        (d.dmarc?.records || []).length ? section('Record DMARC', d.dmarc.records.length, chips(d.dmarc.records)) : null,
+        (d.mx || []).length ? section('MX Records', d.mx.length, chips(d.mx)) : null,
+        (d.ns || []).length ? section('NS Records', d.ns.length, chips(d.ns)) : null,
+        section('Temuan DNS & Email', fs.length, fs.length
+          ? dataTable(['Severity', 'Temuan', 'Lokasi', 'Detail'], fs.map((f) => [sevBadge(f.severity), el('strong', {}, f.name), mono(f.location || d.domain), f.evidence || '-']))
+          : empty('Konfigurasi DNS & email aman', null, true)),
+      ];
+    },
+
+    'API Security Audit'(d) {
+      const specs = d.specs_found || [];
+      const eps = d.endpoints || [];
+      return [
+        stats([['Spesifikasi ditemukan', specs.length, specs.length ? 'warn' : 'good'], ['Operasi API', eps.length], ['Vektor DAST JSON', (d.api_vectors || []).length]]),
+        specs.length ? section('OpenAPI / Swagger Specs', specs.length, dataTable(['Judul', 'Versi', 'Endpoint', 'Vektor', 'URL'],
+          specs.map((s) => [el('strong', {}, s.title), mono(s.version), s.endpoints_count, s.vectors_count, extLink(s.url)]))) : null,
+        eps.length ? section('Operasi API terdeteksi', eps.length, listBox(eps, { placeholder: 'Filter operasi API…' })) : null,
       ];
     },
   };
@@ -1300,10 +1466,50 @@
   function viewTemplates(_m, life) {
     const grid = el('div', { class: 'tmpl-grid' }, el('div', { class: 'card' }, el('div', { class: 'skeleton' })));
     const chipsBar = el('div', { class: 'chips' });
-    const search = el('input', { type: 'search', class: 'grow', placeholder: 'Cari nama, path, kategori…', 'aria-label': 'Cari template', 'data-search': '' });
+    const search = el('input', { type: 'search', class: 'grow', placeholder: 'Cari nama, path, tag, kategori…', 'aria-label': 'Cari template', 'data-search': '' });
     const info = el('span', { class: 'muted small' });
+
+    const sampleTpl = JSON.stringify({
+      id: 'custom_health_exposure',
+      name: 'Custom Internal Health Info',
+      severity: 'LOW',
+      category: 'Information Disclosure',
+      tags: ['custom', 'api'],
+      request: { method: 'GET', path: '/healthz' },
+      matchers: [
+        { type: 'status', values: [200] },
+        { type: 'word', words: ['"status"', 'ok'], condition: 'and' },
+      ],
+      description: 'Internal health endpoint exposes diagnostic metadata.',
+    }, null, 2);
+    const tplArea = el('textarea', { value: sampleTpl, spellcheck: 'false' });
+    const tplStatus = el('div', {});
+    const playground = el('details', { class: 'advanced tpl-editor' },
+      el('summary', {}, 'Template Playground — Validasi & Tambah Rule Kustom'),
+      el('div', { class: 'advanced-body' },
+        tplArea,
+        el('div', { class: 'toolbar' },
+          btn('Validasi Skema', { onclick: async () => {
+            try {
+              const obj = JSON.parse(tplArea.value);
+              const res = await api('/api/templates/validate', { method: 'POST', body: obj });
+              kids(tplStatus, res.valid ? notice('ok', 'Template valid dan siap dipakai!') : notice('error', res.errors.join(' · ')));
+            } catch (err) { kids(tplStatus, notice('error', err.message)); }
+          } }),
+          btn('Simpan ke Custom Templates', { kind: 'primary', onclick: async () => {
+            try {
+              const obj = JSON.parse(tplArea.value);
+              const res = await api('/api/templates', { method: 'POST', body: obj });
+              kids(tplStatus, notice('ok', `Template disimpan sebagai ${res.saved}`));
+              toast('Template kustom tersimpan', 'ok');
+              loadTemplatesList();
+            } catch (err) { kids(tplStatus, notice('error', err.message)); }
+          } })),
+        tplStatus));
+
     app.append(el('div', { class: 'page' },
-      pageHead({ title: 'Template Deteksi', sub: 'Rule JSON yang dipakai modul 7 (Critical & High Vulnerability Scanner). Tambah file baru di folder templates/.' }),
+      pageHead({ title: 'Template Deteksi (Engine v2)', sub: 'Rule JSON modul 7 mendukung multi-step, extractor, size/duration matcher, tag filter & custom rules.' }),
+      playground,
       el('div', { class: 'toolbar' }, chipsBar, search, info), grid));
 
     let all = [];
@@ -1319,26 +1525,154 @@
       }, s, el('span', { class: 'n' }, counts[s]))));
       const q = search.value.trim().toLowerCase();
       const list = all.filter((t) => (!sel.size || sel.has(String(t.severity).toUpperCase())) &&
-        (!q || JSON.stringify([t.name, t.id, t.category, t.request, t.description]).toLowerCase().includes(q)));
+        (!q || JSON.stringify([t.name, t.id, t.category, t.tags, t.request, t.requests, t.description]).toLowerCase().includes(q)));
       info.textContent = `${list.length} dari ${all.length} template`;
       kids(grid, ...(list.length ? list.map(templateCard) : [empty('Tidak ada template yang cocok')]));
     }
 
-    api('/api/templates').then(({ templates }) => { if (life.alive) { all = templates; draw(); } })
-      .catch((e) => kids(grid, notice('error', e.message)));
+    function loadTemplatesList() {
+      api('/api/templates').then(({ templates }) => { if (life.alive) { all = templates; draw(); } })
+        .catch((e) => kids(grid, notice('error', e.message)));
+    }
+    loadTemplatesList();
+  }
+
+  // ================================================================== VIEW: monitoring & trends
+  function renderTrendSvg(points) {
+    if (!points || points.length < 2) {
+      return el('div', { class: 'muted small' }, 'Minimal 2 pemindaian selesai diperlukan untuk menampilkan grafik tren risiko.');
+    }
+    const NS = 'http://www.w3.org/2000/svg';
+    const W = 720, H = 170, padL = 36, padR = 16, padT = 16, padB = 28;
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.setAttribute('class', 'trend-svg');
+    const mk = (tag, attrs) => {
+      const n = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+      return n;
+    };
+    const maxY = Math.max(100, ...points.map((p) => Number(p.risk_score || 0)));
+    const xOf = (i) => padL + (i / (points.length - 1)) * (W - padL - padR);
+    const yOf = (v) => padT + (1 - v / maxY) * (H - padT - padB);
+
+    for (const gridVal of [0, 50, 100]) {
+      const y = yOf(gridVal);
+      svg.append(mk('line', { x1: padL, y1: y, x2: W - padR, y2: y, stroke: '#1f2b47', 'stroke-width': 1 }));
+      const lbl = mk('text', { x: 4, y: y + 4, fill: '#8193b2', 'font-size': 10 });
+      lbl.textContent = String(gridVal);
+      svg.append(lbl);
+    }
+
+    const coords = points.map((p, i) => [xOf(i), yOf(Number(p.risk_score || 0))]);
+    const areaD = `M ${coords[0][0]} ${yOf(0)} ` + coords.map(([x, y]) => `L ${x} ${y}`).join(' ') + ` L ${coords[coords.length - 1][0]} ${yOf(0)} Z`;
+    svg.append(mk('path', { d: areaD, fill: 'rgba(56,189,248,0.12)' }));
+    svg.append(mk('polyline', { fill: 'none', stroke: '#38bdf8', 'stroke-width': 2.2, points: coords.map(([x, y]) => `${x},${y}`).join(' ') }));
+
+    points.forEach((p, i) => {
+      const [cx, cy] = coords[i];
+      const dot = mk('circle', { cx, cy, r: 4, fill: p.risk_score >= 60 ? '#f87171' : p.risk_score >= 25 ? '#fbbf24' : '#34d399', stroke: '#0a0f1c', 'stroke-width': 1.5 });
+      const title = document.createElementNS(NS, 'title');
+      title.textContent = `${p.domain || p.target} · Risk ${p.risk_score} (${p.total} temuan) · ${fmtDate(p.created)}`;
+      dot.append(title);
+      svg.append(dot);
+    });
+    return el('div', { class: 'trend-wrap' }, svg);
+  }
+
+  function viewMonitor(_m, life) {
+    const trendBox = el('div', { class: 'card stack' }, el('h3', {}, 'Tren Risk Score (SQLite)'), el('div', { class: 'skeleton' }));
+    const schedList = el('div', { class: 'stack' }, el('div', { class: 'skeleton' }));
+    const histBox = el('div', { class: 'card stack' }, el('h3', {}, 'Riwayat Pemindaian Permanen (SQLite)'), el('div', { class: 'skeleton' }));
+
+    const sTarget = el('input', { type: 'text', placeholder: 'example.com', spellcheck: 'false' });
+    const sInterval = el('input', { type: 'number', min: 1, max: 43200, value: '60' });
+    const sPreset = el('select', {}, ...state.meta.presets.map((p) => el('option', { value: p.id }, `${p.name} (${p.modules.join(',')})`)));
+    const sNotify = el('input', { type: 'text', placeholder: 'telegram, discord, slack, webhook (opsional)' });
+    const schedForm = el('form', { class: 'card stack', onsubmit: async (e) => {
+      e.preventDefault();
+      const target = sTarget.value.trim();
+      if (!target) { toast('Target wajib diisi', 'error'); return; }
+      const preset = state.meta.presets.find((p) => p.id === sPreset.value) || state.meta.presets[0];
+      try {
+        await api('/api/schedules', { method: 'POST', body: {
+          target, modules: preset.modules, interval_minutes: Number(sInterval.value || 60),
+          notify_channels: sNotify.value, authorized: true,
+        } });
+        sTarget.value = '';
+        toast('Jadwal monitoring ditambahkan', 'ok');
+        loadAll();
+      } catch (err) { toast(err.message, 'error'); }
+    } },
+      el('h3', {}, 'Tambah Jadwal Continuous Monitoring'),
+      el('div', { class: 'fields-grid' },
+        el('div', { class: 'field' }, el('label', {}, 'Target'), sTarget),
+        el('div', { class: 'field' }, el('label', {}, 'Preset Modul'), sPreset),
+        el('div', { class: 'field' }, el('label', {}, 'Interval (menit)'), sInterval),
+        el('div', { class: 'field' }, el('label', {}, 'Alert Diff Channel'), sNotify)),
+      el('div', { class: 'submit-bar' },
+        el('span', { class: 'muted small' }, 'Hanya mengirim notifikasi jika ditemukan temuan baru atau regresi dibanding scan sebelumnya.'),
+        btn('Simpan Jadwal', { kind: 'primary', type: 'submit', ico: 'plus' })));
+
+    app.append(el('div', { class: 'page' },
+      pageHead({ title: 'Monitoring & Tren Risiko', sub: 'Riwayat permanen berbasis SQLite, grafik tren risiko, dan jadwal scan otomatis dengan diff alert.',
+        actions: [btn('Muat ulang', { ico: 'refresh', onclick: loadAll })] }),
+      trendBox,
+      schedForm,
+      el('div', { class: 'card stack' }, el('h3', {}, 'Jadwal Aktif'), schedList),
+      histBox));
+
+    async function loadAll() {
+      try {
+        const [tr, sc, hi] = await Promise.all([api('/api/trends?limit=30'), api('/api/schedules'), api('/api/history?limit=40')]);
+        if (!life.alive) return;
+        kids(trendBox, el('h3', {}, 'Tren Risk Score (SQLite)'), renderTrendSvg(tr.points || []));
+
+        const schedules = sc.schedules || [];
+        kids(schedList, schedules.length
+          ? dataTable(['Target', 'Modul', 'Interval', 'Run Terakhir', 'Diff Terakhir', 'Aksi'], schedules.map((s) => [
+            mono(s.target), chips(s.modules), `${s.interval_minutes} mnt`, s.last_run ? ago(s.last_run) : 'Belum pernah',
+            s.last_diff ? `+${s.last_diff.new} baru · ${s.last_diff.regressed} reg · −${s.last_diff.fixed} fix` : '-',
+            el('span', { class: 'file-links' },
+              btn('Jalankan', { size: 'sm', ico: 'play', onclick: async () => {
+                try { const j = await api(`/api/schedules/${s.id}/run`, { method: 'POST', body: {} }); toast('Scan terjadwal dimulai', 'ok'); location.hash = `#/scans/${j.id}`; }
+                catch (err) { toast(err.message, 'error'); }
+              } }),
+              btn('Hapus', { size: 'sm', kind: 'danger', onclick: async () => {
+                try { await api(`/api/schedules/${s.id}`, { method: 'DELETE' }); toast('Jadwal dihapus', 'ok'); loadAll(); }
+                catch (err) { toast(err.message, 'error'); }
+              } })),
+          ]))
+          : empty('Belum ada jadwal monitoring', 'Tambahkan jadwal di atas untuk memantau target secara berkala.'));
+
+        const scans = hi.scans || [];
+        kids(histBox, el('h3', {}, 'Riwayat Pemindaian Permanen (SQLite)'), scans.length
+          ? dataTable(['Status', 'Target', 'Risk', 'Temuan', 'HTTP Req', 'Waktu'], scans.map((s) => [
+            statusBadge(s.status), mono(s.domain || s.target), riskBadge(s.risk_score), miniSev(s.counts),
+            s.telemetry?.requests ? `${s.telemetry.requests} (${s.telemetry.avg_latency_ms || 0}ms)` : '-',
+            fmtDate(s.created),
+          ]), { filter: true, placeholder: 'Filter riwayat target…' })
+          : empty('Belum ada riwayat scan tersimpan di SQLite'));
+      } catch (err) {
+        if (life.alive) kids(trendBox, notice('error', err.message));
+      }
+    }
+    loadAll();
   }
 
   function templateCard(t) {
-    const req = t.request || {};
+    const req = t.request || (Array.isArray(t.requests) && t.requests[0]) || {};
+    const stepNote = Array.isArray(t.requests) && t.requests.length > 1 ? ` (${t.requests.length} steps)` : '';
     const matchers = (t.matchers || []).map((m) => {
-      const vals = m.values || m.words || m.regex || m.patterns || (m.name ? [`${m.name}${m.value ? ': ' + m.value : ''}`] : []);
+      const vals = m.values || m.words || m.regex || m.patterns || (m.min != null || m.max != null ? [`${m.min ?? 0}..${m.max ?? '∞'} B`] : m.min_ms != null ? [`>=${m.min_ms}ms`] : (m.name ? [`${m.name}${m.value ? ': ' + m.value : ''}`] : []));
       const list = Array.isArray(vals) ? vals : [vals];
       return el('li', {}, el('b', {}, m.type || 'matcher'), m.condition ? ` (${m.condition})` : '', m.negative ? ' [negatif]' : '', ': ',
         list.slice(0, 4).map((v, i) => [i ? ', ' : '', el('code', {}, typeof v === 'object' ? JSON.stringify(v) : String(v))]), list.length > 4 ? ` +${list.length - 4}` : '');
     });
     return el('article', { class: 'card tmpl' },
-      el('div', { class: 'top' }, el('div', {}, el('h3', {}, t.name || t.id), el('div', { class: 'muted small' }, t.category || '-', ' · ', el('span', { class: 'mono' }, t.file))), sevBadge(t.severity)),
-      el('div', { class: 'req' }, el('b', {}, req.method || 'GET'), req.path || '/'),
+      el('div', { class: 'top' }, el('div', {}, el('h3', {}, t.name || t.id, t.custom ? [' ', el('span', { class: 'tag tag-passive' }, 'custom')] : null), el('div', { class: 'muted small' }, t.category || '-', ' · ', el('span', { class: 'mono' }, t.file))), sevBadge(t.severity)),
+      el('div', { class: 'req' }, el('b', {}, req.method || 'GET'), (req.path || '/') + stepNote),
+      (t.tags && t.tags.length) ? chips(t.tags) : null,
       t.description ? el('div', { class: 'small' }, t.description) : null,
       matchers.length ? el('ul', {}, matchers) : null,
       el('details', {}, el('summary', {}, 'Lihat JSON'), el('pre', { class: 'json' }, JSON.stringify(t, null, 2))));
@@ -1350,10 +1684,11 @@
       const s = await api('/api/status');
       state.lastStatus = s;
       const badge = document.getElementById('nav-running');
-      const n = (s.running ? 1 : 0) + s.queued;
+      const runningN = s.running_count ?? (s.running ? 1 : 0);
+      const n = runningN + s.queued;
       badge.hidden = !n;
       badge.textContent = n;
-      badge.title = s.running ? `Berjalan: ${s.running.target}${s.queued ? ` · ${s.queued} antre` : ''}` : '';
+      badge.title = runningN ? `Berjalan: ${runningN} scan${s.queued ? ` · ${s.queued} antre` : ''}` : '';
     } catch { /* indicator already updated */ }
   }
 
@@ -1369,7 +1704,7 @@
       if (e.key === 'Escape') e.target.blur();
       return;
     }
-    const go = { n: '#/new', s: '#/scans', r: '#/reports', t: '#/templates' }[e.key.toLowerCase()];
+    const go = { n: '#/new', s: '#/scans', r: '#/reports', t: '#/templates', m: '#/monitor' }[e.key.toLowerCase()];
     if (go) { e.preventDefault(); location.hash = go; return; }
     if (e.key === '/') {
       const s = app.querySelector('[data-search]:not([hidden]), input[type=search]');
@@ -1384,11 +1719,41 @@
   window.addEventListener('hashchange', render);
 
   // ------------------------------------------------------------------ boot
+  function renderAuthGate() {
+    const inp = el('input', { type: 'text', placeholder: 'Masukkan API Token (--auth-token)', autocomplete: 'off', spellcheck: 'false' });
+    const err = el('div', { class: 'err', hidden: true });
+    const form = el('form', { class: 'card stack auth-gate', onsubmit: async (e) => {
+      e.preventDefault();
+      err.hidden = true;
+      setAuthToken(inp.value.trim());
+      try {
+        state.meta = await api('/api/meta');
+        setServerState(true);
+        if (!location.hash) location.replace('#/new');
+        render();
+        refreshStatus();
+      } catch (ex) {
+        err.textContent = ex.message || 'Token ditolak.';
+        err.hidden = false;
+      }
+    } },
+      el('h2', {}, 'Autentikasi Dashboard'),
+      el('p', { class: 'muted small' }, 'Server dijalankan dengan proteksi --auth-token. Masukkan token untuk melanjutkan.'),
+      el('div', { class: 'field' }, inp, err),
+      btn('Masuk', { kind: 'primary', type: 'submit' }));
+    kids(app, form);
+    inp.focus();
+  }
+
   (async function boot() {
     try {
       state.meta = await api('/api/meta');
       setServerState(true);
     } catch (e) {
+      if (e.status === 401) {
+        renderAuthGate();
+        return;
+      }
       kids(app, el('div', { class: 'page' }, notice('error', e.message)));
       return;
     }

@@ -1,0 +1,23 @@
+{
+  "id": "composer_json_exposure",
+  "name": "PHP composer.json Exposure",
+  "severity": "LOW",
+  "category": "Information Disclosure",
+  "tags": ["php", "composer", "exposure"],
+  "request": {
+    "method": "GET",
+    "path": "/composer.json"
+  },
+  "matchers": [
+    {
+      "type": "status",
+      "values": [200]
+    },
+    {
+      "type": "word",
+      "condition": "and",
+      "words": ["\"require\"", "\"name\""]
+    }
+  ],
+  "description": "Publicly accessible composer.json exposes PHP dependencies, framework versions, and autoload paths."
+}

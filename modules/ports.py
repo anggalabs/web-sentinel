@@ -5,8 +5,9 @@ Reads server-speaks-first banners (SSH/FTP/SMTP) before probing client-speaks-fi
 
 import ssl
 import socket
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 
+from core.concurrency import ScanThreadPool
 from core.ui import print_info, print_success, print_warning, print_table, Colors
 from core.config import TOP_WEB_PORTS
 
@@ -70,7 +71,7 @@ def check_port(target_ip: str, target_host: str, port: int, service_name: str, t
     return None
 
 
-def run_port_scanner(target_host: str, ports_dict: dict = None, threads: int = 20, timeout: float = 1.5):
+def run_port_scanner(target_host: str, ports_dict: dict = None, threads: int = 20, timeout: float = 1.5, cancel_event=None):
     """Main runner for multi-threaded TCP Port & Banner Scanner."""
     ports_to_scan = ports_dict if ports_dict else TOP_WEB_PORTS
 
@@ -85,12 +86,14 @@ def run_port_scanner(target_host: str, ports_dict: dict = None, threads: int = 2
     print_info(f"Scanning {len(ports_to_scan)} common ports with {threads} threads...")
 
     open_ports = []
-    with ThreadPoolExecutor(max_workers=threads) as executor:
+    with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
         futures = {
             executor.submit(check_port, target_ip, target_host, port, svc, timeout): port
             for port, svc in ports_to_scan.items()
         }
         for future in as_completed(futures):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             res = future.result()
             if res:
                 open_ports.append(res)

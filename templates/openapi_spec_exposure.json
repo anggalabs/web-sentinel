@@ -1,0 +1,31 @@
+{
+  "id": "openapi_spec_exposure",
+  "name": "OpenAPI 3.x Specification Exposure",
+  "severity": "MEDIUM",
+  "category": "Information Disclosure",
+  "tags": ["api", "openapi", "swagger", "exposure"],
+  "request": {
+    "method": "GET",
+    "path": "/openapi.json"
+  },
+  "matchers": [
+    {
+      "type": "status",
+      "values": [200]
+    },
+    {
+      "type": "word",
+      "condition": "and",
+      "words": ["\"openapi\"", "\"paths\""]
+    }
+  ],
+  "extractors": [
+    {
+      "name": "openapi_version",
+      "part": "body",
+      "regex": ["\"openapi\"\\s*:\\s*\"([^\"]+)\""],
+      "group": 1
+    }
+  ],
+  "description": "Publicly accessible OpenAPI JSON specification reveals API endpoints, schemas, and internal routes."
+}

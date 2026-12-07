@@ -1,8 +1,14 @@
 """
-Lightweight High-Performance HTTP Client with Connection Pooling, Keep-Alive,
-Controlled Redirects, Rate-Limit Delay, Custom Headers/Cookies, and Upstream Proxy Support.
-Pure Python standard library (http.client, ssl, zlib) with zero dependencies.
-Supports Burp Suite, OWASP ZAP, and Corporate Proxies.
+High-Performance HTTP Client v2 (Pure Python Standard Library).
+
+Features:
+- Per-thread HTTP/HTTPS connection pooling & Keep-Alive
+- Bounded response reading (max_bytes) to prevent OOM on huge responses
+- Adaptive retry & HTTP 429/503 Retry-After throttling
+- Thread-safe automatic Cookie Jar with explicit header precedence
+- Cooperative cancellation via threading.Event (ScanCancelled)
+- Request telemetry (requests, errors, retries, throttled, latency, bytes, status histogram)
+- Upstream HTTP/HTTPS proxy tunneling (CONNECT) for Burp Suite / OWASP ZAP
 """
 
 import ssl
@@ -14,6 +20,9 @@ from contextlib import contextmanager
 from urllib.parse import urlparse, urljoin
 
 from core.config import DEFAULT_TIMEOUT, DEFAULT_USER_AGENT
+from core.concurrency import ScanCancelled
+
+DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB safety cap per response
 
 
 def normalize_url(target: str) -> str:
@@ -45,17 +54,90 @@ def _decode_content(content: bytes, encoding: str) -> bytes:
         if enc == "gzip":
             return zlib.decompress(content, 16 + zlib.MAX_WBITS)
         if enc == "deflate":
-            return zlib.decompress(content, -zlib.MAX_WBITS)
+            try:
+                return zlib.decompress(content, zlib.MAX_WBITS)
+            except zlib.error:
+                return zlib.decompress(content, -zlib.MAX_WBITS)
     except Exception:
         pass
     return content
+
+
+def _parse_cookie_pairs(header_val: str) -> dict:
+    """Parse 'a=1; b=2' Cookie header into an ordered dict."""
+    pairs = {}
+    for chunk in (header_val or "").split(";"):
+        if "=" in chunk:
+            k, v = chunk.split("=", 1)
+            k = k.strip()
+            if k:
+                pairs[k] = v.strip()
+    return pairs
+
+
+def _parse_retry_after(value: str, cap: float = 10.0) -> float:
+    """Parse numeric Retry-After header seconds, capped safely."""
+    if not value:
+        return 0.0
+    try:
+        secs = float(value.strip())
+        return max(0.0, min(secs, cap))
+    except (ValueError, TypeError):
+        return 0.0
+
+
+class HttpTelemetry:
+    """Thread-safe HTTP telemetry collector shareable across multiple sessions in one scan."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.started_at = time.monotonic()
+        self.requests = 0
+        self.errors = 0
+        self.retries = 0
+        self.throttled = 0
+        self.bytes_read = 0
+        self.total_latency_s = 0.0
+        self.status_counts = {}
+
+    def record(self, status: int = None, latency_s: float = 0.0, nbytes: int = 0,
+               error: bool = False, retry: bool = False, throttled: bool = False):
+        with self._lock:
+            if status is not None:
+                self.requests += 1
+                self.total_latency_s += max(0.0, latency_s)
+                self.bytes_read += max(0, nbytes)
+                code_key = str(status)
+                self.status_counts[code_key] = self.status_counts.get(code_key, 0) + 1
+            if error:
+                self.errors += 1
+            if retry:
+                self.retries += 1
+            if throttled:
+                self.throttled += 1
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            elapsed = max(0.001, time.monotonic() - self.started_at)
+            avg_ms = (self.total_latency_s / self.requests * 1000.0) if self.requests else 0.0
+            return {
+                "requests": self.requests,
+                "errors": self.errors,
+                "retries": self.retries,
+                "throttled": self.throttled,
+                "bytes_read": self.bytes_read,
+                "avg_latency_ms": round(avg_ms, 1),
+                "rps": round(self.requests / elapsed, 2),
+                "status_counts": dict(self.status_counts),
+            }
 
 
 class PersistentSession:
     """
     Maintains persistent HTTP/HTTPS connections per thread.
     Supports connection pooling, HTTP Keep-Alive, thread-safe rate limiting,
-    custom auth headers/cookies, optional redirect following, and HTTP proxy tunneling (CONNECT).
+    bounded response reads, adaptive 429/503 retries, Cookie Jar, telemetry,
+    cooperative cancellation, custom headers/cookies, redirects, and proxy tunneling.
     """
 
     def __init__(
@@ -67,18 +149,31 @@ class PersistentSession:
         delay: float = 0.0,
         follow_redirects: bool = False,
         max_redirects: int = 3,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        max_retries: int = 1,
+        use_cookie_jar: bool = True,
+        cancel_event: threading.Event = None,
+        telemetry: HttpTelemetry = None,
     ):
         self.timeout = timeout
         self.user_agent = user_agent or DEFAULT_USER_AGENT
         self.proxy_url = proxy_url
         self.default_headers = dict(default_headers) if default_headers else {}
         self.delay = max(0.0, float(delay or 0.0))
+        self._adaptive_delay = 0.0
         self.follow_redirects = follow_redirects
         self.max_redirects = max_redirects
+        self.max_bytes = max(1024, int(max_bytes or DEFAULT_MAX_BYTES))
+        self.max_retries = max(0, int(max_retries))
+        self.use_cookie_jar = bool(use_cookie_jar)
+        self.cancel_event = cancel_event
+        self.telemetry = telemetry if telemetry is not None else HttpTelemetry()
 
         self._local = threading.local()
         self._rate_lock = threading.Lock()
         self._conn_lock = threading.Lock()
+        self._cookie_lock = threading.Lock()
+        self._cookies = {}  # host_lower -> {name: value}
         self._tracked_conns = []
         self._next_allowed_time = 0.0
 
@@ -94,20 +189,70 @@ class PersistentSession:
             self.proxy_host = parsed_proxy.hostname
             self.proxy_port = parsed_proxy.port or 8080
 
+    def _sleep_cancelable(self, seconds: float):
+        if seconds <= 0:
+            return
+        if self.cancel_event is not None:
+            if self.cancel_event.wait(seconds):
+                raise ScanCancelled("Scan dibatalkan oleh pengguna.")
+        else:
+            time.sleep(seconds)
+
+    def _check_cancelled(self):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise ScanCancelled("Scan dibatalkan oleh pengguna.")
+
     def _wait_rate_limit(self):
-        """Enforce global inter-request delay safely across worker threads."""
-        if self.delay <= 0:
+        """Enforce global inter-request delay (configured + adaptive) safely across threads."""
+        self._check_cancelled()
+        effective_delay = max(self.delay, self._adaptive_delay)
+        if effective_delay <= 0:
             return
         with self._rate_lock:
             now = time.monotonic()
             wait_for = self._next_allowed_time - now
             if wait_for > 0:
-                self._next_allowed_time += self.delay
+                self._next_allowed_time += effective_delay
             else:
-                self._next_allowed_time = now + self.delay
+                self._next_allowed_time = now + effective_delay
                 wait_for = 0.0
         if wait_for > 0:
-            time.sleep(wait_for)
+            self._sleep_cancelable(wait_for)
+
+    def _store_cookies(self, host: str, set_cookies: list):
+        if not self.use_cookie_jar or not host or not set_cookies:
+            return
+        hkey = host.lower()
+        with self._cookie_lock:
+            bucket = self._cookies.setdefault(hkey, {})
+            for raw in set_cookies:
+                first = raw.split(";", 1)[0].strip()
+                if "=" in first:
+                    name, val = first.split("=", 1)
+                    name = name.strip()
+                    if name:
+                        bucket[name] = val.strip()
+
+    def _merged_cookie_header(self, host: str, explicit_cookie: str = None) -> str:
+        merged = {}
+        if self.use_cookie_jar and host:
+            with self._cookie_lock:
+                merged.update(self._cookies.get(host.lower(), {}))
+        if explicit_cookie:
+            merged.update(_parse_cookie_pairs(explicit_cookie))
+        if not merged:
+            return ""
+        return "; ".join(f"{k}={v}" for k, v in merged.items())
+
+    def get_cookies(self, host: str = None) -> dict:
+        with self._cookie_lock:
+            if host:
+                return dict(self._cookies.get(host.lower(), {}))
+            return {h: dict(v) for h, v in self._cookies.items()}
+
+    def stats(self) -> dict:
+        """Return HTTP request telemetry summary."""
+        return self.telemetry.snapshot()
 
     def _get_connection(self, host: str, port: int, is_ssl: bool):
         if not hasattr(self._local, "connections"):
@@ -171,11 +316,20 @@ class PersistentSession:
         if hasattr(self._local, "connections") and key in self._local.connections:
             del self._local.connections[key]
 
-    def _send_once(self, method: str, url: str, headers=None, body=None) -> dict:
+    def _read_bounded(self, resp, limit: int) -> tuple:
+        """Read at most `limit` bytes from HTTPResponse; return (bytes, truncated)."""
+        data = resp.read(limit + 1)
+        if len(data) > limit:
+            return data[:limit], True
+        return data, False
+
+    def _send_once(self, method: str, url: str, headers=None, body=None, max_bytes: int = None) -> dict:
+        self._check_cancelled()
         parsed = urlparse(url)
         is_ssl = parsed.scheme == "https"
         host = parsed.hostname
         port = parsed.port or (443 if is_ssl else 80)
+        read_limit = max(1024, int(max_bytes or self.max_bytes))
 
         if self.proxy_host and not is_ssl:
             path = url
@@ -195,35 +349,78 @@ class PersistentSession:
         if headers:
             req_headers.update(headers)
 
-        self._wait_rate_limit()
-        conn = self._get_connection(host, port, is_ssl)
+        # Merge automatic cookie jar with explicit Cookie header (case-insensitive lookup)
+        cookie_key = next((k for k in req_headers if k.lower() == "cookie"), None)
+        explicit_cookie = req_headers.get(cookie_key) if cookie_key else None
+        merged_cookie = self._merged_cookie_header(host, explicit_cookie)
+        if merged_cookie:
+            req_headers[cookie_key or "Cookie"] = merged_cookie
 
-        try:
-            conn.request(method, path, body=body, headers=req_headers)
-            resp = conn.getresponse()
-            raw_bytes = resp.read()
-        except Exception:
-            # Reconnect once on broken keep-alive socket
-            self._drop_connection(host, port, is_ssl, conn)
-            new_conn = self._get_connection(host, port, is_ssl)
-            new_conn.request(method, path, body=body, headers=req_headers)
-            resp = new_conn.getresponse()
-            raw_bytes = resp.read()
+        attempts = self.max_retries + 1
+        last_exc = None
 
-        resp_headers = dict(resp.getheaders())
-        headers_lower = {k.lower(): v for k, v in resp_headers.items()}
-        set_cookies = resp.headers.get_all("Set-Cookie") or []
-        content = _decode_content(raw_bytes, headers_lower.get("content-encoding", ""))
+        for attempt in range(attempts):
+            self._wait_rate_limit()
+            conn = self._get_connection(host, port, is_ssl)
+            t0 = time.monotonic()
+            truncated = False
 
-        return {
-            "status": resp.status,
-            "headers": resp_headers,
-            "headers_lower": headers_lower,
-            "set_cookies": set_cookies,
-            "body": content.decode("utf-8", errors="ignore"),
-            "bytes": content,
-            "url": url,
-        }
+            try:
+                conn.request(method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw_bytes, truncated = self._read_bounded(resp, read_limit)
+                elapsed = time.monotonic() - t0
+            except ScanCancelled:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                self._drop_connection(host, port, is_ssl, conn)
+                if attempt + 1 < attempts:
+                    self.telemetry.record(retry=True)
+                    # Immediate reconnect on first broken keep-alive, brief backoff after
+                    if attempt > 0:
+                        self._sleep_cancelable(min(0.4 * (2 ** (attempt - 1)), 2.0))
+                    continue
+                self.telemetry.record(error=True)
+                raise
+
+            if truncated:
+                # Discard connection so unread trailing body does not poison keep-alive stream
+                self._drop_connection(host, port, is_ssl, conn)
+
+            resp_headers = dict(resp.getheaders())
+            headers_lower = {k.lower(): v for k, v in resp_headers.items()}
+            set_cookies = resp.headers.get_all("Set-Cookie") or []
+            self._store_cookies(host, set_cookies)
+
+            content = _decode_content(raw_bytes, headers_lower.get("content-encoding", ""))
+            self.telemetry.record(status=resp.status, latency_s=elapsed, nbytes=len(raw_bytes))
+
+            # Handle rate-limiting (429) or transient 503 with bounded retry & adaptive backoff
+            if resp.status in (429, 503) and attempt + 1 < attempts:
+                self.telemetry.record(retry=True, throttled=(resp.status == 429))
+                if resp.status == 429:
+                    with self._rate_lock:
+                        self._adaptive_delay = min(max(self._adaptive_delay + 0.25, 0.25), 3.0)
+                retry_after = _parse_retry_after(headers_lower.get("retry-after", ""), cap=5.0)
+                wait_s = retry_after if retry_after > 0 else min(0.5 * (2 ** attempt), 3.0)
+                self._sleep_cancelable(wait_s)
+                continue
+
+            return {
+                "status": resp.status,
+                "headers": resp_headers,
+                "headers_lower": headers_lower,
+                "set_cookies": set_cookies,
+                "body": content.decode("utf-8", errors="ignore"),
+                "bytes": content,
+                "truncated": truncated,
+                "elapsed": elapsed,
+                "url": url,
+            }
+
+        self.telemetry.record(error=True)
+        raise last_exc
 
     def request(
         self,
@@ -232,6 +429,7 @@ class PersistentSession:
         headers=None,
         body=None,
         follow_redirects: bool = None,
+        max_bytes: int = None,
     ) -> dict:
         """Execute an HTTP request, optionally following redirects up to max_redirects."""
         should_follow = self.follow_redirects if follow_redirects is None else follow_redirects
@@ -241,7 +439,9 @@ class PersistentSession:
         redirects = 0
 
         while True:
-            resp = self._send_once(current_method, current_url, headers=headers, body=current_body)
+            resp = self._send_once(
+                current_method, current_url, headers=headers, body=current_body, max_bytes=max_bytes
+            )
             if not should_follow or resp["status"] not in (301, 302, 303, 307, 308):
                 return resp
 

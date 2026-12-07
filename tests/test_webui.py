@@ -89,7 +89,7 @@ class WebDashboardTests(unittest.TestCase):
 
         status, meta = self.get_json("/api/meta")
         self.assertEqual(status, 200)
-        self.assertEqual([m["id"] for m in meta["modules"]], [str(i) for i in range(1, 10)])
+        self.assertEqual([m["id"] for m in meta["modules"]], [str(i) for i in range(1, 12)])
         self.assertTrue(meta["presets"])
 
     def test_host_header_and_csrf_protection(self):

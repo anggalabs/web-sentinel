@@ -1,28 +1,39 @@
 """
-Template-Based Vulnerability Scanner Engine.
-Loads JSON detection templates and executes them using PersistentSession.
-Supports status, word, regex, header/location, and negative matchers.
+Template-Based Vulnerability Scanner Engine v2.
+Loads JSON detection templates and executes them using PersistentSession & ScanThreadPool.
+
+v2 Capabilities:
+- Matchers: status, word, header/location, regex, size (min/max/values), duration (ms), negative
+- Extractors: regex capture groups for reports & step-to-step variable chaining
+- Multi-step chained requests (`requests: [...]`) alongside single `request: {...}`
+- Dynamic template variables: {{BaseURL}}, {{RootURL}}, {{Hostname}}, {{Host}} + extracted vars
+- Tag & severity filtering (`tags`, `severities`) + custom `--templates-dir`
+- Built-in template schema validator (`validate_template`)
 """
 
 import os
 import re
 import sys
 import json
-from urllib.parse import urljoin
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urljoin, urlparse
+from concurrent.futures import as_completed
 
 from core.config import DEFAULT_TIMEOUT
+from core.concurrency import ScanThreadPool, ScanCancelled
 from core.http_client import PersistentSession, managed_session, normalize_url
 from core.ui import print_info, print_warning, print_danger, print_success, print_table, Colors
 
+VALID_SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}
+VALID_MATCHER_TYPES = {"status", "word", "header", "regex", "size", "duration"}
+
 
 def _resolve_templates_dir() -> str:
-    """Find the templates/ directory across source checkout and pip-installed layouts."""
+    """Find the bundled templates/ directory across source checkout and pip-installed layouts."""
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = [
-        os.path.join(os.path.dirname(here), "templates"),  # source checkout: ../templates
-        os.path.join(here, "templates"),                   # packaged alongside modules/
-        os.path.join(sys.prefix, "templates"),             # data_files install
+        os.path.join(os.path.dirname(here), "templates"),
+        os.path.join(here, "templates"),
+        os.path.join(sys.prefix, "templates"),
     ]
     env_dir = os.environ.get("WEBSENTINEL_TEMPLATES_DIR")
     if env_dir:
@@ -33,24 +44,124 @@ def _resolve_templates_dir() -> str:
     return candidates[0]
 
 
-def load_templates(templates_dir: str = None) -> list:
-    """Load all detection template definitions from the templates folder."""
-    if not templates_dir:
-        templates_dir = _resolve_templates_dir()
+def validate_template(tmpl: dict) -> tuple:
+    """Validate a JSON detection template schema. Returns (is_valid: bool, errors: list)."""
+    errors = []
+    if not isinstance(tmpl, dict):
+        return False, ["Template harus berupa objek JSON."]
+
+    for req_field in ("id", "name", "severity"):
+        if not tmpl.get(req_field):
+            errors.append(f"Field wajib '{req_field}' belum diisi.")
+
+    sev = str(tmpl.get("severity", "")).upper()
+    if sev and sev not in VALID_SEVERITIES:
+        errors.append(f"Severity tidak valid '{sev}' (pilih: {', '.join(sorted(VALID_SEVERITIES))}).")
+
+    has_single = isinstance(tmpl.get("request"), dict)
+    has_multi = isinstance(tmpl.get("requests"), list) and len(tmpl["requests"]) > 0
+    if not has_single and not has_multi:
+        errors.append("Template harus memiliki 'request' (objek) atau 'requests' (list non-kosong).")
+
+    steps = tmpl.get("requests") if has_multi else ([tmpl["request"]] if has_single else [])
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            errors.append(f"Step request #{idx + 1} harus berupa objek.")
+            continue
+        if not step.get("path"):
+            errors.append(f"Step request #{idx + 1} wajib memiliki 'path'.")
+
+    matchers = tmpl.get("matchers")
+    if not isinstance(matchers, list) or not matchers:
+        errors.append("Template wajib memiliki minimal satu matcher pada 'matchers'.")
+    else:
+        for idx, m in enumerate(matchers):
+            if not isinstance(m, dict):
+                errors.append(f"Matcher #{idx + 1} harus berupa objek.")
+                continue
+            mtype = str(m.get("type", "")).lower()
+            if mtype not in VALID_MATCHER_TYPES:
+                errors.append(f"Matcher #{idx + 1} tipe tidak dikenal: '{mtype}'.")
+            if mtype == "regex" or m.get("regex"):
+                for pat in m.get("regex") or []:
+                    try:
+                        re.compile(pat)
+                    except re.error as exc:
+                        errors.append(f"Regex matcher #{idx + 1} tidak valid ({pat}): {exc}")
+
+    return len(errors) == 0, errors
+
+
+def load_templates(
+    templates_dir: str = None,
+    extra_dirs: list = None,
+    tags: list = None,
+    severities: list = None,
+) -> list:
+    """Load detection templates from bundled + optional extra dirs with optional tag/severity filter."""
+    dirs = []
+    if templates_dir:
+        dirs.append(os.path.expanduser(templates_dir))
+    else:
+        dirs.append(_resolve_templates_dir())
+    for d in (extra_dirs or []):
+        if d:
+            exp = os.path.expanduser(d)
+            if exp not in dirs:
+                dirs.append(exp)
 
     templates = []
-    if not os.path.exists(templates_dir):
-        return templates
-
-    for fname in sorted(os.listdir(templates_dir)):
-        if fname.endswith(".json"):
-            path = os.path.join(templates_dir, fname)
+    seen_ids = set()
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for fname in sorted(os.listdir(d)):
+            if not fname.endswith(".json"):
+                continue
+            path = os.path.join(d, fname)
             try:
                 with open(path, "r", encoding="utf-8") as f:
-                    templates.append(json.load(f))
+                    tmpl = json.load(f)
+                tid = tmpl.get("id") or fname
+                if tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+                templates.append(tmpl)
             except Exception:
                 pass
+
+    if tags:
+        wanted_tags = {t.strip().lower() for t in tags if t and t.strip()}
+        if wanted_tags:
+            filtered = []
+            for t in templates:
+                t_tags = {str(x).lower() for x in (t.get("tags") or [])}
+                t_tags.add(str(t.get("category", "")).lower())
+                t_tags.add(str(t.get("id", "")).lower())
+                if t_tags & wanted_tags or any(wt in str(t.get("id", "")).lower() for wt in wanted_tags):
+                    filtered.append(t)
+            templates = filtered
+
+    if severities:
+        wanted_sev = {s.strip().upper() for s in severities if s and s.strip()}
+        if wanted_sev:
+            templates = [t for t in templates if str(t.get("severity", "")).upper() in wanted_sev]
+
     return templates
+
+
+def _render_vars(value, variables: dict):
+    """Replace {{VarName}} placeholders in strings, dicts, or lists."""
+    if isinstance(value, str):
+        out = value
+        for k, v in variables.items():
+            out = out.replace("{{" + k + "}}", str(v))
+        return out
+    if isinstance(value, dict):
+        return {k: _render_vars(v, variables) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_render_vars(v, variables) for v in value]
+    return value
 
 
 def _extract_target_text(resp: dict, matcher: dict) -> str:
@@ -76,7 +187,7 @@ def _match_condition(checks: list, condition: str) -> bool:
 
 
 def _eval_single_matcher(resp: dict, matcher: dict) -> bool:
-    """Evaluate a single status, word, header, or regex matcher."""
+    """Evaluate a single status, word, header, regex, size, or duration matcher."""
     mtype = matcher.get("type", "").lower()
     cond = matcher.get("condition", "or").lower()
     matched = False
@@ -105,16 +216,33 @@ def _eval_single_matcher(resp: dict, matcher: dict) -> bool:
         checks = [bool(re.search(p, target_text, flags)) for p in matcher.get("regex", [])]
         matched = _match_condition(checks, cond)
 
+    elif mtype == "size":
+        size = len(resp.get("bytes") if resp.get("bytes") is not None else resp.get("body", "").encode("utf-8"))
+        checks = []
+        if "values" in matcher:
+            checks.append(size in matcher["values"])
+        if "min" in matcher:
+            checks.append(size >= int(matcher["min"]))
+        if "max" in matcher:
+            checks.append(size <= int(matcher["max"]))
+        matched = all(checks) if checks else False
+
+    elif mtype == "duration":
+        ms = float(resp.get("elapsed", 0.0)) * 1000.0
+        checks = []
+        if "min_ms" in matcher:
+            checks.append(ms >= float(matcher["min_ms"]))
+        if "max_ms" in matcher:
+            checks.append(ms <= float(matcher["max_ms"]))
+        matched = all(checks) if checks else False
+
     if matcher.get("negative"):
         return not matched
     return matched
 
 
 def _run_extractors(resp: dict, extractors: list) -> list:
-    """Pull values out of a matched response (e.g. version strings, tokens).
-
-    Each extractor: {"part": body|header|all, "regex": [...], "group": 1, "name": "..."}.
-    Returns a capped, deduplicated list of '{name}: {value}' strings for the report."""
+    """Pull values out of a matched response (e.g. version strings, tokens)."""
     out = []
     for ex in extractors or []:
         target_text = _extract_target_text(resp, ex)
@@ -140,23 +268,74 @@ def _run_extractors(resp: dict, extractors: list) -> list:
     return out
 
 
-def evaluate_template(session: PersistentSession, base_url: str, template: dict):
-    """Execute template HTTP request and evaluate matchers."""
-    req_meta = template.get("request", {})
-    method = req_meta.get("method", "GET")
-    path = req_meta.get("path", "/")
-    target_url = urljoin(base_url, path)
-    follow = req_meta.get("follow_redirects", False)
+def _extract_step_vars(resp: dict, extract_vars: list, variables: dict):
+    """Extract variables from a multi-step response into `variables` for subsequent steps."""
+    for spec in extract_vars or []:
+        var_name = spec.get("name")
+        pattern = spec.get("regex")
+        if not var_name or not pattern:
+            continue
+        text = _extract_target_text(resp, spec)
+        group = spec.get("group", 1)
+        flags = re.I if spec.get("case_insensitive") else 0
+        try:
+            m = re.search(pattern, text, flags)
+            if m:
+                try:
+                    variables[var_name] = m.group(group).strip()
+                except IndexError:
+                    variables[var_name] = m.group(0).strip()
+        except re.error:
+            continue
 
-    try:
-        resp = session.request(
-            method,
-            target_url,
-            headers=req_meta.get("headers"),
-            body=req_meta.get("body"),
-            follow_redirects=follow,
-        )
-    except Exception:
+
+def evaluate_template(session: PersistentSession, base_url: str, template: dict):
+    """Execute single or multi-step template HTTP request(s) and evaluate matchers."""
+    parsed = urlparse(base_url)
+    root_url = f"{parsed.scheme}://{parsed.netloc}"
+    variables = {
+        "BaseURL": base_url.rstrip("/"),
+        "RootURL": root_url,
+        "Hostname": parsed.hostname or "",
+        "Host": parsed.netloc or parsed.hostname or "",
+    }
+
+    steps = template.get("requests")
+    if not isinstance(steps, list) or not steps:
+        steps = [template.get("request", {})]
+
+    last_resp = None
+    last_path = "/"
+    last_url = base_url
+
+    for step in steps:
+        method = _render_vars(step.get("method", "GET"), variables)
+        path = _render_vars(step.get("path", "/"), variables)
+        target_url = path if path.startswith(("http://", "https://")) else urljoin(base_url, path)
+        headers = _render_vars(step.get("headers"), variables)
+        body = _render_vars(step.get("body"), variables)
+        follow = step.get("follow_redirects", False)
+
+        try:
+            resp = session.request(
+                method,
+                target_url,
+                headers=headers,
+                body=body,
+                follow_redirects=follow,
+            )
+        except ScanCancelled:
+            raise
+        except Exception:
+            return None
+
+        last_resp = resp
+        last_path = path
+        last_url = target_url
+        if step.get("extract_vars"):
+            _extract_step_vars(resp, step["extract_vars"], variables)
+
+    if last_resp is None:
         return None
 
     matchers = template.get("matchers", [])
@@ -164,7 +343,7 @@ def evaluate_template(session: PersistentSession, base_url: str, template: dict)
         return None
 
     cond = template.get("matchers_condition", "and").lower()
-    results = [_eval_single_matcher(resp, m) for m in matchers]
+    results = [_eval_single_matcher(last_resp, m) for m in matchers]
     is_hit = all(results) if cond == "and" else any(results)
 
     if is_hit:
@@ -173,12 +352,13 @@ def evaluate_template(session: PersistentSession, base_url: str, template: dict)
             "name": template.get("name"),
             "severity": template.get("severity", "MEDIUM"),
             "category": template.get("category", "General"),
-            "path": path,
-            "url": target_url,
-            "status": resp["status"],
+            "tags": list(template.get("tags") or []),
+            "path": last_path,
+            "url": last_url,
+            "status": last_resp["status"],
             "description": template.get("description", ""),
         }
-        extracted = _run_extractors(resp, template.get("extractors", []))
+        extracted = _run_extractors(last_resp, template.get("extractors", []))
         if extracted:
             finding["extracted"] = extracted
         return finding
@@ -192,38 +372,54 @@ def run_template_scanner(
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
     templates_dir: str = None,
+    extra_templates_dirs: list = None,
+    tags: list = None,
+    severities: list = None,
+    cancel_event=None,
 ):
-    """Main runner for Template Vulnerability Scanner."""
+    """Main runner for Template Vulnerability Scanner v2."""
     base_url = normalize_url(base_url)
     if not base_url.endswith("/"):
         base_url += "/"
 
-    templates = load_templates(templates_dir=templates_dir)
+    templates = load_templates(
+        templates_dir=templates_dir,
+        extra_dirs=extra_templates_dirs,
+        tags=tags,
+        severities=severities,
+    )
     print_info(f"Loaded {len(templates)} security templates.")
     print_info(f"Executing Template Vulnerability Audit on: {Colors.BOLD}{base_url}{Colors.RESET}")
 
     findings = []
 
-    with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=False) as sess:
-        with ThreadPoolExecutor(max_workers=threads) as executor:
+    with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=False,
+                         cancel_event=cancel_event) as sess:
+        with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
             futures = {
                 executor.submit(evaluate_template, sess, base_url, tmpl): tmpl
                 for tmpl in templates
             }
             for future in as_completed(futures):
-                res = future.result()
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                try:
+                    res = future.result()
+                except ScanCancelled:
+                    break
                 if res:
                     findings.append(res)
                     sev = res["severity"]
+                    ext_info = f" ({', '.join(res['extracted'][:2])})" if res.get("extracted") else ""
                     if sev == "CRITICAL":
-                        print_danger(f"[{sev}] {res['name']} -> {res['url']}")
+                        print_danger(f"[{sev}] {res['name']} -> {res['url']}{ext_info}")
                     elif sev == "HIGH":
-                        print_warning(f"[{sev}] {res['name']} -> {res['url']}")
+                        print_warning(f"[{sev}] {res['name']} -> {res['url']}{ext_info}")
                     else:
-                        print_info(f"[{sev}] {res['name']} -> {res['url']}")
+                        print_info(f"[{sev}] {res['name']} -> {res['url']}{ext_info}")
 
-    sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
-    findings.sort(key=lambda x: sev_order.get(x["severity"], 4))
+    sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+    findings.sort(key=lambda x: sev_order.get(x["severity"], 5))
 
     table_rows = []
     for f in findings:

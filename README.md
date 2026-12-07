@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-3.2.1-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.0.0-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -59,41 +59,53 @@ on Linux, macOS, Windows, and Termux (Android).
 
 ## Features
 
-### Reconnaissance
+### Reconnaissance & Infrastructure
 - **Subdomain enumeration** from multiple passive sources (no API key): Certificate
   Transparency (`crt.sh`), Wayback Machine, AlienVault OTX, HackerTarget, and RapidDNS.
 - **Wildcard-DNS detection** with multi-threaded active resolution.
 - **Port & service scanning** with a banner-first probe for common web and infrastructure ports.
+- **TLS/SSL & certificate audit** (Module 10): checks expiration, trust chain, SAN hostname
+  matching, deprecated protocols/ciphers, and extracts SAN subdomains.
+- **DNS & email hygiene audit** (Module 11): checks SPF, DMARC, CAA, NS redundancy, and
+  passive dangling CNAME records via DoH.
 
-### Web analysis
-- **Security headers, WAF, cookie flags & technology fingerprinting**, including JavaScript
-  library versions cross-referenced against OSV.dev.
-- **Spider & crawler** that parses links, forms, external JavaScript, and exposed source
-  maps (`.js.map`), and extracts hidden API endpoints.
+### Web & API analysis
+- **Security headers (presence + policy quality), WAF, cookie flags & tech fingerprinting**,
+  flagging permissive CSP/HSTS/XFO values and cross-referencing JS libraries & server banners
+  against OSV.dev.
+- **Concurrent spider & crawler** seeded from `robots.txt`/`sitemap.xml`, parsing links, forms
+  (with passive anti-CSRF checks), external JS, exposed source maps (`.js.map`), hardcoded
+  secrets (with Shannon entropy filtering), hidden query parameters (Arjun-style mining), and
+  **OpenAPI/Swagger schemas** for JSON-body DAST.
 - **Sensitive-file & directory fuzzing** with Soft-404 calibration and connection pooling.
 - **Misconfiguration audit**: CORS reflection, clickjacking protection, and risky HTTP
   methods (`OPTIONS`/`TRACE`).
 
 ### Vulnerability detection
-- **Template engine** (Nuclei-inspired) with `status`, `word`, `header`, `regex`, and
-  `negative` matchers plus value **extractors** — 27 bundled rules.
+- **Template engine v2** with `status`, `word`, `header`, `regex`, `size`, `duration`, and
+  `negative` matchers, **extractors**, **multi-step chained requests**, dynamic variables,
+  `--tags`/`--severity` filters, custom `--templates-dir`, and schema validation — 35 bundled rules.
 - **Threat intelligence**: Shodan InternetDB (keyless) and OSV.dev, with CVE severity
-  derived from the real CVSS score.
-- **Active DAST** against discovered parameters and forms (`GET`/`POST`):
+  derived from real CVSS scores.
+- **Active DAST** against discovered parameters, forms (`GET`/`POST`), and **OpenAPI JSON API bodies**:
   - SQL injection — error-based, **boolean-blind**, and **time-blind**
   - Reflected XSS, Path Traversal / LFI, Open Redirect
   - **Server-Side Template Injection (SSTI)**
   - **OS command injection** (time-based)
-  - Blind/time-based tests are **non-destructive** (sleep/arithmetic only) and
-    **re-confirmed** before reporting.
+  - Fast checks run concurrently; blind/time-based tests remain sequential and re-confirmed.
 
-### Reporting & workflow
-- Executive reports in **Markdown, JSON, HTML, and SARIF 2.1.0**.
-- **OWASP/CWE mapping and remediation guidance** on every finding.
-- **Scan-to-scan comparison** (new / fixed / regressed findings).
-- **Interactive web dashboard** (`--web`) with live console, module presets, and report browsing.
-- **CI/CD controls**: `--fail-on <severity>` exit codes and `--list` bulk scanning.
-- **Scope control** via `--exclude` globs and **notifications** to Telegram/Discord.
+### Reporting, Persistence & Monitoring
+- Executive reports in **Markdown, JSON, HTML, and SARIF 2.1.0** with **Risk Score (0–100)**
+  and HTTP telemetry.
+- **SQLite persistence** (`websentinel.db`) for scan history, risk trend charts, finding
+  triage (`open` / `false_positive` / `accepted_risk` / `fixed`), and scheduled monitoring.
+- **Config profiles** (`--config`) and **suppression baselines** (`--ignore`) respected by
+  reports and `--fail-on`.
+- **Interactive web dashboard v2** (`--web`) with concurrent scans, real-time **SSE** live
+  console, instant cooperative cancel, finding triage, Template Playground, optional
+  `--auth-token`, and SVG risk trend monitoring (`#/monitor`).
+- **Continuous monitoring** (`--watch <minutes>`) & notifications to Telegram, Discord, Slack,
+  and Generic JSON Webhooks.
 
 ---
 
@@ -206,15 +218,17 @@ Modules run in order (1 → 9) so results can be correlated downstream.
 
 | # | Module | Type | Description |
 |:-:| :----- | :--- | :---------- |
-| 1 | Subdomain Enumeration | Passive | Multi-source OSINT (CT logs, Wayback, OTX, HackerTarget, RapidDNS) + wildcard-safe DNS. Live subdomains are deep-scanned; Wayback URLs feed DAST. |
+| 1 | Subdomain Enumeration | Passive | Multi-source OSINT (CT logs, Wayback, OTX, HackerTarget, RapidDNS) + wildcard-safe DNS. |
 | 2 | Port & Service Scanner | Active | Banner-first probe of common web and infrastructure ports. |
-| 3 | Security Headers & Tech | Passive | Security headers, WAF, cookie flags, and technology/version fingerprinting. |
-| 4 | Web Spider & Crawler | Active | Links, forms, external JS, hidden API endpoints, and exposed source maps. |
+| 3 | Security Headers & Tech | Passive | Security header presence + policy quality (`WEAK`), WAF, cookies & tech/banner versions. |
+| 4 | Web Spider, Secrets & API | Active | Concurrent crawler, `robots.txt`/`sitemap.xml`, secrets, CSRF check, OpenAPI discovery & param mining. |
 | 5 | Sensitive Files & Fuzzer | Active | Directory/file fuzzing with Soft-404 calibration. |
 | 6 | Misconfiguration Audit | Active | CORS, clickjacking, and risky HTTP methods. |
-| 7 | Template Vulnerability Scanner | Active | 27 JSON detection rules with matchers and extractors. |
-| 8 | Threat Intelligence & CVE | Passive | Shodan InternetDB + OSV.dev, severity from CVSS. |
-| 9 | Active DAST Injection | Intrusive | SQLi (error/blind/time), XSS, LFI, open redirect, SSTI, command injection. |
+| 7 | Template Scanner v2 | Active | 35 JSON rules with extractors, multi-step requests, tags/severity filters & custom templates. |
+| 8 | Threat Intelligence & CVE | Passive | Shodan InternetDB + OSV.dev (JS libs + server banners), CVSS-derived severity. |
+| 9 | Active DAST Injection | Intrusive | SQLi (error/blind/time), XSS, LFI, open redirect, SSTI, cmd injection across GET/POST/JSON APIs. |
+| 10 | TLS/SSL & Certificate Audit | Passive | Cert validity, trust chain, SAN subdomains, deprecated protocols & weak ciphers. |
+| 11 | DNS & Email Security | Passive | SPF, DMARC, CAA, NS redundancy & passive dangling CNAME hygiene via DoH. |
 
 Select modules with `-m` (e.g. `-m 3,4,9`) or run everything with `--all`.
 
@@ -259,24 +273,31 @@ and remediation advice.
 | :----- | :---------- |
 | `-t, --target` | Target domain or URL. |
 | `-l, --list` | File of targets (one per line) for bulk scanning. |
-| `--all` | Run all modules (1–9). |
-| `-m, --modules` | Comma-separated module selection (e.g. `3,4,9`). |
+| `--config` | Reusable JSON scan configuration profile. |
+| `--ignore` | Suppression baseline JSON file (`.websentinel-ignore.json`). |
+| `--all` | Run all modules (1–11). |
+| `-m, --modules` | Comma-separated module selection (e.g. `3,4,7,10,11`). |
 | `-w, --wordlist` | Custom wordlist for directory fuzzing. |
+| `--templates-dir` | Additional directory of custom JSON detection templates. |
+| `--tags`, `--severity` | Filter templates by comma-separated tags or severities. |
+| `--validate-templates` | Validate all bundled and custom JSON templates and exit. |
 | `-p, --proxy` | Upstream HTTP proxy (Burp Suite / OWASP ZAP). |
 | `-H, --header` | Custom HTTP header (repeatable). |
 | `--cookie` | Session cookie for authenticated audits. |
-| `--exclude` | Glob of path/URL kept off-limits to crawler and DAST (repeatable). |
+| `--exclude` | Glob or path prefix kept off-limits to crawler and DAST (repeatable). |
 | `--no-blind` | Disable blind time-based DAST tests (faster). |
 | `--max-sub-scan` | Max live subdomains to deep-scan (`0` disables; default `5`). |
 | `--threads` | Worker threads (default `15`). |
 | `--timeout` | HTTP timeout in seconds (default `5.0`). |
 | `--delay` | Delay between requests in seconds (rate limiting). |
 | `-o, --output` | Report output directory (default `reports`). |
+| `--db` | SQLite history/triage database path (default `<output>/websentinel.db`). |
 | `--format` | Report format: `all`, `md`, `json`, `html`, `sarif`. |
-| `--fail-on` | Non-zero exit when findings reach this severity (CI/CD). |
-| `--notify` | Send a summary to `telegram`, `discord`, or `all` (repeatable). |
+| `--fail-on` | Non-zero exit when non-suppressed findings reach this severity (CI/CD). |
+| `--notify` | Send summary/diff alerts to `telegram`, `discord`, `slack`, `webhook`, or `all`. |
+| `--watch` | Continuous monitoring loop: rescan every N minutes and alert on new/regressed findings. |
 | `--web` | Launch the interactive web dashboard. |
-| `--host`, `--port`, `--no-browser` | Dashboard bind address, port, and auto-open control. |
+| `--host`, `--port`, `--auth-token`, `--no-browser` | Dashboard bind address, port, optional Bearer auth token, and auto-open control. |
 
 ---
 

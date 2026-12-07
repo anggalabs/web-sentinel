@@ -1,0 +1,23 @@
+{
+  "id": "svn_entries_exposure",
+  "name": "Subversion (.svn/entries) Exposure",
+  "severity": "HIGH",
+  "category": "Information Disclosure",
+  "tags": ["vcs", "svn", "exposure"],
+  "request": {
+    "method": "GET",
+    "path": "/.svn/entries"
+  },
+  "matchers": [
+    {
+      "type": "status",
+      "values": [200]
+    },
+    {
+      "type": "word",
+      "condition": "or",
+      "words": ["has-props", "svn://", "dir\n"]
+    }
+  ],
+  "description": "Exposed Subversion metadata directory may allow reconstruction of source files and repository structure."
+}
