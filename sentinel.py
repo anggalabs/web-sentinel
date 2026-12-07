@@ -21,7 +21,14 @@ from core.capabilities import detect_capabilities, format_capabilities_summary
 from core.concurrency import ScanCancelled, check_cancelled
 from core.http_client import PersistentSession, HttpTelemetry, normalize_url, parse_cli_headers
 from core.scope import clean_target, in_scope as _scope_in
-from core.config_profile import load_config_profile, load_ignore_rules
+from core.config_profile import (
+    load_config_profile,
+    load_ignore_rules,
+    build_ignore_entry,
+    save_ignore_rules,
+    export_ignore_from_triage,
+    export_ignore_from_report,
+)
 from core.auth import load_auth_profile, authenticate_session, extract_bearer_or_jwt_tokens, refresh_session_profile
 from core.oast import OastClient
 from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint
@@ -166,62 +173,97 @@ def prepare_auth(ctx: ScanContext):
             ctx.discovered_tokens.append(tok)
 
 
+def _iter_input_lines(source, label: str, must_be_file: bool = False):
+    """Yield stripped lines from a file path, multiline string, or sequence of strings."""
+    if not source:
+        return
+    if isinstance(source, (list, tuple, set)):
+        for item in source:
+            yield str(item)
+        return
+    text = str(source).strip()
+    if not text:
+        return
+    is_single_line = "\n" not in text and "\r" not in text
+    if is_single_line:
+        path = os.path.expanduser(text)
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    yield line
+            return
+        if must_be_file:
+            raise FileNotFoundError(f"File {label} tidak ditemukan: {source}")
+    for line in text.splitlines():
+        yield line
+
+
+def ingest_subdomains(ctx: ScanContext, source, label: str = None, must_be_file: bool = False) -> int:
+    """Ingest external subdomains (file path, multiline text, or list) into ScanContext."""
+    if not source:
+        return 0
+    seen = set(ctx.discovered_subdomains)
+    added = 0
+    for line in _iter_input_lines(source, "import subdomains", must_be_file=must_be_file):
+        raw = line.strip()
+        if not raw or raw.startswith("#"):
+            continue
+        host = (urlparse(raw).hostname if "://" in raw else raw.split("/", 1)[0].split(":", 1)[0]).strip().lower()
+        if host and (host == ctx.domain or host.endswith("." + ctx.domain)) and host not in seen:
+            seen.add(host)
+            ctx.discovered_subdomains.append(host)
+            added += 1
+    if added:
+        src_desc = label or (str(source) if must_be_file else "external input")
+        print_info(f"Imported {added} in-scope subdomain(s) from {src_desc}.")
+    return added
+
+
+def ingest_urls(ctx: ScanContext, source, label: str = None, must_be_file: bool = False) -> int:
+    """Ingest external URLs (file path, multiline text, or list) into ScanContext."""
+    if not source:
+        return 0
+    seen_hist = set(ctx.historical_urls)
+    seen_ep = set(ctx.discovered_endpoints)
+    seen_params = set(ctx.discovered_params)
+    added_urls = 0
+    for line in _iter_input_lines(source, "import URLs", must_be_file=must_be_file):
+        u = line.strip()
+        if not u or u.startswith("#") or not u.startswith(("http://", "https://")):
+            continue
+        host = (urlparse(u).hostname or "").lower()
+        if not (host == ctx.domain or host.endswith("." + ctx.domain)):
+            continue
+        if not ctx.in_scope(u):
+            continue
+        if u not in seen_hist:
+            seen_hist.add(u)
+            ctx.historical_urls.append(u)
+            added_urls += 1
+        qs = parse_qs(urlparse(u).query, keep_blank_values=True)
+        if qs:
+            if u not in seen_ep:
+                seen_ep.add(u)
+                ctx.discovered_endpoints.append(u)
+            for p in qs:
+                if p and p not in seen_params:
+                    seen_params.add(p)
+                    ctx.discovered_params.append(p)
+    if added_urls:
+        src_desc = label or (str(source) if must_be_file else "external input")
+        print_info(f"Imported {added_urls} in-scope URL(s) from {src_desc}.")
+    return added_urls
+
+
 def _load_imported_inputs(ctx: ScanContext, args):
     """Ingest external subdomain/URL lists (e.g. from subfinder, katana, gau, httpx)."""
     sub_file = getattr(args, "import_subdomains", None)
     if sub_file:
-        path = os.path.expanduser(sub_file)
-        if not os.path.isfile(path):
-            raise FileNotFoundError(f"File import subdomains tidak ditemukan: {sub_file}")
-        seen = set(ctx.discovered_subdomains)
-        added = 0
-        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
-                raw = line.strip()
-                if not raw or raw.startswith("#"):
-                    continue
-                host = (urlparse(raw).hostname if "://" in raw else raw.split("/", 1)[0].split(":", 1)[0]).strip().lower()
-                if host and (host == ctx.domain or host.endswith("." + ctx.domain)) and host not in seen:
-                    seen.add(host)
-                    ctx.discovered_subdomains.append(host)
-                    added += 1
-        if added:
-            print_info(f"Imported {added} in-scope subdomain(s) from {sub_file}.")
+        ingest_subdomains(ctx, sub_file, label=sub_file, must_be_file=True)
 
     urls_file = getattr(args, "import_urls", None)
     if urls_file:
-        path = os.path.expanduser(urls_file)
-        if not os.path.isfile(path):
-            raise FileNotFoundError(f"File import URLs tidak ditemukan: {urls_file}")
-        seen_hist = set(ctx.historical_urls)
-        seen_ep = set(ctx.discovered_endpoints)
-        seen_params = set(ctx.discovered_params)
-        added_urls = 0
-        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
-                u = line.strip()
-                if not u or u.startswith("#") or not u.startswith(("http://", "https://")):
-                    continue
-                host = (urlparse(u).hostname or "").lower()
-                if not (host == ctx.domain or host.endswith("." + ctx.domain)):
-                    continue
-                if not ctx.in_scope(u):
-                    continue
-                if u not in seen_hist:
-                    seen_hist.add(u)
-                    ctx.historical_urls.append(u)
-                    added_urls += 1
-                qs = parse_qs(urlparse(u).query, keep_blank_values=True)
-                if qs:
-                    if u not in seen_ep:
-                        seen_ep.add(u)
-                        ctx.discovered_endpoints.append(u)
-                    for p in qs:
-                        if p and p not in seen_params:
-                            seen_params.add(p)
-                            ctx.discovered_params.append(p)
-        if added_urls:
-            print_info(f"Imported {added_urls} in-scope URL(s) from {urls_file}.")
+        ingest_urls(ctx, urls_file, label=urls_file, must_be_file=True)
 
 
 def build_context(
@@ -647,11 +689,12 @@ def _apply_config_profile(args):
         "templates_dir": None, "tags": None, "severity": None,
         "ignore": None, "db": None, "auth_profile": None, "auth_profile_secondary": None,
         "plugins_dir": None, "import_subdomains": None, "import_urls": None,
+        "oast_url": None, "oast_poll_url": None, "oast_listen": None, "oast_public_url": None,
     }
     for key, default_val in defaults.items():
         if key in profile and getattr(args, key, default_val) == default_val:
             setattr(args, key, profile[key])
-    for flag in ("all", "no_blind", "http2", "spa"):
+    for flag in ("all", "no_blind", "http2", "spa", "bounty", "authz_write_probes"):
         if profile.get(flag) and not getattr(args, flag, False):
             setattr(args, flag, True)
     if profile.get("headers"):
@@ -866,6 +909,10 @@ def main():
     parser.add_argument("-l", "--list", dest="target_list", help="File berisi daftar target (satu per baris) untuk scan massal")
     parser.add_argument("--config", help="File JSON profil konfigurasi scan")
     parser.add_argument("--ignore", help="File JSON baseline suppression (.websentinel-ignore.json)")
+    parser.add_argument("--export-ignore", metavar="FILE", help="Ekspor .websentinel-ignore.json dari SQLite triage (atau --from-report) lalu keluar")
+    parser.add_argument("--from-report", metavar="REPORT_JSON", help="File report JSON Web-Sentinel sebagai sumber baseline untuk --export-ignore")
+    parser.add_argument("--ignore-add", action="append", default=[], metavar="FINGERPRINT", help="Tambahkan fingerprint finding ke file --ignore (default: .websentinel-ignore.json) lalu keluar")
+    parser.add_argument("--ignore-reason", default="", help="Alasan suppression untuk --ignore-add atau --export-ignore")
     parser.add_argument("--profile", choices=["appsec", "bugbounty"], default="appsec", help="Profil pelaporan: appsec (kepatuhan lengkap) atau bugbounty (high-signal, bebas noise N/A)")
     parser.add_argument("--bounty", action="store_true", help="Shorthand untuk --profile bugbounty")
     parser.add_argument("--import-subdomains", help="Impor daftar subdomain eksternal (output subfinder/amass) satu per baris")
@@ -921,6 +968,47 @@ def main():
 
     try:
         args = _apply_config_profile(args)
+    except Exception as exc:
+        print_danger(f"Gagal memuat konfigurasi: {exc}")
+        sys.exit(1)
+
+    if args.ignore_add:
+        try:
+            fps = _split_csv(args.ignore_add)
+            reason = (args.ignore_reason or "").strip() or "accepted-risk"
+            entries = [build_ignore_entry(fp, reason=reason) for fp in fps]
+            out_path = args.ignore or ".websentinel-ignore.json"
+            res = save_ignore_rules(out_path, entries)
+            print_success(
+                f"Suppression baseline diperbarui: +{res['added']} aturan (total {res['total']}) -> {res['path']}"
+            )
+            return
+        except Exception as exc:
+            print_danger(f"Gagal menambahkan suppression rule: {exc}")
+            sys.exit(1)
+
+    if args.export_ignore:
+        try:
+            if args.from_report:
+                sevs = _split_csv(args.severity)
+                reason = (args.ignore_reason or "").strip() or "baseline"
+                rules = export_ignore_from_report(args.from_report, severities=sevs, reason=reason)
+                source_label = args.from_report
+            else:
+                db_path_exp = args.db or os.path.join(args.output, "websentinel.db")
+                exp_store = SentinelStore(db_path_exp)
+                rules = export_ignore_from_triage(exp_store.get_triage_map())
+                source_label = f"triage DB ({db_path_exp})"
+            res = save_ignore_rules(args.export_ignore, rules)
+            print_success(
+                f"Ekspor baseline selesai dari {source_label}: +{res['added']} aturan (total {res['total']}) -> {res['path']}"
+            )
+            return
+        except Exception as exc:
+            print_danger(f"Gagal mengekspor suppression baseline: {exc}")
+            sys.exit(1)
+
+    try:
         ignore_rules = load_ignore_rules(args.ignore) if args.ignore else []
     except Exception as exc:
         print_danger(f"Gagal memuat konfigurasi: {exc}")

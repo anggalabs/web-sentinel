@@ -395,35 +395,68 @@
     const selected = () => meta.modules.map((m) => m.id).filter((id) => checks[id].checked);
     const setSelected = (ids) => { const s = new Set(ids); for (const id in checks) checks[id].checked = s.has(id); refresh(); };
 
-    const presetBtns = meta.presets.map((p) => el('button', { type: 'button', title: p.desc, onclick: () => setSelected(p.modules) }, p.name));
+    const presetBtns = meta.presets.map((p) => el('button', { type: 'button', title: p.desc, onclick: () => {
+      if (p.profile) {
+        f.profile.value = p.profile;
+        syncProfileDefaults(p.profile);
+      }
+      setSelected(p.modules);
+    } }, p.name));
     const presetBar = el('div', { class: 'segmented', role: 'group', 'aria-label': 'Preset modul' }, presetBtns,
       el('button', { type: 'button', onclick: () => setSelected([]) }, 'Kosongkan'));
     const hints = el('div', { class: 'stack' });
 
-    // --- advanced
+    // --- profile & advanced
     const d = meta.defaults;
+    const initProfile = prefill?.profile || prefs.profile || d.profile || 'appsec';
     const f = {
+      profile: el('select', { id: 'f-profile', onchange: (e) => { syncProfileDefaults(e.target.value); refresh(); } },
+        [
+          ['appsec', 'AppSec / Compliance (Lengkap — termasuk hardening header, cookie, DNS)'],
+          ['bugbounty', 'Bug Bounty (High-Signal — bebas noise N/A, prioritas target & takeover)'],
+        ].map(([v, l]) => el('option', { value: v, selected: initProfile === v }, l))),
       threads: el('input', { type: 'number', id: 'f-threads', min: 1, max: 100, value: String(prefs.threads ?? d.threads) }),
       timeout: el('input', { type: 'number', id: 'f-timeout', min: 0.5, max: 120, step: 0.5, value: String(prefs.timeout ?? d.timeout) }),
       delay: el('input', { type: 'number', id: 'f-delay', min: 0, max: 30, step: 0.1, value: String(prefs.delay ?? d.delay) }),
       format: el('select', { id: 'f-format' },
         [['all', 'Standar (MD, JSON, HTML, SARIF)'], ['full', 'Lengkap (+ JUnit XML & CSV)'], ['html', 'HTML saja'], ['json', 'JSON saja'], ['md', 'Markdown saja'], ['sarif', 'SARIF saja'], ['junit', 'JUnit XML saja'], ['csv', 'CSV saja'], ['none', 'Jangan simpan']]
           .map(([v, l]) => el('option', { value: v, selected: (prefs.format ?? d.format) === v }, l))),
-      maxsub: el('input', { type: 'number', id: 'f-maxsub', min: 0, max: 25, value: String(prefs.maxsub ?? d.max_sub_scan ?? 5) }),
+      maxsub: el('input', { type: 'number', id: 'f-maxsub', min: 0, max: 50, value: String(prefs.maxsub ?? (initProfile === 'bugbounty' ? 15 : (d.max_sub_scan ?? 5))) }),
+      maxpages: el('input', { type: 'number', id: 'f-maxpages', min: 1, max: 500, value: String(prefs.maxpages ?? (initProfile === 'bugbounty' ? 60 : (d.max_pages ?? 30))) }),
+      maxscripts: el('input', { type: 'number', id: 'f-maxscripts', min: 1, max: 200, value: String(prefs.maxscripts ?? d.max_scripts ?? 40) }),
       proxy: el('input', { type: 'text', id: 'f-proxy', placeholder: 'http://127.0.0.1:8080', value: prefs.proxy || '', spellcheck: 'false' }),
       headers: el('textarea', { id: 'f-headers', rows: 3, placeholder: 'Authorization: Bearer eyJ...\nX-Api-Key: ...', spellcheck: 'false' }),
       cookie: el('input', { type: 'text', id: 'f-cookie', placeholder: 'PHPSESSID=abc; token=xyz', spellcheck: 'false', autocomplete: 'off' }),
+      authprof: el('textarea', { id: 'f-authprof', rows: 2, placeholder: 'Path file auth.json atau JSON inline {"type":"json_login", ...}', spellcheck: 'false' }),
+      authprof2: el('textarea', { id: 'f-authprof2', rows: 2, placeholder: 'Path/JSON akun sekunder untuk BOLA/IDOR & differential AuthZ (Modul 12)', spellcheck: 'false' }),
       wordlist: el('input', { type: 'text', id: 'f-wordlist', placeholder: '/path/to/common.txt', value: prefs.wordlist || '', spellcheck: 'false' }),
       tags: el('input', { type: 'text', id: 'f-tags', placeholder: 'api, cloud, php, exposure', value: prefs.tags || '', spellcheck: 'false' }),
       severity: el('input', { type: 'text', id: 'f-severity', placeholder: 'critical, high', value: prefs.severity || '', spellcheck: 'false' }),
       exclude: el('textarea', { id: 'f-exclude', rows: 2, placeholder: '/logout\n/admin/delete*', spellcheck: 'false', value: prefs.exclude || '' }),
+      impsubs: el('textarea', { id: 'f-impsubs', rows: 2, placeholder: 'Path file subfinder.txt atau tempel 1 subdomain per baris', spellcheck: 'false' }),
+      impurls: el('textarea', { id: 'f-impurls', rows: 2, placeholder: 'Path file gau.txt atau tempel 1 URL (http/https) per baris', spellcheck: 'false' }),
+      oasturl: el('input', { type: 'text', id: 'f-oasturl', placeholder: 'https://oast.example.com/{{token}}', value: prefs.oasturl || '', spellcheck: 'false' }),
+      oastpoll: el('input', { type: 'text', id: 'f-oastpoll', placeholder: 'https://oast.example.com/poll (opsional)', value: prefs.oastpoll || '', spellcheck: 'false' }),
+      oastlisten: el('input', { type: 'text', id: 'f-oastlisten', placeholder: '127.0.0.1:8899 (listener lokal)', value: prefs.oastlisten || '', spellcheck: 'false' }),
+      oastpublic: el('input', { type: 'text', id: 'f-oastpublic', placeholder: 'http://public-ip:8899 (jika di balik NAT)', value: prefs.oastpublic || '', spellcheck: 'false' }),
       blind: el('input', { type: 'checkbox', id: 'f-blind', checked: prefs.blind !== false }),
       http2: el('input', { type: 'checkbox', id: 'f-http2', checked: !!prefs.http2 }),
       spa: el('input', { type: 'checkbox', id: 'f-spa', checked: !!prefs.spa }),
+      writeprobes: el('input', { type: 'checkbox', id: 'f-writeprobes', checked: !!prefs.writeprobes }),
     };
+    function syncProfileDefaults(prof) {
+      if (prof === 'bugbounty') {
+        if (String(f.maxsub.value) === '5') f.maxsub.value = '15';
+        if (String(f.maxpages.value) === '30') f.maxpages.value = '60';
+      } else {
+        if (String(f.maxsub.value) === '15') f.maxsub.value = '5';
+        if (String(f.maxpages.value) === '60') f.maxpages.value = '30';
+      }
+    }
     const fld = (id, label, input, hint) => el('div', { class: 'field' }, el('label', { for: id }, label), input, hint ? el('div', { class: 'hint' }, hint) : null);
-    const advanced = el('details', { class: 'advanced', open: !!(prefs.proxy || prefs.wordlist || prefs.exclude || prefs.tags) },
-      el('summary', {}, 'Opsi lanjutan', el('span', { class: 'muted small' }, '— threads, proxy, scope, filter template, autentikasi')),
+    const profileField = fld('f-profile', 'Profil Audit', f.profile, 'Bug Bounty menyaring noise informational/N/A dan memperluas batas crawl & subdomain.');
+    const advanced = el('details', { class: 'advanced', open: !!(prefs.proxy || prefs.wordlist || prefs.exclude || prefs.tags || prefs.oasturl || prefs.oastlisten) },
+      el('summary', {}, 'Opsi lanjutan', el('span', { class: 'muted small' }, '— threads, crawl, OAST, external import, auth profile, proxy')),
       el('div', { class: 'advanced-body' },
         el('div', { class: 'fields-grid' },
           fld('f-threads', 'Threads', f.threads, 'Worker paralel'),
@@ -431,16 +464,30 @@
           fld('f-delay', 'Delay (detik)', f.delay, 'Jeda antar request'),
           fld('f-format', 'Format laporan', f.format)),
         el('div', { class: 'fields-grid' },
+          fld('f-maxsub', 'Deep-scan subdomain', f.maxsub, 'Maks. host hidup (0 = mati, maks 50)'),
+          fld('f-maxpages', 'Maks. halaman crawler', f.maxpages, 'Batas halaman Modul 4 (1-500)'),
+          fld('f-maxscripts', 'Maks. JS bundle', f.maxscripts, 'Batas inspeksi script & SourceMap')),
+        el('div', { class: 'fields-grid' },
           fld('f-proxy', 'Upstream proxy', f.proxy, 'Burp Suite / OWASP ZAP'),
-          fld('f-wordlist', 'Custom wordlist', f.wordlist, 'Path lokal untuk modul Fuzzer (5)'),
-          fld('f-maxsub', 'Deep-scan subdomain', f.maxsub, 'Maks. subdomain hidup (0 = mati)')),
+          fld('f-wordlist', 'Custom wordlist', f.wordlist, 'Path lokal untuk modul Fuzzer (5)')),
         el('div', { class: 'fields-grid' },
           fld('f-tags', 'Filter tag template', f.tags, 'Pisahkan koma (Modul 7)'),
           fld('f-severity', 'Filter severity template', f.severity, 'Mis. critical,high (Modul 7)')),
+        el('div', { class: 'fields-grid' },
+          fld('f-oasturl', 'OAST External URL', f.oasturl, 'Blind SSRF/XXE/Template ({{token}})'),
+          fld('f-oastpoll', 'OAST Poll URL', f.oastpoll, 'Opsional untuk polling callback eksternal')),
+        el('div', { class: 'fields-grid' },
+          fld('f-oastlisten', 'OAST Local Listener', f.oastlisten, 'Bind listener HTTP lokal (host:port)'),
+          fld('f-oastpublic', 'OAST Public URL', f.oastpublic, 'URL iklan jika listener di balik NAT/tunnel')),
+        fld('f-impsubs', 'Import Subdomains (subfinder/amass)', f.impsubs, 'Path file lokal atau tempel daftar subdomain (1 per baris).'),
+        fld('f-impurls', 'Import URLs (katana/gau/waymore)', f.impurls, 'Path file lokal atau tempel daftar URL (1 per baris) untuk DAST & AuthZ.'),
         fld('f-exclude', 'Scope exclude', f.exclude, 'Glob/prefix path yang dilewati crawler & DAST. Satu per baris.'),
         el('label', { class: 'checkline', for: 'f-blind' }, f.blind,
           el('span', {}, 'Aktifkan uji blind time-based (SQLi & command injection). ',
             el('span', { class: 'muted' }, 'Lebih teliti tapi lebih lambat.'))),
+        el('label', { class: 'checkline', for: 'f-writeprobes' }, f.writeprobes,
+          el('span', {}, 'Aktifkan BFLA Write Probes di Modul 12 ',
+            el('span', { class: 'muted' }, '(menguji otorisasi endpoint tulis OpenAPI POST/PUT/PATCH/DELETE dengan body {}).'))),
         el('label', { class: 'checkline', for: 'f-http2' }, f.http2,
           el('span', {}, 'Aktifkan HTTP/2 multiplexing ',
             el('span', { class: 'muted' }, meta.capabilities?.http2 ? '(aktif — httpx terpasang)' : '(opsional: pip install web-sentinel[http2])'))),
@@ -448,7 +495,9 @@
           el('span', {}, 'Aktifkan Headless SPA Crawler (React/Vue/Next.js) ',
             el('span', { class: 'muted' }, meta.capabilities?.browser_spa ? '(aktif — playwright terpasang)' : '(opsional: pip install web-sentinel[browser])'))),
         fld('f-headers', 'Header kustom', f.headers, 'Satu header per baris. Tidak disimpan di browser.'),
-        fld('f-cookie', 'Session cookie', f.cookie, 'Untuk authenticated scan. Tidak disimpan di browser.')));
+        fld('f-cookie', 'Session cookie', f.cookie, 'Untuk authenticated scan. Tidak disimpan di browser.'),
+        fld('f-authprof', 'Auth Profile Utama (Login Macro)', f.authprof, 'Path file atau JSON profil login otomatis. Tidak disimpan di browser.'),
+        fld('f-authprof2', 'Auth Profile Sekunder (BOLA / Differential AuthZ)', f.authprof2, 'Akun low-privilege untuk uji lintas-akun di Modul 12. Tidak disimpan di browser.')));
 
     // --- authorization + submit
     const authCheck = el('input', { type: 'checkbox', id: 'f-auth' });
@@ -459,6 +508,7 @@
 
     const form = el('form', { class: 'card stack', novalidate: true, onsubmit: onSubmit, onkeydown: (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } } },
       targetField,
+      profileField,
       el('div', { class: 'field' },
         el('div', { class: 'card-title' }, el('span', { class: 'field-label' }, 'Modul'), presetBar),
         el('div', { class: 'module-grid' }, cards)),
@@ -473,10 +523,12 @@
       const sel = selected();
       const s = new Set(sel);
       presetBtns.forEach((b, i) => {
-        const p = meta.presets[i].modules;
-        b.classList.toggle('active', p.length === sel.length && p.every((x) => s.has(x)));
+        const pr = meta.presets[i];
+        const p = pr.modules;
+        const profOk = !pr.profile || pr.profile === f.profile.value;
+        b.classList.toggle('active', profOk && p.length === sel.length && p.every((x) => s.has(x)));
       });
-      summary.textContent = sel.length ? `${sel.length} modul dipilih · urutan eksekusi ${sel.join(' → ')}` : 'Belum ada modul dipilih';
+      summary.textContent = sel.length ? `${sel.length} modul dipilih · profil ${f.profile.value} · urutan ${sel.join(' → ')}` : 'Belum ada modul dipilih';
       submit.disabled = !sel.length;
       const items = [];
       for (const m of meta.modules) {
@@ -484,12 +536,14 @@
         const missing = m.depends.filter((x) => !s.has(x));
         if (!missing.length) continue;
         const why = m.id === '9'
-          ? 'DAST memakai form & parameter hasil Crawler. Tanpanya hanya parameter fallback yang diuji.'
-          : 'Threat Intel memakai versi paket dari modul Headers untuk lookup OSV.dev.';
+          ? 'DAST memakai form & parameter hasil Crawler. Tanpanya hanya parameter fallback / URL impor yang diuji.'
+          : m.id === '12'
+            ? 'Auth/Access Control memakai endpoint dari Crawler & OpenAPI untuk BOLA/differential replay.'
+            : 'Threat Intel memakai versi paket dari modul Headers untuk lookup OSV.dev.';
         items.push(notice('info', el('span', {}, el('strong', {}, `${m.short}: `), why, ' '),
           btn(`Tambah modul ${missing.join(', ')}`, { size: 'sm', ico: 'plus', onclick: () => setSelected([...sel, ...missing]) })));
       }
-      if (s.has('9')) items.push(notice('warn', el('span', {}, el('strong', {}, 'Intrusif: '), 'modul DAST mengirim payload injeksi (SQLi/XSS/LFI) ke target. Pastikan ruang lingkup pengujian mengizinkannya.')));
+      if (s.has('9')) items.push(notice('warn', el('span', {}, el('strong', {}, 'Intrusif: '), 'modul DAST mengirim payload injeksi (SQLi/XSS/LFI/SSRF) ke target. Pastikan ruang lingkup pengujian mengizinkannya.')));
       kids(hints, ...items);
     }
 
@@ -508,18 +562,32 @@
 
       const body = {
         target,
+        profile: f.profile.value,
         modules: selected(),
         threads: f.threads.value, timeout: f.timeout.value, delay: f.delay.value, format: f.format.value,
         proxy: f.proxy.value.trim(), headers: f.headers.value, cookie: f.cookie.value.trim(), wordlist: f.wordlist.value.trim(),
         tags: f.tags.value.trim(), severity: f.severity.value.trim(),
-        exclude: f.exclude.value, no_blind: !f.blind.checked, http2: f.http2.checked, spa: f.spa.checked, max_sub_scan: f.maxsub.value,
+        exclude: f.exclude.value, no_blind: !f.blind.checked, http2: f.http2.checked, spa: f.spa.checked,
+        max_sub_scan: f.maxsub.value, max_pages: f.maxpages.value, max_scripts: f.maxscripts.value,
+        auth_profile: f.authprof.value.trim(), auth_profile_secondary: f.authprof2.value.trim(),
+        authz_write_probes: f.writeprobes.checked,
+        oast_url: f.oasturl.value.trim(), oast_poll_url: f.oastpoll.value.trim(),
+        oast_listen: f.oastlisten.value.trim(), oast_public_url: f.oastpublic.value.trim(),
+        import_subdomains: f.impsubs.value, import_urls: f.impurls.value,
         authorized: true,
       };
       submit.disabled = true;
       try {
         const job = await api('/api/jobs', { method: 'POST', body });
         const recent = [target, ...(prefs.recent || []).filter((t) => t !== target)].slice(0, 12);
-        savePrefs({ modules: body.modules, threads: body.threads, timeout: body.timeout, delay: body.delay, format: body.format, proxy: body.proxy, wordlist: body.wordlist, tags: body.tags, severity: body.severity, exclude: f.exclude.value, blind: f.blind.checked, http2: f.http2.checked, spa: f.spa.checked, maxsub: f.maxsub.value, recent });
+        savePrefs({
+          profile: body.profile, modules: body.modules, threads: body.threads, timeout: body.timeout, delay: body.delay,
+          format: body.format, proxy: body.proxy, wordlist: body.wordlist, tags: body.tags, severity: body.severity,
+          exclude: f.exclude.value, blind: f.blind.checked, http2: f.http2.checked, spa: f.spa.checked,
+          writeprobes: f.writeprobes.checked, maxsub: f.maxsub.value, maxpages: f.maxpages.value, maxscripts: f.maxscripts.value,
+          oasturl: body.oast_url, oastpoll: body.oast_poll_url, oastlisten: body.oast_listen, oastpublic: body.oast_public_url,
+          recent,
+        });
         toast(job.status === 'queued' && state.lastStatus?.running ? 'Scan masuk antrean' : 'Scan dimulai', 'ok');
         refreshStatus();
         location.hash = `#/scans/${job.id}`;
@@ -543,9 +611,9 @@
         plugins.length ? el('span', { class: 'chip warn' }, `${plugins.length} Plugin`) : null),
       el('div', { class: 'muted' }, 'Modul 1 → 12 berjalan berurutan dan saling berkorelasi:'),
       el('ul', { class: 'muted' },
-        el('li', {}, el('b', {}, '1 & 10 → 11'), ' subdomain & SAN TLS dicek dangling CNAME'),
+        el('li', {}, el('b', {}, '1 & 10 → Prober & 11'), ' live web prober prioritas + cek Subdomain Takeover'),
         el('li', {}, el('b', {}, '3 & 4 → 8'), ' versi JS & banner server dicek ke OSV.dev'),
-        el('li', {}, el('b', {}, '4 → 9 & 12'), ' OpenAPI/GraphQL & endpoint jadi vektor DAST + Access Control')));
+        el('li', {}, el('b', {}, '4 → 9 & 12'), ' OpenAPI/GraphQL, SourceMap & URL impor jadi vektor DAST + BOLA/JWT')));
 
     app.append(el('div', { class: 'page' },
       pageHead({ title: 'Scan Baru', sub: 'Pilih target dan modul, lalu pantau hasilnya secara langsung.' }),
@@ -967,6 +1035,22 @@
     };
   }
 
+  async function exportIgnoreFromUi() {
+    try {
+      const data = await api('/api/triage/export-ignore');
+      const count = Array.isArray(data?.ignore) ? data.ignore.length : 0;
+      downloadBlob('.websentinel-ignore.json', JSON.stringify(data, null, 2));
+      toast(
+        count
+          ? `Diekspor ${count} aturan triage ke .websentinel-ignore.json`
+          : 'Diekspor .websentinel-ignore.json (belum ada item FP/Accepted Risk)',
+        'ok',
+      );
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
   // ---- Findings tab
   function FindingsPanel(S, onFilterChange, openModule) {
     const chipsBar = el('div', { class: 'chips' });
@@ -977,7 +1061,9 @@
     const info = el('span', { class: 'muted small' });
     const tableHost = el('div');
     const node = el('div', {}, el('div', { class: 'toolbar' }, chipsBar, modSel,
-      el('label', { class: 'checkline small' }, hideSupCb, 'Sembunyikan FP/Accepted'), search, info), tableHost);
+      el('label', { class: 'checkline small' }, hideSupCb, 'Sembunyikan FP/Accepted'), search,
+      btn('Ekspor Ignore', { size: 'sm', ico: 'download', title: 'Unduh .websentinel-ignore.json dari status Triage SQLite', onclick: exportIgnoreFromUi }),
+      info), tableHost);
     const cols = [['severity', 'Severity'], ['title', 'Temuan'], ['module', 'Modul'], ['owasp', 'OWASP / CWE'], ['location', 'Lokasi'], ['detail', 'Detail & Perbaikan'], ['triage_status', 'Triage']];
 
     function drawChips() {
@@ -1118,7 +1204,8 @@
   function primaryCount(key, d) {
     if (!d || typeof d !== 'object') return '·';
     const map = {
-      'Subdomain Enumeration': d.total_active, 'Port Scanner': d.total_open, 'Security Headers & Tech': (d.detected_technologies || []).length,
+      'Subdomain Enumeration': d.total_active, 'Live Web Prober': d.live_count, 'Port Scanner': d.total_open,
+      'Security Headers & Tech': (d.detected_technologies || []).length,
       'Web Crawler': d.total_endpoints, 'Directory Fuzzer': d.found_count, 'Misconfiguration Audit': '✓',
       'Template Vulnerability Audit': d.vulnerabilities_found, 'Threat Intelligence & CVE Hunter': d.cve_count, 'DAST Injection Audit': d.total_vulnerabilities,
       'TLS/SSL Audit': (d.findings || []).length, 'DNS & Email Security': (d.findings || []).length,
@@ -1156,6 +1243,33 @@
           ? dataTable(['Subdomain', 'IP'], subs.map(([h, ip]) => [copyable(h), mono(ip)]), { filter: true, placeholder: 'Filter subdomain / IP…' })
           : empty('Tidak ada subdomain aktif ditemukan')),
         urls.length ? section('URL historis dengan parameter (umpan DAST)', urls.length, listBox(urls, { placeholder: 'Filter URL…' })) : null,
+      ];
+    },
+
+    'Live Web Prober'(d) {
+      const svcs = d.live_services || [];
+      const highPri = svcs.filter((s) => Number(s.priority_score || 0) >= 40).length;
+      const cls = (c) => (c >= 500 ? 'bad' : c === 401 || c === 403 ? 'warn' : c >= 200 && c < 300 ? 'good' : '');
+      return [
+        stats([
+          ['Host di-probe', d.hosts_probed ?? svcs.length],
+          ['Service Hidup', d.live_count ?? svcs.length, svcs.length ? 'good' : null],
+          ['Prioritas Tinggi (≥40)', highPri, highPri ? 'warn' : null],
+        ]),
+        section('Live HTTP/HTTPS Services (Priority Ranked)', svcs.length, svcs.length
+          ? dataTable(
+            ['Status', 'URL', 'Title', 'Tech / Server', 'Score', 'Tags'],
+            svcs.map((s) => [
+              el('span', { class: `chip ${cls(Number(s.status))}` }, s.status ?? '-'),
+              extLink(s.url),
+              s.title || '-',
+              (Array.isArray(s.tech) && s.tech.length ? s.tech.join(', ') : (s.server || '-')),
+              el('strong', { class: 'mono' }, String(s.priority_score ?? 0)),
+              Array.isArray(s.tags) && s.tags.length ? chips(s.tags, 'warn') : el('span', { class: 'muted small' }, '-'),
+            ]),
+            { filter: true, placeholder: 'Filter URL, title, tech, tags…' },
+          )
+          : empty('Tidak ada service HTTP/HTTPS hidup terdeteksi')),
       ];
     },
 
@@ -1398,14 +1512,16 @@
       return [
         stats([
           ['JWT diperiksa', d.jwt_tokens_checked ?? 0],
+          ['JWT Active Probes', d.jwt_active_tested ?? 0],
           ['Endpoint di-replay', d.differential_endpoints_tested ?? diffs.length],
+          ['BOLA/IDOR Probes', d.bola_tested ?? 0],
           ['Temuan Auth/AuthZ', fs.length, fs.length ? 'bad' : 'good'],
         ]),
         section('Temuan JWT & Access Control', fs.length, fs.length
           ? dataTable(['Severity', 'Temuan', 'Lokasi', 'Bukti'], fs.map((f) => [sevBadge(f.severity), el('strong', {}, f.name), copyable(f.url || f.location || '-'), f.evidence || '-']))
           : empty('Tidak ada masalah JWT atau Broken Access Control terdeteksi', null, true)),
         diffs.length ? section('Hasil Differential Replay', diffs.length,
-          dataTable(['URL', 'Primary HTTP', 'Secondary HTTP'], diffs.map((r) => [copyable(r.url), mono(r.primary_status), mono(r.secondary_status)]))) : null,
+          dataTable(['Method', 'URL', 'Primary HTTP', 'Secondary HTTP'], diffs.map((r) => [mono(r.method || 'GET'), copyable(r.url), mono(r.primary_status), mono(r.secondary_status)]))) : null,
       ];
     },
 
@@ -1696,7 +1812,7 @@
       const preset = state.meta.presets.find((p) => p.id === sPreset.value) || state.meta.presets[0];
       try {
         await api('/api/schedules', { method: 'POST', body: {
-          target, modules: preset.modules, interval_minutes: Number(sInterval.value || 60),
+          target, modules: preset.modules, profile: preset.profile || 'appsec', interval_minutes: Number(sInterval.value || 60),
           notify_channels: sNotify.value, authorized: true,
         } });
         sTarget.value = '';
@@ -1716,7 +1832,10 @@
 
     app.append(el('div', { class: 'page' },
       pageHead({ title: 'Monitoring & Tren Risiko', sub: 'Riwayat permanen berbasis SQLite, grafik tren risiko, dan jadwal scan otomatis dengan diff alert.',
-        actions: [btn('Muat ulang', { ico: 'refresh', onclick: loadAll })] }),
+        actions: [
+          btn('Ekspor .websentinel-ignore.json', { ico: 'download', onclick: exportIgnoreFromUi }),
+          btn('Muat ulang', { ico: 'refresh', onclick: loadAll }),
+        ] }),
       trendBox,
       schedForm,
       el('div', { class: 'card stack' }, el('h3', {}, 'Jadwal Aktif'), schedList),

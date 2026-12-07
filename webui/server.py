@@ -36,6 +36,9 @@ from core.concurrency import ScanCancelled, set_thread_sink, get_thread_sink  # 
 from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint  # noqa: E402
 from core.plugin_loader import discover_plugins, execute_plugin  # noqa: E402
 from core.http_client import parse_cli_headers  # noqa: E402
+from core.auth import load_auth_profile  # noqa: E402
+from core.oast import OastClient  # noqa: E402
+from core.config_profile import export_ignore_from_triage  # noqa: E402
 from core.reporter import Reporter  # noqa: E402
 from core.storage import SentinelStore, compute_risk_score  # noqa: E402
 from core.monitor import ScheduleRunner, evaluate_and_alert_diff  # noqa: E402
@@ -74,45 +77,48 @@ REPORT_CSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'"
 
 MODULES = [
     {"id": "1", "key": "Subdomain Enumeration", "name": "Subdomain Enumeration", "short": "Subdomain",
-     "kind": "passive", "desc": "OSINT (crt.sh, Wayback, OTX, HackerTarget, RapidDNS) + DNS wildcard-safe."},
+     "kind": "passive", "desc": "OSINT (crt.sh, Wayback, OTX, HackerTarget, RapidDNS), DNS wildcard-safe & Live Web Prober."},
     {"id": "2", "key": "Port Scanner", "name": "Port & Service Scanner", "short": "Ports",
      "kind": "active", "desc": "Probe banner-first pada port web & infrastruktur populer."},
     {"id": "3", "key": "Security Headers & Tech", "name": "Security Headers & Tech Stack", "short": "Headers",
      "kind": "passive", "desc": "Audit kualitas security headers, WAF, cookie flags & versi teknologi."},
     {"id": "4", "key": "Web Crawler", "name": "Spider, Secrets & API Discovery", "short": "Crawler",
-     "kind": "active", "desc": "Crawler paralel, robots/sitemap, secret JS, CSRF, OpenAPI & param mining."},
+     "kind": "active", "desc": "Crawler paralel, Next.js/SourceMap secret mining, CSRF, OpenAPI (JSON/YAML), GraphQL & param mining."},
     {"id": "5", "key": "Directory Fuzzer", "name": "Sensitive Files & Dir Fuzzer", "short": "Fuzzer",
-     "kind": "active", "desc": "File sensitif & direktori dengan kalibrasi soft-404."},
+     "kind": "active", "desc": "File sensitif & direktori dengan kalibrasi soft-404 & deteksi SPA fallback."},
     {"id": "6", "key": "Misconfiguration Audit", "name": "Misconfiguration Audit", "short": "Misconfig",
      "kind": "active", "desc": "CORS, clickjacking & HTTP methods berisiko (OPTIONS/TRACE)."},
-    {"id": "7", "key": "Template Vulnerability Audit", "name": "Template Scanner v2 (35 Rules)", "short": "Templates",
-     "kind": "active", "desc": "Engine v2: multi-step, extractor, tags, size/duration matcher & custom rules."},
+    {"id": "7", "key": "Template Vulnerability Audit", "name": "Template Scanner v3 (60 Rules)", "short": "Templates",
+     "kind": "active", "desc": "Engine v3 (JSON+YAML): multi-step, extractor, tags, size/duration/OAST matcher & custom rules."},
     {"id": "8", "key": "Threat Intelligence & CVE Hunter", "name": "Threat Intel & CVE Hunter", "short": "Threat Intel",
      "kind": "passive", "desc": "Shodan InternetDB + OSV.dev (JS library & server banner CVSS).", "depends": ["3"]},
     {"id": "9", "key": "DAST Injection Audit", "name": "Active DAST Injection", "short": "DAST",
-     "kind": "intrusive", "desc": "SQLi, XSS, LFI, redirect, SSTI & cmd injection (GET/POST/JSON API).",
+     "kind": "intrusive", "desc": "Context-aware XSS, SQLi/ORM/NoSQL, LFI, Open Redirect, SSTI, Cloud IMDS & OAST Blind SSRF/XXE.",
      "depends": ["4"]},
     {"id": "10", "key": "TLS/SSL Audit", "name": "TLS/SSL & Certificate Audit", "short": "TLS/SSL",
      "kind": "passive", "desc": "Audit sertifikat, masa berlaku, SAN subdomain, protokol & cipher TLS."},
     {"id": "11", "key": "DNS & Email Security", "name": "DNS & Email Hygiene", "short": "DNS/Email",
-     "kind": "passive", "desc": "Audit SPF, DMARC, CAA, redundansi NS & deteksi dangling CNAME."},
+     "kind": "passive", "desc": "Audit SPF, DMARC, CAA, redundansi NS, dangling CNAME & verifikasi HTTP Subdomain Takeover."},
     {"id": "12", "key": "Authentication & Access Control", "name": "Auth, JWT & Access Control", "short": "Auth/JWT",
-     "kind": "active", "desc": "Audit higienitas JWT & replay diferensial akses (OWASP API1 / A01).", "depends": ["4"]},
+     "kind": "active", "desc": "Audit JWT pasif & aktif (alg:none/tamper), BOLA/IDOR, differential AuthZ & optional BFLA write probes.", "depends": ["4"]},
 ]
 MODULE_IDS = [m["id"] for m in MODULES]
 MODULE_BY_ID = {m["id"]: m for m in MODULES}
 
 PRESETS = [
-    {"id": "recon", "name": "Recon Pasif", "modules": ["1", "3", "8", "10", "11"],
+    {"id": "recon", "name": "Recon Pasif", "modules": ["1", "3", "8", "10", "11"], "profile": "appsec",
      "desc": "Pengintaian minim-noise: subdomain, headers, CVE, TLS & DNS hygiene."},
-    {"id": "web", "name": "Audit Web", "modules": ["3", "4", "5", "6", "7", "10"],
+    {"id": "web", "name": "Audit Web", "modules": ["3", "4", "5", "6", "7", "10"], "profile": "appsec",
      "desc": "Audit aplikasi web lengkap tanpa injeksi payload aktif."},
-    {"id": "api", "name": "API & Auth", "modules": ["3", "4", "7", "9", "12"],
+    {"id": "api", "name": "API & Auth", "modules": ["3", "4", "7", "9", "12"], "profile": "appsec",
      "desc": "OpenAPI/GraphQL, template v3, DAST JSON & Access-Control / JWT audit."},
-    {"id": "full", "name": "Full Pipeline", "modules": list(MODULE_IDS),
+    {"id": "bounty", "name": "Bug Bounty", "modules": ["1", "4", "5", "6", "7", "9", "11", "12"], "profile": "bugbounty",
+     "desc": "High-signal Bug Bounty: recon prioritas, takeover, JS secrets, DAST, BOLA/JWT tanpa noise N/A."},
+    {"id": "full", "name": "Full Pipeline", "modules": list(MODULE_IDS), "profile": "appsec",
      "desc": "Seluruh modul 1-12 dengan korelasi hasil antar modul."},
 ]
 
+PROFILES = ("appsec", "bugbounty")
 REPORT_FORMATS = ("all", "full", "json", "html", "md", "sarif", "junit", "csv", "none")
 FINAL_STATES = ("done", "cancelled", "error")
 
@@ -277,6 +283,7 @@ class ScanJob:
             "saved_files": [os.path.basename(p) for p in self.saved_files],
             "cancel_requested": self.cancel_event.is_set(),
             "options": {
+                "profile": self.options.get("profile", "appsec"),
                 "threads": self.options.get("threads"),
                 "timeout": self.options.get("timeout"),
                 "delay": self.options.get("delay"),
@@ -286,6 +293,16 @@ class ScanJob:
                 "exclude": list(self.options.get("exclude") or []),
                 "blind": not self.options.get("no_blind"),
                 "max_sub_scan": self.options.get("max_sub_scan", 5),
+                "max_pages": self.options.get("max_pages", 30),
+                "max_scripts": self.options.get("max_scripts", 40),
+                "http2": bool(self.options.get("http2")),
+                "spa": bool(self.options.get("spa")),
+                "authz_write_probes": bool(self.options.get("authz_write_probes")),
+                "oast_enabled": bool(self.options.get("oast_url") or self.options.get("oast_listen")),
+                "has_auth_profile": bool(self.options.get("auth_profile")),
+                "has_secondary_auth": bool(self.options.get("auth_profile_secondary")),
+                "has_imported_subdomains": bool(self.options.get("import_subdomains")),
+                "has_imported_urls": bool(self.options.get("import_urls")),
                 "tags": list(self.options.get("tags") or []),
                 "severity": list(self.options.get("severity") or []),
                 "auth_headers": len(self.options.get("headers") or []) + (1 if self.options.get("cookie") else 0),
@@ -406,16 +423,33 @@ class JobManager:
 
         set_thread_sink(job)
         ctx = None
+        oast_client = None
         final_status = "error"
         try:
             opts = job.options
+            profile = str(opts.get("profile") or "appsec").lower()
             domain, url = sentinel.clean_target(job.target)
             job.domain, job.url = domain, url
             triage_map = self.store.get_triage_map() if self.store else {}
+
+            if opts.get("oast_url") or opts.get("oast_listen"):
+                oast_client = OastClient(
+                    oast_url=opts.get("oast_url"),
+                    poll_url=opts.get("oast_poll_url"),
+                    listen_addr=opts.get("oast_listen"),
+                    public_url=opts.get("oast_public_url"),
+                    proxy_url=opts.get("proxy"),
+                    timeout=opts["timeout"],
+                )
+                if oast_client.listen_url:
+                    print_info(f"OAST callback listener active at {oast_client.listen_url}")
+                elif oast_client.oast_url:
+                    print_info(f"OAST external callback configured: {oast_client.oast_url}")
+
             ctx = sentinel.ScanContext(
                 domain=domain,
                 url=url,
-                reporter=Reporter(target=domain, triage_map=triage_map),
+                reporter=Reporter(target=domain, triage_map=triage_map, profile=profile),
                 proxy=opts.get("proxy"),
                 wordlist=opts.get("wordlist"),
                 default_headers=parse_cli_headers(opts.get("headers") or [], opts.get("cookie")),
@@ -426,12 +460,19 @@ class JobManager:
                 report_format=opts["format"],
                 exclude=list(opts.get("exclude") or []),
                 enable_blind=not opts.get("no_blind"),
-                max_sub_scan=opts.get("max_sub_scan", 5),
+                max_sub_scan=opts.get("max_sub_scan", 15 if profile == "bugbounty" else 5),
+                max_pages=opts.get("max_pages", 60 if profile == "bugbounty" else 30),
+                max_scripts=opts.get("max_scripts", 40),
+                profile=profile,
                 templates_dir=self.custom_templates_dir,
                 template_tags=list(opts.get("tags") or []),
                 template_severities=list(opts.get("severity") or []),
                 http2=bool(opts.get("http2")),
                 enable_spa=bool(opts.get("spa")),
+                auth_profile=dict(opts.get("auth_profile") or {}),
+                secondary_auth_profile=dict(opts.get("auth_profile_secondary") or {}),
+                authz_write_probes=bool(opts.get("authz_write_probes")),
+                oast_client=oast_client,
                 plugins_dir=self.plugins_dir,
                 cancel_event=job.cancel_event,
             )
@@ -439,10 +480,14 @@ class JobManager:
                 restore_context_state(ctx, job.resume_checkpoint.get("state") or {})
                 job.completed = list(job.resume_checkpoint.get("completed_modules") or [])
                 print_info(f"Melanjutkan scan dari checkpoint '{job.id}' (selesai: {', '.join(job.completed) or '-'})")
+            if opts.get("import_subdomains"):
+                sentinel.ingest_subdomains(ctx, opts["import_subdomains"], label="Web UI import")
+            if opts.get("import_urls"):
+                sentinel.ingest_urls(ctx, opts["import_urls"], label="Web UI import")
             sentinel.prepare_auth(ctx)
 
             print_info(f"Web-Sentinel UI: scan dimulai untuk {Colors.BOLD}{url}{Colors.RESET} "
-                       f"(modul {', '.join(job.modules)})")
+                       f"(profile={profile}, modul {', '.join(job.modules)})")
 
             for mid in job.modules:
                 if mid in job.completed:
@@ -473,7 +518,11 @@ class JobManager:
                     execute_plugin(plugin, ctx)
                     job.snapshot_results(ctx.reporter, ctx.telemetry.snapshot())
 
-            if not job.cancel_event.is_set() and "1" in job.completed and ctx.discovered_subdomains:
+            if (
+                not job.cancel_event.is_set()
+                and ("1" in job.completed or opts.get("import_subdomains"))
+                and ctx.discovered_subdomains
+            ):
                 job.current = "subscan"
                 with job._cond:
                     job._notify()
@@ -500,6 +549,11 @@ class JobManager:
             job.error = f"{type(exc).__name__}: {exc}"
             print(traceback.format_exc(limit=4))
         finally:
+            if oast_client is not None:
+                try:
+                    oast_client.close()
+                except Exception:
+                    pass
             job.current = None
             job.finished = time.time()
             if ctx is not None:
@@ -546,6 +600,53 @@ class JobManager:
             set_thread_sink(None)
 
 
+def _parse_auth_profile_field(raw, label: str) -> dict:
+    """Parse an optional auth profile from a JSON object, JSON string, or file path."""
+    if raw in (None, "", {}):
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{label} bukan JSON valid: {exc.msg}")
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{label} harus berupa JSON object.")
+            return parsed
+        try:
+            return load_auth_profile(text)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            raise ValueError(f"{label} tidak valid: {exc}")
+    raise ValueError(f"{label} harus berupa path file JSON atau objek JSON.")
+
+
+def _parse_import_field(raw, label: str):
+    """Accept an external list (subdomains/URLs) as file path, multiline text, or list of lines."""
+    if raw in (None, "", []):
+        return None
+    if isinstance(raw, list):
+        lines = [str(x).strip() for x in raw if str(x).strip()]
+        if len(lines) > 10000:
+            raise ValueError(f"{label} melebihi batas 10.000 baris.")
+        return lines or None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if "\n" not in text and "\r" not in text and os.path.isfile(os.path.expanduser(text)):
+            return os.path.expanduser(text)
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if len(lines) > 10000:
+            raise ValueError(f"{label} melebihi batas 10.000 baris.")
+        return lines or None
+    raise ValueError(f"{label} harus berupa teks baris atau daftar string.")
+
+
 def parse_scan_request(payload: dict):
     """Validate a POST /api/jobs body. Returns (target, modules, options)."""
     if not isinstance(payload, dict):
@@ -580,9 +681,18 @@ def parse_scan_request(payload: dict):
             raise ValueError(f"Nilai '{name}' harus di antara {lo} dan {hi}.")
         return val
 
+    profile = str(payload.get("profile") or "appsec").strip().lower()
+    if profile not in PROFILES:
+        raise ValueError(f"Profil tidak valid: {profile}. Pilihan: {', '.join(PROFILES)}")
+
     threads = _num("threads", int, DEFAULT_THREADS, 1, 100)
     timeout = _num("timeout", float, DEFAULT_TIMEOUT, 0.5, 120)
     delay = _num("delay", float, DEFAULT_DELAY, 0, 30)
+
+    default_max_pages = 60 if profile == "bugbounty" else 30
+    default_max_sub = 15 if profile == "bugbounty" else 5
+    max_pages = _num("max_pages", int, default_max_pages, 1, 500)
+    max_scripts = _num("max_scripts", int, 40, 1, 200)
 
     fmt = str(payload.get("format") or "all").lower()
     if fmt not in REPORT_FORMATS:
@@ -628,16 +738,41 @@ def parse_scan_request(payload: dict):
     severity = _csv_list(payload.get("severity"))
 
     no_blind = bool(payload.get("no_blind"))
-    try:
-        max_sub_scan = int(payload.get("max_sub_scan", 5))
-    except (TypeError, ValueError):
-        max_sub_scan = 5
-    max_sub_scan = max(0, min(max_sub_scan, 25))
+    raw_sub = payload.get("max_sub_scan")
+    if raw_sub in (None, ""):
+        max_sub_scan = default_max_sub
+    else:
+        try:
+            max_sub_scan = int(raw_sub)
+        except (TypeError, ValueError):
+            max_sub_scan = default_max_sub
+    max_sub_scan = max(0, min(max_sub_scan, 50))
+
+    auth_profile = _parse_auth_profile_field(payload.get("auth_profile"), "Auth profile utama")
+    auth_profile_secondary = _parse_auth_profile_field(payload.get("auth_profile_secondary"), "Auth profile sekunder")
+    authz_write_probes = bool(payload.get("authz_write_probes"))
+
+    def _opt_url(key, label):
+        val = str(payload.get(key) or "").strip() or None
+        if val and not re.match(r"^https?://[^\s]+$", val):
+            raise ValueError(f"{label} harus berupa URL http(s):// valid.")
+        return val
+
+    oast_url = _opt_url("oast_url", "OAST URL")
+    oast_poll_url = _opt_url("oast_poll_url", "OAST Poll URL")
+    oast_public_url = _opt_url("oast_public_url", "OAST Public URL")
+    oast_listen = str(payload.get("oast_listen") or "").strip() or None
+    if oast_listen and not re.match(r"^[A-Za-z0-9.\-_\[\]]+:\d{1,5}$", oast_listen):
+        raise ValueError("OAST Listen harus berformat host:port (contoh: 127.0.0.1:8899).")
+
+    import_subdomains = _parse_import_field(payload.get("import_subdomains"), "Import subdomains")
+    import_urls = _parse_import_field(payload.get("import_urls"), "Import URLs")
 
     if not payload.get("authorized"):
         raise ValueError("Konfirmasi bahwa kamu memiliki izin untuk menguji target ini.")
 
     options = {
+        "profile": profile,
         "threads": threads,
         "timeout": timeout,
         "delay": delay,
@@ -649,10 +784,21 @@ def parse_scan_request(payload: dict):
         "exclude": exclude,
         "no_blind": no_blind,
         "max_sub_scan": max_sub_scan,
+        "max_pages": max_pages,
+        "max_scripts": max_scripts,
         "tags": tags,
         "severity": severity,
         "http2": bool(payload.get("http2")),
         "spa": bool(payload.get("spa")),
+        "auth_profile": auth_profile,
+        "auth_profile_secondary": auth_profile_secondary,
+        "authz_write_probes": authz_write_probes,
+        "oast_url": oast_url,
+        "oast_poll_url": oast_poll_url,
+        "oast_listen": oast_listen,
+        "oast_public_url": oast_public_url,
+        "import_subdomains": import_subdomains,
+        "import_urls": import_urls,
     }
     return target, modules, options
 
@@ -981,10 +1127,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "plugins": [p.meta() for p in discover_plugins(self.server.manager.plugins_dir)],
                     "modules": MODULES,
                     "presets": PRESETS,
+                    "profiles": list(PROFILES),
                     "formats": list(REPORT_FORMATS),
                     "defaults": {
+                        "profile": "appsec",
                         "threads": DEFAULT_THREADS, "timeout": DEFAULT_TIMEOUT,
-                        "delay": DEFAULT_DELAY, "format": "all", "max_sub_scan": 5, "blind": True,
+                        "delay": DEFAULT_DELAY, "format": "all", "max_sub_scan": 5,
+                        "max_pages": 30, "max_scripts": 40, "blind": True,
                     },
                     "reports_dir": self.server.reports.output_dir,
                 })
@@ -1024,6 +1173,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             if path == "/api/triage":
                 return self._json(200, {"triage": self.server.store.get_triage_map()})
+
+            if path == "/api/triage/export-ignore":
+                rules = export_ignore_from_triage(self.server.store.get_triage_map())
+                body = json.dumps({"ignore": rules}, indent=2).encode("utf-8")
+                extra = {}
+                if "dl" in qs:
+                    extra["Content-Disposition"] = 'attachment; filename=".websentinel-ignore.json"'
+                return self._send_bytes(200, body, "application/json; charset=utf-8", extra)
 
             if path == "/api/schedules":
                 return self._json(200, {"schedules": self.server.store.list_schedules()})
@@ -1211,10 +1368,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def _submit_schedule_job(manager: JobManager, sched: dict) -> ScanJob:
     opts = dict(sched.get("options") or {})
+    opts.setdefault("profile", "appsec")
     opts.setdefault("threads", DEFAULT_THREADS)
     opts.setdefault("timeout", DEFAULT_TIMEOUT)
     opts.setdefault("delay", DEFAULT_DELAY)
     opts.setdefault("format", "all")
+    opts.setdefault("max_pages", 60 if opts["profile"] == "bugbounty" else 30)
+    opts.setdefault("max_scripts", 40)
     job = ScanJob(
         target=sched["target"],
         modules=list(sched.get("modules") or ["3", "7", "10"]),
