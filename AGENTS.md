@@ -31,7 +31,7 @@ This file carries persistent architectural context, invariants, and workflow con
 ## 3. Codebase Map (v5.2.0)
 
 ### Entry Point
-- `sentinel.py` — CLI entry point, `ScanContext`, Modules 1–12 pipeline, interactive menu, `--profile bugbounty`/`--bounty`, `--import-subdomains`/`--import-urls`, `--config`, `--ignore`, `--resume`, `--plugins-dir`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--watch`, `--web`.
+- `sentinel.py` — CLI entry point, `ScanContext`, Modules 1–12 pipeline, interactive menu, `--profile bugbounty`/`--bounty`, `--import-subdomains`/`--import-urls` (`ingest_subdomains`/`ingest_urls`), `--config`, `--ignore`, `--export-ignore`/`--from-report`, `--ignore-add`/`--ignore-reason`, `--resume`, `--plugins-dir`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--watch`, `--web`.
 
 ### Core Engine (`core/`)
 - `core/config.py` — `VERSION` (keep in sync with `pyproject.toml`), default timeouts/threads, ports, WAF signatures, wordlists.
@@ -45,7 +45,7 @@ This file carries persistent architectural context, invariants, and workflow con
 - `core/checkpoint.py` — Serializes/restores correlated `ScanContext` state and partial `Reporter` outputs for `--resume`.
 - `core/plugin_loader.py` — Official `AuditPlugin` SDK discovering plugins via `--plugins-dir` and `web_sentinel.plugins` entry points.
 - `core/yaml_lite.py` — Pure-Python YAML subset parser with automatic `PyYAML` delegation.
-- `core/config_profile.py` — JSON scan profile loader, `.websentinel-ignore.json` suppression engine, and `finding_fingerprint()`.
+- `core/config_profile.py` — JSON scan profile loader, `.websentinel-ignore.json` suppression engine, `finding_fingerprint()`, and baseline exporters (`build_ignore_entry`, `save_ignore_rules`, `export_ignore_from_triage`, `export_ignore_from_report`).
 - `core/secrets.py` — Hardcoded secret detector with Shannon entropy filtering and evidence masking.
 - `core/knowledge.py` — Maps findings to OWASP Top 10 (2021), OWASP API Top 10 (2023), OWASP ASVS v4.0, CWE, CVSS baseline, and remediation guidance.
 - `core/reporter.py` — Exports Markdown, JSON, Executive HTML (with Compliance Scorecard & PoC `curl`), SARIF 2.1.0, JUnit XML, and formula-injection-safe CSV, plus `--profile bugbounty` high-signal noise filtering.
@@ -67,8 +67,8 @@ This file carries persistent architectural context, invariants, and workflow con
 12. `modules/auth_audit.py` — Passive JWT hygiene (`alg:none`, `jwk`/`jku`/`x5u`, `exp`, sensitive claims), active JWT `alg:none`/tampered-sig verification, cross-account BOLA/IDOR, differential access-control replay, and optional BFLA write probes.
 
 ### Web Dashboard (`webui/`)
-- `webui/server.py` — Pure-stdlib `ThreadingHTTPServer`, concurrent `JobManager` with thread-scoped `StdoutRouter`, SSE live stream (`/api/jobs/<id>/stream`), SQLite history/trends/triage/schedules/checkpoints APIs, JSON+YAML Template Playground APIs, optional `--auth-token`.
-- `webui/static/{index.html,app.js,style.css}` — Vanilla JS SPA, zero external CDN/assets, strict `textContent` rendering.
+- `webui/server.py` — Pure-stdlib `ThreadingHTTPServer`, concurrent `JobManager` with thread-scoped `StdoutRouter`, full v5.2 scan options (`profile`, `Bug Bounty` preset, `max_pages`/`max_scripts`, `auth_profile`, `oast_*`, `import_*` with redacted summaries & OAST `finally:` cleanup), SSE live stream (`/api/jobs/<id>/stream`), SQLite history/trends/triage/schedules/checkpoints APIs, `GET /api/triage/export-ignore`, JSON+YAML Template Playground APIs, optional `--auth-token`.
+- `webui/static/{index.html,app.js,style.css}` — Vanilla JS SPA, zero external CDN/assets, strict `textContent` rendering, `Live Web Prober` & enhanced Module 12 renderers, and one-click `.websentinel-ignore.json` triage export.
 
 ### DevSecOps Distribution
 - `Dockerfile`, `.dockerignore` — Non-root multi-stage Python 3.12 image (`ARG EXTRAS=""`).
@@ -104,7 +104,7 @@ python sentinel.py --version
 python sentinel.py --validate-templates
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
-*(Baseline after Bug Bounty Engine upgrade: **75/75 tests OK**, **60/60 templates valid**, **0 ResourceWarnings**.)*
+*(Baseline after Stage 1 Dashboard v5.2 sync & CLI baseline helpers: **84/84 tests OK**, **60/60 templates valid**, **0 ResourceWarnings**.)*
 
 ### Release Checklist (GitHub + PyPI + GHCR Docker)
 1. Bump version in both `pyproject.toml` and `core/config.py` (`VERSION`).

@@ -3,6 +3,15 @@
 All notable changes to Web-Sentinel are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **CLI Baseline & Suppression Management (`core/config_profile.py`, `sentinel.py`)**: Added `--export-ignore` (exporting `.websentinel-ignore.json` from SQLite triage or `--from-report <report.json>` with optional `--severity` filter) and `--ignore-add` / `--ignore-reason` for direct fingerprint baseline maintenance without manual JSON editing.
+- **Web Dashboard v5.2 Feature Parity (`webui/server.py`, `webui/static/app.js`)**:
+  - Exposed `--profile bugbounty` / `appsec`, `Bug Bounty` module preset, crawler caps (`max_pages`, `max_scripts`), declarative `auth_profile` & `auth_profile_secondary` (strictly redacted from summaries and never saved to `localStorage`), `--authz-write-probes`, OAST settings (`oast_url`, `oast_poll_url`, `oast_listen`, `oast_public_url` with guaranteed cleanup in `finally:`), and external subdomain/URL imports.
+  - Added `GET /api/triage/export-ignore` endpoint (with `?dl=1` attachment mode) and one-click `.websentinel-ignore.json` export buttons in both the Findings triage toolbar and Monitoring view.
+  - Added `'Live Web Prober'` module renderer (priority-ranked HTTP/HTTPS service table), updated Module 12 UI to show `JWT Active Probes`, `BOLA/IDOR Probes`, and replay `Method`, and synchronized stale module descriptions (`Template Scanner v3 (60 Rules)`).
+
 ## [5.2.0] - 2026-12-08 — Bug Bounty Engine Upgrade
 
 ### Added

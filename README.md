@@ -186,10 +186,14 @@ web-sentinel --web                                 # http://127.0.0.1:8765
 web-sentinel --web --port 9000 --no-browser -o out # custom port, no auto-open
 ```
 
-The dashboard lets you choose modules via presets, configure scope and options, watch a
-**live console**, cancel running scans, and browse aggregated findings (with OWASP/CWE and
-remediation), per-module results, saved reports, and the template catalog. You can also
-**compare a report against a previous scan** to see new, fixed, and regressed findings.
+The dashboard lets you choose modules via presets (including the high-signal **Bug Bounty**
+preset), select `appsec` or `bugbounty` audit profiles, configure OAST callbacks, declarative
+auth profiles, external subdomain/URL imports, crawler limits, and scope exclusions, watch a
+**live console**, cancel running scans, browse aggregated findings (with OWASP/CWE, PoC `curl`,
+inline triage, and one-click `.websentinel-ignore.json` export), inspect per-module views
+(including the **Live Web Prober** table and active JWT/BOLA metrics), saved reports, and the
+template catalog. You can also **compare a report against a previous scan** to see new, fixed,
+and regressed findings.
 
 Keyboard shortcuts: `N` new scan · `S` scans · `R` reports · `T` templates · `M` monitor ·
 `/` search · `1`–`4` switch result tabs · `?` help. The active tab and module are stored in
@@ -234,6 +238,11 @@ Or run directly in any CI pipeline with SARIF, JUnit XML, or CSV reports:
 
 ```bash
 web-sentinel -t example.com --all --format full --fail-on high --ignore .websentinel-ignore.json -o reports
+
+# Generate or update a .websentinel-ignore.json baseline from SQLite triage or a JSON report
+web-sentinel --export-ignore .websentinel-ignore.json --db reports/websentinel.db
+web-sentinel --export-ignore .websentinel-ignore.json --from-report reports/report_example.com.json --severity low,info
+web-sentinel --ignore .websentinel-ignore.json --ignore-add <FINGERPRINT> --ignore-reason "accepted-risk"
 ```
 
 `--fail-on {critical,high,medium,low}` makes the process exit with a non-zero code when any
@@ -327,6 +336,8 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `-l, --list` | File of targets (one per line) for bulk scanning. |
 | `--config` | Reusable JSON scan configuration profile. |
 | `--ignore` | Suppression baseline JSON file (`.websentinel-ignore.json`). |
+| `--export-ignore`, `--from-report` | Export `.websentinel-ignore.json` from SQLite triage DB or a saved Web-Sentinel JSON report (supports `--severity`). |
+| `--ignore-add`, `--ignore-reason` | Append finding fingerprint(s) (repeatable) to `--ignore` file (default `.websentinel-ignore.json`) and exit. |
 | `--profile`, `--bounty` | Report profile: `appsec` (full compliance) or `bugbounty` (`--bounty`, high-signal noise filter). |
 | `--import-subdomains`, `--import-urls` | Ingest external subdomain/URL lists (`subfinder`, `amass`, `katana`, `gau`, `waymore`). |
 | `--max-pages`, `--max-scripts` | Crawler page limit (default `30` / `60` in `bugbounty`) and JS bundle inspection cap (default `40`). |
