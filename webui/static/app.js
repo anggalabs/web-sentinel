@@ -415,6 +415,7 @@
           ['appsec', 'AppSec / Compliance (Lengkap — termasuk hardening header, cookie, DNS)'],
           ['bugbounty', 'Bug Bounty (High-Signal — bebas noise N/A, prioritas target & takeover)'],
         ].map(([v, l]) => el('option', { value: v, selected: initProfile === v }, l))),
+      workspace: el('input', { type: 'text', id: 'f-workspace', placeholder: 'default (mis. acme-bounty, payments-q4)', value: prefs.workspace || d.workspace || 'default', spellcheck: 'false' }),
       threads: el('input', { type: 'number', id: 'f-threads', min: 1, max: 100, value: String(prefs.threads ?? d.threads) }),
       timeout: el('input', { type: 'number', id: 'f-timeout', min: 0.5, max: 120, step: 0.5, value: String(prefs.timeout ?? d.timeout) }),
       delay: el('input', { type: 'number', id: 'f-delay', min: 0, max: 30, step: 0.1, value: String(prefs.delay ?? d.delay) }),
@@ -430,6 +431,12 @@
       authprof: el('textarea', { id: 'f-authprof', rows: 2, placeholder: 'Path file auth.json atau JSON inline {"type":"json_login", ...}', spellcheck: 'false' }),
       authprof2: el('textarea', { id: 'f-authprof2', rows: 2, placeholder: 'Path/JSON akun sekunder untuk BOLA/IDOR & differential AuthZ (Modul 12)', spellcheck: 'false' }),
       wordlist: el('input', { type: 'text', id: 'f-wordlist', placeholder: '/path/to/common.txt', value: prefs.wordlist || '', spellcheck: 'false' }),
+      wlprof: el('select', { id: 'f-wlprof' },
+        el('option', { value: '', selected: !prefs.wlprof }, 'Default built-in (~95 paths)'),
+        ...(meta.wordlist_profiles || []).map((w) => el('option', { value: w.id, selected: prefs.wlprof === w.id }, `${w.id} — ${w.name} (${w.count} paths)`))),
+      scoperules: el('textarea', { id: 'f-scoperules', rows: 2, placeholder: '*.example.com\n!staging.example.com\n!/admin/delete*', spellcheck: 'false', value: prefs.scoperules || '' }),
+      orgname: el('input', { type: 'text', id: 'f-orgname', placeholder: 'Acme Corp (opsional untuk branding laporan)', value: prefs.orgname || '', spellcheck: 'false' }),
+      reptitle: el('input', { type: 'text', id: 'f-reptitle', placeholder: 'Q4 External Security Assessment (opsional)', value: prefs.reptitle || '', spellcheck: 'false' }),
       tags: el('input', { type: 'text', id: 'f-tags', placeholder: 'api, cloud, php, exposure', value: prefs.tags || '', spellcheck: 'false' }),
       packs: el('input', { type: 'text', id: 'f-packs', placeholder: 'quick-wins, cloud-devops, api-graphql, v4-dsl', value: prefs.packs || '', spellcheck: 'false' }),
       severity: el('input', { type: 'text', id: 'f-severity', placeholder: 'critical, high', value: prefs.severity || '', spellcheck: 'false' }),
@@ -456,7 +463,9 @@
       }
     }
     const fld = (id, label, input, hint) => el('div', { class: 'field' }, el('label', { for: id }, label), input, hint ? el('div', { class: 'hint' }, hint) : null);
-    const profileField = fld('f-profile', 'Profil Audit', f.profile, 'Bug Bounty menyaring noise informational/N/A dan memperluas batas crawl & subdomain.');
+    const profileField = el('div', { class: 'fields-grid' },
+      fld('f-profile', 'Profil Audit', f.profile, 'Bug Bounty menyaring noise informational/N/A dan memperluas batas crawl & subdomain.'),
+      fld('f-workspace', 'Workspace / Project', f.workspace, 'Kelompokkan banyak target dalam 1 program SQLite untuk Risk Score & laporan konsolidasi.'));
     const advanced = el('details', { class: 'advanced', open: !!(prefs.proxy || prefs.wordlist || prefs.exclude || prefs.tags || prefs.oasturl || prefs.oastlisten) },
       el('summary', {}, 'Opsi lanjutan', el('span', { class: 'muted small' }, '— threads, crawl, OAST, external import, auth profile, proxy')),
       el('div', { class: 'advanced-body' },
@@ -471,7 +480,11 @@
           fld('f-maxscripts', 'Maks. JS bundle', f.maxscripts, 'Batas inspeksi script & SourceMap')),
         el('div', { class: 'fields-grid' },
           fld('f-proxy', 'Upstream proxy', f.proxy, 'Burp Suite / OWASP ZAP'),
-          fld('f-wordlist', 'Custom wordlist', f.wordlist, 'Path lokal untuk modul Fuzzer (5)')),
+          fld('f-wlprof', 'Profil Wordlist Fuzzer (Modul 5)', f.wlprof, 'Profil kurasi bawaan sadar-tech (quick/api/cloud/backup/full)'),
+          fld('f-wordlist', 'Custom wordlist', f.wordlist, 'Path file lokal (override profil wordlist)')),
+        el('div', { class: 'fields-grid' },
+          fld('f-orgname', 'Client / Organization Name', f.orgname, 'Branding nama klien di HTML/MD/Diff/Workspace reports'),
+          fld('f-reptitle', 'Custom Report Title', f.reptitle, 'Judul deliverable kustom di laporan eksekutif')),
         el('div', { class: 'fields-grid' },
           fld('f-packs', 'Template Pack kurasi', f.packs, 'Mis. quick-wins, cloud-devops, api-graphql, java-spring, v4-dsl'),
           fld('f-tags', 'Filter tag template', f.tags, 'Pisahkan koma (Modul 7)'),
@@ -484,6 +497,7 @@
           fld('f-oastpublic', 'OAST Public URL', f.oastpublic, 'URL iklan jika listener di balik NAT/tunnel')),
         fld('f-impsubs', 'Import Subdomains (subfinder/amass)', f.impsubs, 'Path file lokal atau tempel daftar subdomain (1 per baris).'),
         fld('f-impurls', 'Import URLs (katana/gau/waymore)', f.impurls, 'Path file lokal atau tempel daftar URL (1 per baris) untuk DAST & AuthZ.'),
+        fld('f-scoperules', 'Program Scope Rules (HackerOne / JSON)', f.scoperules, 'Aturan in-scope (*.example.com) & out-of-scope (!staging.example.com, !/logout) atau path file scope.'),
         fld('f-exclude', 'Scope exclude', f.exclude, 'Glob/prefix path yang dilewati crawler & DAST. Satu per baris.'),
         el('label', { class: 'checkline', for: 'f-blind' }, f.blind,
           el('span', {}, 'Aktifkan uji blind time-based (SQLi & command injection). ',
@@ -569,9 +583,12 @@
       const body = {
         target,
         profile: f.profile.value,
+        workspace: f.workspace.value.trim() || 'default',
         modules: selected(),
         threads: f.threads.value, timeout: f.timeout.value, delay: f.delay.value, format: f.format.value,
         proxy: f.proxy.value.trim(), headers: f.headers.value, cookie: f.cookie.value.trim(), wordlist: f.wordlist.value.trim(),
+        wordlist_profile: f.wlprof.value, scope_rules: f.scoperules.value.trim(),
+        org_name: f.orgname.value.trim(), report_title: f.reptitle.value.trim(),
         tags: f.tags.value.trim(), template_packs: f.packs.value.trim(), severity: f.severity.value.trim(),
         exclude: f.exclude.value, no_blind: !f.blind.checked, async_http: f.asynchttp.checked, http2: f.http2.checked, spa: f.spa.checked,
         max_sub_scan: f.maxsub.value, max_pages: f.maxpages.value, max_scripts: f.maxscripts.value,
@@ -587,8 +604,9 @@
         const job = await api('/api/jobs', { method: 'POST', body });
         const recent = [target, ...(prefs.recent || []).filter((t) => t !== target)].slice(0, 12);
         savePrefs({
-          profile: body.profile, modules: body.modules, threads: body.threads, timeout: body.timeout, delay: body.delay,
-          format: body.format, proxy: body.proxy, wordlist: body.wordlist, tags: body.tags, packs: body.template_packs, severity: body.severity,
+          profile: body.profile, workspace: body.workspace, modules: body.modules, threads: body.threads, timeout: body.timeout, delay: body.delay,
+          format: body.format, proxy: body.proxy, wordlist: body.wordlist, wlprof: body.wordlist_profile,
+          scoperules: body.scope_rules, orgname: body.org_name, reptitle: body.report_title, tags: body.tags, packs: body.template_packs, severity: body.severity,
           exclude: f.exclude.value, blind: f.blind.checked, asynchttp: f.asynchttp.checked, http2: f.http2.checked, spa: f.spa.checked,
           writeprobes: f.writeprobes.checked, maxsub: f.maxsub.value, maxpages: f.maxpages.value, maxscripts: f.maxscripts.value,
           oasturl: body.oast_url, oastpoll: body.oast_poll_url, oastlisten: body.oast_listen, oastpublic: body.oast_public_url,
@@ -738,6 +756,7 @@
         dur ? el('span', {}, el('b', {}, 'Durasi '), dur) : null,
         tel.requests ? el('span', {}, el('b', {}, 'HTTP '), `${tel.requests} req · ${tel.avg_latency_ms || 0}ms${tel.throttled ? ` · ${tel.throttled} 429` : ''}`) : null,
         o.async_http ? el('span', { class: 'chip good' }, 'Async HTTP') : null,
+        (o.workspace && o.workspace !== 'default') ? el('span', { class: 'chip' }, `WS: ${o.workspace}`) : null,
         (o.template_packs && o.template_packs.length) ? el('span', { class: 'chip' }, `Packs: ${o.template_packs.join(', ')}`) : null,
         el('span', {}, el('b', {}, 'Threads '), o.threads, ' · ', el('b', {}, 'Timeout '), `${o.timeout}s`, o.delay ? [' · ', el('b', {}, 'Delay '), `${o.delay}s`] : null),
         o.proxy ? el('span', {}, el('b', {}, 'Proxy '), o.proxy) : null,
@@ -1159,7 +1178,12 @@
         }, ...TRIAGE_OPTS.map(([v, lbl]) => el('option', { value: v, selected: st === v }, lbl))) : el('span', { class: 'muted small' }, '—');
         return el('tr', { class: isSup ? 'suppressed-row' : '' },
           el('td', {}, sevBadge(f.severity)),
-          el('td', {}, el('strong', {}, f.title)),
+          el('td', {},
+            el('strong', {}, f.title),
+            (Array.isArray(f.corroborated_by) && f.corroborated_by.length)
+              ? el('div', { class: 'chips', style: 'margin-top:4px' },
+                  ...f.corroborated_by.map((m) => el('span', { class: 'chip good' }, `✓ +${m}`)))
+              : null),
           el('td', { class: 'nowrap' }, el('button', { type: 'button', class: 'link-btn', title: 'Buka hasil modul', onclick: () => openModule(f.module) }, f.module)),
           el('td', { class: 'nowrap' }, refCell(f)),
           el('td', { class: 'loc' }, copyable(f.location)),
@@ -1377,6 +1401,8 @@
       const secrets = d.exposed_secrets || [];
       const mined = d.mined_parameters || [];
       const csrfs = d.csrf_issues || [];
+      const wsEps = d.websocket_endpoints || [];
+      const grpcEps = d.grpc_endpoints || [];
       return [
         stats([
           ['Halaman', d.pages_visited], ['Endpoint', d.total_endpoints ?? (d.endpoints || []).length],
@@ -1384,7 +1410,10 @@
           ['Secret ditemukan', secrets.length, secrets.length ? 'bad' : 'good'],
           ['Hidden param', mined.length, mined.length ? 'warn' : null],
           ['SourceMap', maps.length, maps.length ? 'bad' : 'good'],
+          ['WebSocket / gRPC', wsEps.length + grpcEps.length, (wsEps.length + grpcEps.length) ? 'warn' : null],
         ]),
+        wsEps.length ? section('WebSocket Endpoints', wsEps.length, listBox(wsEps)) : null,
+        grpcEps.length ? section('gRPC-Web Services', grpcEps.length, listBox(grpcEps)) : null,
         secrets.length ? section('Hardcoded Secrets ditemukan', secrets.length,
           dataTable(['Severity', 'Tipe', 'Confidence', 'Sumber', 'Bukti (masked)'], secrets.map((s) => [
             sevBadge(s.severity), el('strong', {}, s.type), `${s.confidence || '-'}${s.entropy ? ` (${s.entropy}b)` : ''}`,
@@ -1526,19 +1555,24 @@
       const specs = d.specs_found || [];
       const gqls = d.graphql_endpoints || [];
       const eps = d.endpoints || [];
+      const whs = d.webhooks || [];
       return [
         stats([
           ['OpenAPI Specs', specs.length, specs.length ? 'warn' : 'good'],
           ['GraphQL Endpoints', gqls.length, gqls.length ? 'warn' : 'good'],
           ['Operasi API', eps.length],
           ['Vektor DAST JSON', (d.api_vectors || []).length],
+          ['Webhooks (3.1)', whs.length, whs.length ? 'warn' : null],
         ]),
         specs.length ? section('OpenAPI / Swagger Specs', specs.length, dataTable(['Judul', 'Versi', 'Endpoint', 'Vektor', 'Tanpa Auth', 'URL'],
           specs.map((s) => [el('strong', {}, s.title), mono(s.version), s.endpoints_count, s.vectors_count, s.unauthenticated_ops_count ?? 0, extLink(s.url)]))) : null,
-        gqls.length ? section('GraphQL Deep Audit', gqls.length, dataTable(['Endpoint', 'Introspection', 'Field Suggestions', 'Batching', 'Types'],
+        whs.length ? section('OpenAPI 3.1 Webhooks', whs.length, dataTable(['Webhook', 'Method', 'Security'],
+          whs.map((w) => [mono(w.name), mono(w.method), w.has_security ? el('span', { class: 'badge sev-SECURE' }, 'DECLARED') : sevBadge('LOW')]))) : null,
+        gqls.length ? section('GraphQL Deep Audit', gqls.length, dataTable(['Endpoint', 'Introspection', 'Field Suggestions', 'Batching', 'Types / Mutations'],
           gqls.map((g) => [extLink(g.url), g.introspection ? sevBadge('MEDIUM') : el('span', { class: 'badge sev-SECURE' }, 'OFF'),
             g.field_suggestions ? sevBadge('LOW') : el('span', { class: 'badge sev-SECURE' }, 'OFF'),
-            g.batching ? sevBadge('LOW') : el('span', { class: 'badge sev-SECURE' }, 'OFF'), g.types_count || 0]))) : null,
+            g.batching ? sevBadge('LOW') : el('span', { class: 'badge sev-SECURE' }, 'OFF'),
+            `${g.types_count || 0}${(g.mutations && g.mutations.length) ? ` (${g.mutations.length} mut)` : ''}`]))) : null,
         eps.length ? section('Operasi API terdeteksi', eps.length, listBox(eps, { placeholder: 'Filter operasi API…' })) : null,
       ];
     },
@@ -1869,13 +1903,16 @@
   }
 
   function viewMonitor(_m, life) {
+    const wsCard = el('div', { class: 'card stack' }, el('h3', {}, 'Workspaces Multi-Target (SQLite)'), el('div', { class: 'skeleton' }));
     const trendBox = el('div', { class: 'card stack' }, el('h3', {}, 'Tren Risk Score (SQLite)'), el('div', { class: 'skeleton' }));
     const schedList = el('div', { class: 'stack' }, el('div', { class: 'skeleton' }));
     const histDiffCard = el('div', { class: 'card stack', hidden: true });
     const histDiffOut = el('div');
     const histBox = el('div', { class: 'card stack' }, el('h3', {}, 'Riwayat Pemindaian Permanen (SQLite)'), el('div', { class: 'skeleton' }));
+    let activeWorkspace = '';
 
     const sTarget = el('input', { type: 'text', placeholder: 'example.com', spellcheck: 'false' });
+    const sWorkspace = el('input', { type: 'text', placeholder: 'default', value: 'default', spellcheck: 'false' });
     const sInterval = el('input', { type: 'number', min: 1, max: 43200, value: '60' });
     const sPreset = el('select', {}, ...state.meta.presets.map((p) => el('option', { value: p.id }, `${p.name} (${p.modules.join(',')})`)));
     const sPacks = el('input', { type: 'text', placeholder: 'quick-wins, v4-dsl (opsional)', spellcheck: 'false' });
@@ -1888,7 +1925,8 @@
       const preset = state.meta.presets.find((p) => p.id === sPreset.value) || state.meta.presets[0];
       try {
         await api('/api/schedules', { method: 'POST', body: {
-          target, modules: preset.modules, profile: preset.profile || 'appsec', interval_minutes: Number(sInterval.value || 60),
+          target, workspace: sWorkspace.value.trim() || 'default',
+          modules: preset.modules, profile: preset.profile || 'appsec', interval_minutes: Number(sInterval.value || 60),
           template_packs: sPacks.value.trim(), async_http: sAsync.checked,
           notify_channels: sNotify.value, authorized: true,
         } });
@@ -1900,6 +1938,7 @@
       el('h3', {}, 'Tambah Jadwal Continuous Monitoring'),
       el('div', { class: 'fields-grid' },
         el('div', { class: 'field' }, el('label', {}, 'Target'), sTarget),
+        el('div', { class: 'field' }, el('label', {}, 'Workspace'), sWorkspace),
         el('div', { class: 'field' }, el('label', {}, 'Preset Modul'), sPreset),
         el('div', { class: 'field' }, el('label', {}, 'Interval (menit)'), sInterval),
         el('div', { class: 'field' }, el('label', {}, 'Template Packs'), sPacks),
@@ -1911,11 +1950,12 @@
         btn('Simpan Jadwal', { kind: 'primary', type: 'submit', ico: 'plus' })));
 
     app.append(el('div', { class: 'page' },
-      pageHead({ title: 'Monitoring & Tren Risiko', sub: 'Riwayat permanen berbasis SQLite, grafik tren risiko, perbandingan lintas-scan SQLite, dan jadwal scan otomatis dengan diff alert.',
+      pageHead({ title: 'Monitoring, Workspaces & Tren Risiko', sub: 'Pengelompokan project multi-target, grafik tren risiko SQLite, perbandingan lintas-scan, dan jadwal monitoring otomatis.',
         actions: [
           btn('Ekspor .websentinel-ignore.json', { ico: 'download', onclick: exportIgnoreFromUi }),
           btn('Muat ulang', { ico: 'refresh', onclick: loadAll }),
         ] }),
+      wsCard,
       trendBox,
       schedForm,
       el('div', { class: 'card stack' }, el('h3', {}, 'Jadwal Aktif'), schedList),
@@ -1925,9 +1965,52 @@
 
     async function loadAll() {
       try {
-        const [tr, sc, hi] = await Promise.all([api('/api/trends?limit=30'), api('/api/schedules'), api('/api/history?limit=40')]);
+        const wsQ = activeWorkspace ? `&workspace=${encodeURIComponent(activeWorkspace)}` : '';
+        const wsOnly = activeWorkspace ? `?workspace=${encodeURIComponent(activeWorkspace)}` : '';
+        const [wsRes, tr, sc, hi] = await Promise.all([
+          api('/api/workspaces'),
+          api(`/api/trends?limit=30${wsQ}`),
+          api(`/api/schedules${wsOnly}`),
+          api(`/api/history?limit=40${wsQ}`),
+        ]);
         if (!life.alive) return;
-        kids(trendBox, el('h3', {}, 'Tren Risk Score (SQLite)'), renderTrendSvg(tr.points || []));
+
+        const wsList = wsRes.workspaces || [];
+        const newWsName = el('input', { type: 'text', placeholder: 'workspace baru (mis. acme-bounty)', spellcheck: 'false' });
+        const wsChips = el('div', { class: 'chips' },
+          el('button', {
+            type: 'button', class: `chip-toggle ${!activeWorkspace ? 'active' : ''}`,
+            onclick: () => { activeWorkspace = ''; loadAll(); },
+          }, 'Semua Workspace', el('span', { class: 'n' }, wsList.length)),
+          ...wsList.map((w) => el('button', {
+            type: 'button', class: `chip-toggle ${activeWorkspace === w.name ? 'active' : ''}`,
+            title: w.description || `${w.target_count} target · Risk ${w.risk_score}`,
+            onclick: () => { activeWorkspace = (activeWorkspace === w.name ? '' : w.name); sWorkspace.value = activeWorkspace || 'default'; loadAll(); },
+          }, w.name, el('span', { class: 'n' }, `${w.target_count}T · R${w.risk_score}`))));
+        const wsExportBar = activeWorkspace ? el('div', { class: 'actions' },
+          linkBtn('Workspace HTML', withToken(`/api/workspaces/${encodeURIComponent(activeWorkspace)}/export?format=html`), { size: 'sm', ico: 'download' }),
+          linkBtn('Workspace MD', withToken(`/api/workspaces/${encodeURIComponent(activeWorkspace)}/export?format=md`), { size: 'sm', ico: 'download' }),
+          linkBtn('Workspace JSON', withToken(`/api/workspaces/${encodeURIComponent(activeWorkspace)}/export?format=json`), { size: 'sm', ico: 'download' })) : null;
+        kids(wsCard,
+          el('div', { class: 'card-title' },
+            el('h3', {}, activeWorkspace ? `Workspace Aktif: ${activeWorkspace}` : 'Workspaces Multi-Target (SQLite)'),
+            wsExportBar),
+          wsChips,
+          el('div', { class: 'toolbar' },
+            newWsName,
+            btn('Buat Workspace', { size: 'sm', ico: 'plus', onclick: async () => {
+              const nm = newWsName.value.trim();
+              if (!nm) return;
+              try {
+                const created = await api('/api/workspaces', { method: 'POST', body: { name: nm } });
+                activeWorkspace = created.name;
+                sWorkspace.value = created.name;
+                toast(`Workspace '${created.name}' siap digunakan`, 'ok');
+                loadAll();
+              } catch (err) { toast(err.message, 'error'); }
+            } })));
+
+        kids(trendBox, el('h3', {}, `Tren Risk Score${activeWorkspace ? ` (${activeWorkspace})` : ' (SQLite)'}`), renderTrendSvg(tr.points || []));
 
         const schedules = sc.schedules || [];
         kids(schedList, schedules.length

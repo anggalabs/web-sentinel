@@ -7,7 +7,7 @@ import os
 DEFAULT_TIMEOUT = 5.0
 DEFAULT_THREADS = 15
 DEFAULT_DELAY = 0.0
-VERSION = "5.3.0"
+VERSION = "5.4.0"
 DEFAULT_USER_AGENT = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 WebSentinel/{VERSION}"
 
 # WAF detection signatures (checked against lowercase headers and response body markers)
@@ -104,6 +104,122 @@ BUILTIN_SENSITIVE_PATHS = [
     "/admin", "/admin/", "/administrator/", "/wp-admin/", "/login",
     "/cpanel", "/phpmyadmin/", "/adminer.php", "/jenkins/", "/grafana/",
 ]
+
+WORDLIST_PROFILES = {
+    "quick": {
+        "name": "Quick High-Signal Sweep",
+        "description": "Top ~26 highest-value sensitive exposures for rapid recon & CI gates.",
+        "paths": [
+            "/.env", "/.env.production", "/.git/HEAD", "/.git/config", "/.aws/credentials",
+            "/kubeconfig", "/terraform.tfstate", "/backup.sql", "/backup.zip", "/dump.sql",
+            "/swagger.json", "/openapi.json", "/openapi.yaml", "/graphql", "/graphiql",
+            "/actuator/env", "/actuator/heapdump", "/actuator/metrics", "/debug/pprof/",
+            "/phpinfo.php", "/server-status", "/wp-config.php.bak", "/appsettings.json",
+            "/metrics", "/robots.txt", "/admin",
+        ],
+    },
+    "api": {
+        "name": "API, OpenAPI, GraphQL & Actuator",
+        "description": "REST docs, Swagger/OpenAPI JSON+YAML, GraphQL consoles, health & Actuator routes.",
+        "paths": [
+            "/openapi.json", "/openapi.yaml", "/openapi.yml", "/swagger.json", "/swagger.yaml",
+            "/swagger-ui.html", "/swagger-resources", "/v2/api-docs", "/v3/api-docs",
+            "/docs", "/redoc", "/api", "/api/v1", "/api/v2", "/api/v3", "/api/docs",
+            "/api/openapi.json", "/api/swagger.json", "/api/health", "/api/status", "/api/metrics",
+            "/graphql", "/api/graphql", "/v1/graphql", "/graphiql", "/playground",
+            "/actuator", "/actuator/health", "/actuator/env", "/actuator/mappings",
+            "/actuator/beans", "/actuator/metrics", "/actuator/configprops", "/actuator/loggers",
+            "/.well-known/openid-configuration", "/.well-known/jwks.json", "/healthz", "/readyz",
+        ],
+    },
+    "cloud": {
+        "name": "Cloud, Containers & DevOps",
+        "description": "AWS/K8s/Docker/Terraform credentials, CI/CD pipelines, registries & telemetry.",
+        "paths": [
+            "/.aws/credentials", "/.aws/config", "/kubeconfig", "/.kube/config",
+            "/terraform.tfstate", "/terraform.tfstate.backup", "/Dockerfile",
+            "/docker-compose.yml", "/docker-compose.yaml", "/.docker/config.json", "/.dockercfg",
+            "/.npmrc", "/.pypirc", "/.gitlab-ci.yml", "/.travis.yml", "/Jenkinsfile",
+            "/ansible.cfg", "/values.yaml", "/helm/values.yaml", "/v2/_catalog",
+            "/_cat/indices", "/v1/agent/self", "/metrics", "/grafana/", "/kibana/",
+            "/jenkins/", "/prometheus/", "/.env",
+        ],
+    },
+    "backup": {
+        "name": "Backups, VCS & App Configs",
+        "description": "Leaked .env variants, .git/.svn, SQL/ZIP archives & framework configs.",
+        "paths": [
+            "/.env", "/.env.bak", "/.env.old", "/.env.save", "/.env.local",
+            "/.env.dev", "/.env.prod", "/.env.production", "/.env.staging",
+            "/.git/HEAD", "/.git/config", "/.git/index", "/.git/logs/HEAD",
+            "/.svn/entries", "/.svn/wc.db", "/.hg/requires", "/.DS_Store",
+            "/backup.zip", "/backup.tar.gz", "/backup.sql", "/dump.sql", "/db.sql",
+            "/database.sql", "/data.sql", "/site.zip", "/www.zip", "/archive.zip",
+            "/wp-config.php.bak", "/wp-config.php~", "/config.json", "/config.yaml",
+            "/config.yml", "/appsettings.json", "/application.yml", "/application.properties",
+            "/web.config", "/package.json", "/composer.json",
+        ],
+    },
+    "full": {
+        "name": "Full Built-In Catalog",
+        "description": "Complete built-in sensitive paths combined with all curated profiles.",
+        "paths": [],  # computed dynamically as union of BUILTIN_SENSITIVE_PATHS + all profiles
+    },
+}
+
+_TECH_BONUS_PATHS = {
+    "wordpress": ["/wp-config.php.bak", "/wp-content/debug.log", "/xmlrpc.php", "/wp-json/wp/v2/users"],
+    "laravel": ["/storage/logs/laravel.log", "/.env", "/telescope"],
+    "spring": ["/actuator/env", "/actuator/heapdump", "/actuator/mappings", "/actuator/configprops", "/actuator/metrics"],
+    "django": ["/admin/", "/static/admin/", "/__debug__/"],
+    "php": ["/phpinfo.php", "/info.php", "/composer.json", "/phpmyadmin/", "/adminer.php"],
+    "node": ["/package.json", "/.npmrc", "/graphql", "/openapi.json"],
+}
+
+
+def list_wordlist_profiles() -> list:
+    """Return curated wordlist profiles with live path counts."""
+    full_union = list(dict.fromkeys(
+        list(BUILTIN_SENSITIVE_PATHS)
+        + [p for k, v in WORDLIST_PROFILES.items() if k != "full" for p in v["paths"]]
+    ))
+    out = []
+    for pid, spec in WORDLIST_PROFILES.items():
+        paths = full_union if pid == "full" else spec["paths"]
+        out.append({
+            "id": pid,
+            "name": spec["name"],
+            "description": spec["description"],
+            "count": len(paths),
+        })
+    return out
+
+
+def get_wordlist_profile(profile_name: str, detected_tech: list = None) -> list:
+    """Return deduplicated paths for a curated wordlist profile with optional tech-adaptive boosts."""
+    key = str(profile_name or "").strip().lower()
+    if key not in WORDLIST_PROFILES:
+        valid = ", ".join(WORDLIST_PROFILES.keys())
+        raise ValueError(f"Wordlist profile tidak dikenal: '{profile_name}'. Pilihan: {valid}")
+    if key == "full":
+        paths = list(dict.fromkeys(
+            list(BUILTIN_SENSITIVE_PATHS)
+            + [p for k, v in WORDLIST_PROFILES.items() if k != "full" for p in v["paths"]]
+        ))
+    else:
+        paths = list(WORDLIST_PROFILES[key]["paths"])
+
+    if detected_tech:
+        blob = " ".join(str(t).lower() for t in detected_tech)
+        seen = set(paths)
+        for tech_tok, bonus in _TECH_BONUS_PATHS.items():
+            if tech_tok in blob:
+                for bp in bonus:
+                    if bp not in seen:
+                        seen.add(bp)
+                        paths.append(bp)
+    return paths
+
 
 def load_wordlist_file(filepath: str) -> list:
     """Load wordlist lines from custom file path"""

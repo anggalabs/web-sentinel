@@ -54,21 +54,132 @@ SAMPLE_BY_TYPE = {
     "array": ["test"],
     "object": {},
 }
+_SAMPLE_BY_FORMAT = {
+    "email": "audit@example.com",
+    "uuid": "00000000-0000-0000-0000-000000000001",
+    "uri": "https://example.com",
+    "url": "https://example.com",
+    "date": "2026-01-01",
+    "date-time": "2026-01-01T00:00:00Z",
+}
 
 
-def _resolve_ref(doc: dict, schema: dict) -> dict:
-    if not isinstance(schema, dict):
-        return {}
+def _resolve_ref(doc: dict, schema: dict, depth: int = 0, seen: set = None) -> dict:
+    """Resolve chained OpenAPI 3.0/3.1 JSON Pointer $ref safely with cycle & depth guards."""
+    if not isinstance(schema, dict) or depth > 8:
+        return schema if isinstance(schema, dict) else {}
     ref = schema.get("$ref")
     if not ref or not isinstance(ref, str) or not ref.startswith("#/"):
         return schema
+    visited = set(seen or ())
+    if ref in visited:
+        return {}
+    visited.add(ref)
+
     node = doc
-    for part in ref[2:].split("/"):
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
         if isinstance(node, dict) and part in node:
             node = node[part]
         else:
             return schema
-    return node if isinstance(node, dict) else schema
+    if not isinstance(node, dict):
+        return schema
+    resolved = _resolve_ref(doc, node, depth=depth + 1, seen=visited)
+    # OpenAPI 3.1 permits sibling keywords alongside $ref
+    if len(schema) > 1:
+        merged = dict(resolved)
+        for k, v in schema.items():
+            if k != "$ref":
+                merged[k] = v
+        return merged
+    return resolved
+
+
+def _primary_schema_type(schema: dict) -> str:
+    raw = schema.get("type")
+    if isinstance(raw, list):
+        for item in raw:
+            if item and str(item).lower() != "null":
+                return str(item).lower()
+        return "string"
+    if isinstance(raw, str) and raw:
+        return raw.lower()
+    if schema.get("properties") or schema.get("allOf"):
+        return "object"
+    if schema.get("items"):
+        return "array"
+    return "string"
+
+
+def _sample_value_for_schema(doc: dict, schema: dict, depth: int = 0, seen: set = None):
+    if not isinstance(schema, dict) or depth > 4:
+        return "test"
+    s = _resolve_ref(doc, schema, depth=depth, seen=seen)
+    if "example" in s and s["example"] is not None:
+        return s["example"]
+    if isinstance(s.get("examples"), list) and s["examples"]:
+        return s["examples"][0]
+    if "default" in s and s["default"] is not None:
+        return s["default"]
+    if isinstance(s.get("enum"), list) and s["enum"]:
+        return s["enum"][0]
+
+    for comp_key in ("oneOf", "anyOf"):
+        branches = s.get(comp_key)
+        if isinstance(branches, list) and branches:
+            for br in branches:
+                rb = _resolve_ref(doc, br, depth=depth + 1, seen=seen)
+                if rb and _primary_schema_type(rb) != "null":
+                    return _sample_value_for_schema(doc, rb, depth=depth + 1, seen=seen)
+
+    stype = _primary_schema_type(s)
+    if stype == "object" or s.get("allOf"):
+        _, sample_obj = _extract_schema_properties(doc, s, depth=depth + 1, seen=seen)
+        return sample_obj
+    if stype == "array":
+        item_s = s.get("items")
+        if isinstance(item_s, dict):
+            return [_sample_value_for_schema(doc, item_s, depth=depth + 1, seen=seen)]
+        return ["test"]
+    fmt = str(s.get("format") or "").lower()
+    if stype == "string" and fmt in _SAMPLE_BY_FORMAT:
+        return _SAMPLE_BY_FORMAT[fmt]
+    return SAMPLE_BY_TYPE.get(stype, "test")
+
+
+def _extract_schema_properties(doc: dict, schema: dict, depth: int = 0, seen: set = None) -> tuple:
+    """Resolve OpenAPI 3.0/3.1 schema ($ref, allOf, oneOf, anyOf) -> (props_dict, sample_body_dict)."""
+    if not isinstance(schema, dict) or depth > 6:
+        return {}, {}
+    s = _resolve_ref(doc, schema, depth=depth, seen=seen)
+    merged_props = {}
+
+    if isinstance(s.get("allOf"), list):
+        for sub in s["allOf"]:
+            sub_props, _ = _extract_schema_properties(doc, sub, depth=depth + 1, seen=seen)
+            merged_props.update(sub_props)
+
+    for comp_key in ("oneOf", "anyOf"):
+        branches = s.get(comp_key)
+        if isinstance(branches, list) and not merged_props and not s.get("properties"):
+            best_props = {}
+            for br in branches:
+                br_props, _ = _extract_schema_properties(doc, br, depth=depth + 1, seen=seen)
+                if len(br_props) > len(best_props):
+                    best_props = br_props
+            merged_props.update(best_props)
+
+    if isinstance(s.get("properties"), dict):
+        for pname, pschema in s["properties"].items():
+            if isinstance(pschema, dict):
+                merged_props[pname] = _resolve_ref(doc, pschema, depth=depth + 1, seen=seen)
+
+    sample_body = {
+        pname: _sample_value_for_schema(doc, pschema, depth=depth + 1, seen=seen)
+        for pname, pschema in merged_props.items()
+    }
+    return merged_props, sample_body
 
 
 def _parse_spec_document(body: str):
@@ -83,7 +194,7 @@ def _parse_spec_document(body: str):
         except Exception:
             return None
     low = text[:1024].lower()
-    if ("openapi:" in low or "swagger:" in low) and "paths:" in text.lower():
+    if ("openapi:" in low or "swagger:" in low) and ("paths:" in text.lower() or "webhooks:" in text.lower()):
         try:
             doc = load_yaml_text(text)
             return doc if isinstance(doc, dict) else None
@@ -93,11 +204,14 @@ def _parse_spec_document(body: str):
 
 
 def parse_openapi_spec(spec: dict, base_url: str) -> dict:
-    """Parse an OpenAPI 3.x or Swagger 2.0 dict into endpoints, DAST vectors, templates & write ops."""
-    if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
+    """Parse an OpenAPI 3.0/3.1 or Swagger 2.0 dict into endpoints, DAST vectors, templates, webhooks & write ops."""
+    has_paths = isinstance(spec, dict) and isinstance(spec.get("paths"), dict)
+    has_webhooks = isinstance(spec, dict) and isinstance(spec.get("webhooks"), dict)
+    if not has_paths and not has_webhooks:
         return {
             "endpoints": [], "vectors": [], "unauthenticated_ops": [],
-            "resource_templates": [], "write_operations": [], "version": "", "title": "",
+            "resource_templates": [], "write_operations": [], "webhooks": [],
+            "version": "", "title": "",
         }
 
     version = str(spec.get("openapi") or spec.get("swagger") or "")
@@ -120,11 +234,14 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
     unauth_ops = []
     resource_templates = []
     write_operations = []
+    webhooks_out = []
     seen_templates = set()
 
-    for raw_path, methods_obj in list(spec["paths"].items())[:120]:
+    for raw_path, methods_obj in list((spec.get("paths") or {}).items())[:120]:
         if not isinstance(methods_obj, dict):
             continue
+        path_item = _resolve_ref(spec, methods_obj)
+        inherited_params = list(path_item.get("parameters") or [])
         path_params = _PATH_PARAM_RE.findall(raw_path)
         concrete_path = _PATH_PARAM_RE.sub("1", raw_path)
         norm_raw = raw_path if raw_path.startswith("/") else "/" + raw_path
@@ -140,7 +257,7 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                 "path_params": list(path_params),
             })
 
-        for method, op in methods_obj.items():
+        for method, op in path_item.items():
             m_upper = method.upper()
             if m_upper not in ("GET", "POST", "PUT", "PATCH", "DELETE") or not isinstance(op, dict):
                 continue
@@ -166,7 +283,8 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                     unauth_ops.append(f"{m_upper} {raw_path}")
 
             op_siblings = {}
-            for p in op.get("parameters") or []:
+            combined_params = inherited_params + list(op.get("parameters") or [])
+            for p in combined_params:
                 p = _resolve_ref(spec, p)
                 if p.get("in") == "query" and p.get("name"):
                     vectors.append({
@@ -177,10 +295,7 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                         "content_type": "form",
                     })
                 elif p.get("in") == "body" and isinstance(p.get("schema"), dict):
-                    schema = _resolve_ref(spec, p["schema"])
-                    props = schema.get("properties") or {}
-                    siblings = {k: SAMPLE_BY_TYPE.get((v or {}).get("type", "string"), "test")
-                                for k, v in props.items() if isinstance(v, dict)}
+                    props, siblings = _extract_schema_properties(spec, p["schema"])
                     op_siblings.update(siblings)
                     for prop_name in props:
                         vectors.append({
@@ -193,12 +308,14 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
 
             req_body = _resolve_ref(spec, op.get("requestBody") or {})
             content = req_body.get("content") or {}
-            json_media = content.get("application/json") or content.get("*/*")
+            json_media = (
+                content.get("application/json")
+                or content.get("application/problem+json")
+                or content.get("application/merge-patch+json")
+                or content.get("*/*")
+            )
             if isinstance(json_media, dict) and isinstance(json_media.get("schema"), dict):
-                schema = _resolve_ref(spec, json_media["schema"])
-                props = schema.get("properties") or {}
-                siblings = {k: SAMPLE_BY_TYPE.get((v or {}).get("type", "string"), "test")
-                            for k, v in props.items() if isinstance(v, dict)}
+                props, siblings = _extract_schema_properties(spec, json_media["schema"])
                 op_siblings.update(siblings)
                 for prop_name in props:
                     vectors.append({
@@ -217,6 +334,21 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                     "sample_body": op_siblings,
                 })
 
+    # OpenAPI 3.1 webhooks support
+    for wh_name, wh_obj in list((spec.get("webhooks") or {}).items())[:40]:
+        if not isinstance(wh_obj, dict):
+            continue
+        wh_item = _resolve_ref(spec, wh_obj)
+        for method, op in wh_item.items():
+            m_upper = method.upper()
+            if m_upper not in ("POST", "PUT", "PATCH", "DELETE", "GET") or not isinstance(op, dict):
+                continue
+            op_sec = op.get("security")
+            has_sec = bool(op_sec) or (op_sec is None and bool(global_security))
+            webhooks_out.append({"name": wh_name, "method": m_upper, "has_security": has_sec})
+            if not has_sec:
+                unauth_ops.append(f"WEBHOOK {m_upper} {wh_name}")
+
     return {
         "version": version,
         "title": title,
@@ -226,17 +358,28 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
         "unauthenticated_ops": unauth_ops[:25],
         "resource_templates": resource_templates[:40],
         "write_operations": write_operations[:30],
+        "webhooks": webhooks_out[:40],
     }
 
 
 def audit_graphql_endpoint(session: PersistentSession, gql_url: str) -> dict:
     """Deep-audit a GraphQL endpoint for introspection, field suggestions, and batching."""
     findings = []
-    info = {"url": gql_url, "introspection": False, "field_suggestions": False, "batching": False, "types_count": 0}
+    info = {
+        "url": gql_url,
+        "introspection": False,
+        "field_suggestions": False,
+        "batching": False,
+        "types_count": 0,
+        "queries": [],
+        "mutations": [],
+    }
     hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
 
-    # 1. Introspection check
-    intro_body = json.dumps({"query": "{__schema{queryType{name} mutationType{name} types{name}}}"})
+    # 1. Introspection check (including Query/Mutation root fields when available)
+    intro_body = json.dumps({
+        "query": "{__schema{queryType{name fields{name}} mutationType{name fields{name}} types{name fields{name}}}}"
+    })
     try:
         resp = session.request("POST", gql_url, headers=hdrs, body=intro_body, follow_redirects=False)
         if resp["status"] == 200 and '"__schema"' in resp.get("body", ""):
@@ -244,14 +387,29 @@ def audit_graphql_endpoint(session: PersistentSession, gql_url: str) -> dict:
             schema = ((data.get("data") or {}).get("__schema")) or {}
             if schema:
                 types = schema.get("types") or []
+                q_type = schema.get("queryType") or {}
+                m_type = schema.get("mutationType") or {}
+                q_fields = [f.get("name") for f in (q_type.get("fields") or []) if isinstance(f, dict) and f.get("name")]
+                m_fields = [f.get("name") for f in (m_type.get("fields") or []) if isinstance(f, dict) and f.get("name")]
+                if not q_fields and q_type.get("name"):
+                    for t in types:
+                        if isinstance(t, dict) and t.get("name") == q_type["name"]:
+                            q_fields = [f.get("name") for f in (t.get("fields") or []) if isinstance(f, dict) and f.get("name")]
+                if not m_fields and m_type.get("name"):
+                    for t in types:
+                        if isinstance(t, dict) and t.get("name") == m_type["name"]:
+                            m_fields = [f.get("name") for f in (t.get("fields") or []) if isinstance(f, dict) and f.get("name")]
                 info["introspection"] = True
                 info["types_count"] = len(types)
+                info["queries"] = q_fields[:40]
+                info["mutations"] = m_fields[:40]
+                mut_note = f", {len(m_fields)} mutation(s)" if m_fields else ""
                 findings.append({
                     "name": "GraphQL Introspection Enabled (POST)",
                     "severity": "MEDIUM",
                     "url": gql_url,
                     "confidence": "confirmed",
-                    "evidence": f"GraphQL introspection exposed {len(types)} schema types.",
+                    "evidence": f"GraphQL introspection exposed {len(types)} schema types{mut_note}.",
                     "poc_curl": build_curl_reproducer("POST", gql_url, headers=hdrs, body=intro_body),
                 })
     except ScanCancelled:
@@ -316,6 +474,7 @@ def run_api_discovery(
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
     cancel_event=None,
+    use_async: bool = False,
 ) -> dict:
     """Discover OpenAPI/Swagger specs & GraphQL endpoints, audit security coverage & extract DAST vectors."""
     base_url = normalize_url(base_url)
@@ -338,65 +497,100 @@ def run_api_discovery(
     all_vectors = []
     all_templates = []
     all_write_ops = []
+    all_webhooks = []
     findings = []
 
+    def _consume_spec_response(spec_url: str, resp: dict):
+        if not resp or resp.get("status") != 200:
+            return
+        doc = _parse_spec_document(resp.get("body", ""))
+        if not doc or not (doc.get("openapi") or doc.get("swagger")) or not (
+            isinstance(doc.get("paths"), dict) or isinstance(doc.get("webhooks"), dict)
+        ):
+            return
+        parsed_spec = parse_openapi_spec(doc, origin)
+        specs_found.append({
+            "url": spec_url,
+            "title": parsed_spec["title"],
+            "version": parsed_spec["version"],
+            "endpoints_count": len(parsed_spec["endpoints"]),
+            "vectors_count": len(parsed_spec["vectors"]),
+            "webhooks_count": len(parsed_spec.get("webhooks") or []),
+            "unauthenticated_ops_count": len(parsed_spec["unauthenticated_ops"]),
+        })
+        all_endpoints.extend(parsed_spec["endpoints"])
+        all_vectors.extend(parsed_spec["vectors"])
+        all_templates.extend(parsed_spec["resource_templates"])
+        all_write_ops.extend(parsed_spec["write_operations"])
+        all_webhooks.extend(parsed_spec.get("webhooks") or [])
+        findings.append({
+            "name": f"Exposed OpenAPI/Swagger Schema ({parsed_spec['title']})",
+            "severity": "MEDIUM",
+            "url": spec_url,
+            "confidence": "confirmed",
+            "evidence": (
+                f"Spec {parsed_spec['version']} exposes {len(parsed_spec['endpoints'])} operations "
+                f"and {len(parsed_spec['vectors'])} input fields."
+            ),
+            "poc_curl": build_curl_reproducer("GET", spec_url),
+        })
+        if parsed_spec["unauthenticated_ops"]:
+            sample_ops = ", ".join(parsed_spec["unauthenticated_ops"][:5])
+            findings.append({
+                "name": "OpenAPI Write Operations Missing Security Scheme",
+                "severity": "LOW",
+                "url": spec_url,
+                "confidence": "likely",
+                "evidence": f"{len(parsed_spec['unauthenticated_ops'])} write/webhook operation(s) omit security requirements: {sample_ops}",
+            })
+        print_warning(
+            f"Discovered OpenAPI/Swagger spec @ {spec_url} "
+            f"({len(parsed_spec['endpoints'])} endpoints, {len(parsed_spec['vectors'])} DAST vectors)"
+        )
+
+    spec_mode = "threaded-h1"
     with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=True,
                          cancel_event=cancel_event) as sess:
-        for spec_url in probe_urls:
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            try:
-                resp = sess.request(
-                    "GET", spec_url,
-                    headers={"Accept": "application/json, application/yaml, text/yaml, */*"},
-                    follow_redirects=True,
-                )
-                if resp["status"] != 200:
+        can_async = (
+            bool(use_async)
+            and not sess.proxy_url
+            and not sess.http2_requested
+            and sess.reauth_callback is None
+        )
+        accept_hdr = {"Accept": "application/json, application/yaml, text/yaml, */*"}
+        if can_async and probe_urls and not (cancel_event is not None and cancel_event.is_set()):
+            from core.async_http import run_async_batch
+
+            spec_mode = "async-h1"
+            specs = [
+                {"method": "GET", "url": u, "headers": accept_hdr, "follow_redirects": True}
+                for u in probe_urls
+            ]
+            resps = run_async_batch(
+                specs,
+                concurrency=min(16, len(specs)),
+                timeout=sess.timeout,
+                delay=sess.delay,
+                default_headers=sess.default_headers,
+                user_agent=sess.user_agent,
+                telemetry=sess.telemetry,
+                cancel_event=cancel_event,
+            )
+            for spec_url, resp in zip(probe_urls, resps):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                _consume_spec_response(spec_url, resp)
+        else:
+            for spec_url in probe_urls:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                try:
+                    resp = sess.request("GET", spec_url, headers=accept_hdr, follow_redirects=True)
+                    _consume_spec_response(spec_url, resp)
+                except ScanCancelled:
+                    break
+                except Exception:
                     continue
-                doc = _parse_spec_document(resp.get("body", ""))
-                if not doc or not (doc.get("openapi") or doc.get("swagger")) or not isinstance(doc.get("paths"), dict):
-                    continue
-                parsed_spec = parse_openapi_spec(doc, origin)
-                specs_found.append({
-                    "url": spec_url,
-                    "title": parsed_spec["title"],
-                    "version": parsed_spec["version"],
-                    "endpoints_count": len(parsed_spec["endpoints"]),
-                    "vectors_count": len(parsed_spec["vectors"]),
-                    "unauthenticated_ops_count": len(parsed_spec["unauthenticated_ops"]),
-                })
-                all_endpoints.extend(parsed_spec["endpoints"])
-                all_vectors.extend(parsed_spec["vectors"])
-                all_templates.extend(parsed_spec["resource_templates"])
-                all_write_ops.extend(parsed_spec["write_operations"])
-                findings.append({
-                    "name": f"Exposed OpenAPI/Swagger Schema ({parsed_spec['title']})",
-                    "severity": "MEDIUM",
-                    "url": spec_url,
-                    "confidence": "confirmed",
-                    "evidence": (
-                        f"Spec {parsed_spec['version']} exposes {len(parsed_spec['endpoints'])} operations "
-                        f"and {len(parsed_spec['vectors'])} input fields."
-                    ),
-                    "poc_curl": build_curl_reproducer("GET", spec_url),
-                })
-                if parsed_spec["unauthenticated_ops"]:
-                    sample_ops = ", ".join(parsed_spec["unauthenticated_ops"][:5])
-                    findings.append({
-                        "name": "OpenAPI Write Operations Missing Security Scheme",
-                        "severity": "LOW",
-                        "url": spec_url,
-                        "confidence": "likely",
-                        "evidence": f"{len(parsed_spec['unauthenticated_ops'])} write operation(s) omit security requirements: {sample_ops}",
-                    })
-                print_warning(
-                    f"Discovered OpenAPI/Swagger spec @ {spec_url} "
-                    f"({len(parsed_spec['endpoints'])} endpoints, {len(parsed_spec['vectors'])} DAST vectors)"
-                )
-            except ScanCancelled:
-                break
-            except Exception:
-                continue
 
         # GraphQL deep audit
         for gql_url in gql_urls[:5]:
@@ -421,8 +615,10 @@ def run_api_discovery(
         print_info("No public OpenAPI/Swagger specification or GraphQL endpoint discovered.")
 
     return {
+        "mode": spec_mode,
         "specs_found": specs_found,
         "graphql_endpoints": graphql_found,
+        "webhooks": all_webhooks[:40],
         "endpoints": all_endpoints[:150],
         "api_vectors": all_vectors[:100],
         "resource_templates": all_templates[:40],

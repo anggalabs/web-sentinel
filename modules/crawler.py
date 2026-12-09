@@ -30,6 +30,10 @@ JS_ROUTE_LITERAL_REGEX = re.compile(
     r"""(["'`])(/(?:[a-zA-Z0-9_\-]+(?:/[a-zA-Z0-9_\-${}.?=&#%]+){0,6}))\1"""
 )
 FULL_URL_REGEX = re.compile(r"""https?://[a-zA-Z0-9.\-]+(?::\d+)?/[a-zA-Z0-9_\-./?=&%#]*""")
+WS_URL_REGEX = re.compile(r"""wss?://[a-zA-Z0-9.\-]+(?::\d+)?(?:/[a-zA-Z0-9_\-./?=&%#]*)?""", re.I)
+WS_CTOR_REGEX = re.compile(r"""new\s+WebSocket\s*\(\s*["'`](/[^"'`\s]{1,160})["'`]""")
+GRPC_METHOD_REGEX = re.compile(r"""["'`](/[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+\.[A-Z][A-Za-z0-9_]+/[A-Z][A-Za-z0-9_]+)["'`]""")
+GRPC_HINT_REGEX = re.compile(r"""application/grpc-web|grpc-web-text|GrpcWebClientBase""", re.I)
 NEXT_DATA_REGEX = re.compile(r"""<script[^>]+id=["']__NEXT_DATA__["'][^>]*>(.*?)</script>""", re.I | re.S)
 TEMPLATE_VAR_REGEX = re.compile(r"\$\{[^}]+\}")
 _MIME_PREFIXES = ("/json", "/xml", "/html", "/plain", "/javascript", "/octet-stream", "/x-www-form-urlencoded", "/pdf")
@@ -236,14 +240,67 @@ def _extract_next_data(html_body: str, page_url: str, target_domain: str) -> tup
     return list(dict.fromkeys(routes)), secrets
 
 
+def extract_realtime_endpoints(text: str, page_url: str, target_domain: str = "") -> tuple:
+    """Passively extract WebSocket (ws:// / wss://) and gRPC-Web endpoints from HTML/JS text."""
+    ws_endpoints = []
+    grpc_endpoints = []
+    if not text:
+        return ws_endpoints, grpc_endpoints
+
+    parsed = urlparse(page_url)
+    default_ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+    seen_ws = set()
+    for m in WS_URL_REGEX.finditer(text):
+        u = m.group(0).rstrip(".,;)\"'")
+        host = urlparse(u).hostname or ""
+        if target_domain and host and not is_same_domain(f"https://{host}/", target_domain):
+            continue
+        if u not in seen_ws:
+            seen_ws.add(u)
+            ws_endpoints.append(u)
+
+    for m in WS_CTOR_REGEX.finditer(text):
+        rel = m.group(1)
+        if parsed.netloc:
+            u = f"{default_ws_scheme}://{parsed.netloc}{rel}"
+            if u not in seen_ws:
+                seen_ws.add(u)
+                ws_endpoints.append(u)
+
+    seen_grpc = set()
+    for m in GRPC_METHOD_REGEX.finditer(text):
+        path = m.group(1)
+        full = urljoin(page_url, path)
+        if full not in seen_grpc:
+            seen_grpc.add(full)
+            grpc_endpoints.append(full)
+    if not grpc_endpoints and GRPC_HINT_REGEX.search(text):
+        # Record gRPC-Web client hint tied to this script/page
+        marker = f"{page_url} (grpc-web client detected)"
+        grpc_endpoints.append(marker)
+
+    return ws_endpoints[:40], grpc_endpoints[:40]
+
+
 def _analyze_script_and_map(js_url: str, dom: str, js_resp: dict = None, map_resp: dict = None, map_url: str = "") -> dict:
     """Parse already-fetched JS bundle and optional .js.map responses into extracted intel."""
-    out = {"endpoints": [], "hosts": [], "secrets": [], "packages": {}, "sourcemap": None}
+    out = {
+        "endpoints": [],
+        "hosts": [],
+        "secrets": [],
+        "packages": {},
+        "sourcemap": None,
+        "websockets": [],
+        "grpc_endpoints": [],
+    }
     if js_resp and js_resp.get("status") == 200:
         body = js_resp.get("body", "")
         eps, hosts = extract_js_routes(body, js_url, dom)
         out["endpoints"].extend(eps)
         out["hosts"].extend(hosts)
+        ws_list, grpc_list = extract_realtime_endpoints(body, js_url, dom)
+        out["websockets"].extend(ws_list)
+        out["grpc_endpoints"].extend(grpc_list)
         out["secrets"] = scan_secrets(body, source=js_url)
         for pkg, ver in JS_LIB_VERSION_REGEX.findall(body):
             out["packages"][pkg.lower()] = ver
@@ -278,6 +335,13 @@ def _analyze_script_and_map(js_url: str, dom: str, js_resp: dict = None, map_res
                     for h in map_hosts:
                         if h not in out["hosts"]:
                             out["hosts"].append(h)
+                    m_ws, m_grpc = extract_realtime_endpoints(src_code, js_url, dom)
+                    for w in m_ws:
+                        if w not in out["websockets"]:
+                            out["websockets"].append(w)
+                    for g in m_grpc:
+                        if g not in out["grpc_endpoints"]:
+                            out["grpc_endpoints"].append(g)
             except Exception:
                 pass
     return out
@@ -315,6 +379,8 @@ def _inspect_external_scripts(
     exposed_secrets: list = None,
     detected_packages: dict = None,
     discovered_hosts: set = None,
+    discovered_websockets: set = None,
+    discovered_grpc: set = None,
     max_scripts: int = 40,
     threads: int = 8,
     cancel_event=None,
@@ -337,6 +403,12 @@ def _inspect_external_scripts(
         if discovered_hosts is not None:
             for h in res.get("hosts", []):
                 discovered_hosts.add(h)
+        if discovered_websockets is not None:
+            for w in res.get("websockets", []):
+                discovered_websockets.add(w)
+        if discovered_grpc is not None:
+            for g in res.get("grpc_endpoints", []):
+                discovered_grpc.add(g)
         if detected_packages is not None:
             detected_packages.update(res["packages"])
         if exposed_secrets is not None:
@@ -454,6 +526,8 @@ def run_web_crawler(
     seen_csrf_actions = set()
     discovered_scripts = set()
     discovered_hosts = set()
+    discovered_websockets = set()
+    discovered_grpc = set()
     exposed_secrets = []
     seen_secret_keys = set()
     detected_packages = {}
@@ -550,6 +624,12 @@ def run_web_crawler(
                     _extract_query_params(full_api_route, discovered_params)
                 for h in js_hosts:
                     discovered_hosts.add(h)
+
+                ws_list, grpc_list = extract_realtime_endpoints(body, final_url, target_domain)
+                for w in ws_list:
+                    discovered_websockets.add(w)
+                for g in grpc_list:
+                    discovered_grpc.add(g)
 
                 for sc in extractor.scripts:
                     discovered_scripts.add(sc)
@@ -649,6 +729,8 @@ def run_web_crawler(
             exposed_secrets=exposed_secrets,
             detected_packages=detected_packages,
             discovered_hosts=discovered_hosts,
+            discovered_websockets=discovered_websockets,
+            discovered_grpc=discovered_grpc,
             max_scripts=max_scripts,
             threads=threads,
             cancel_event=cancel_event,
@@ -701,6 +783,17 @@ def run_web_crawler(
     if discovered_params:
         print_info(f"Parameters identified for DAST testing: {Colors.CYAN}{', '.join(sorted(discovered_params))}{Colors.RESET}")
 
+    insecure_ws = (
+        sorted(w for w in discovered_websockets if w.lower().startswith("ws://"))
+        if urlparse(target_url).scheme == "https"
+        else []
+    )
+    if discovered_websockets or discovered_grpc:
+        print_info(
+            f"Realtime/RPC endpoints discovered: {len(discovered_websockets)} WebSocket(s), "
+            f"{len(discovered_grpc)} gRPC-Web service(s)."
+        )
+
     return {
         "pages_visited": len(visited),
         "robots_sitemap_seeds": len(robots_seeds),
@@ -713,6 +806,9 @@ def run_web_crawler(
         "csrf_issues": csrf_issues,
         "scripts": sorted(discovered_scripts),
         "discovered_hosts": sorted(discovered_hosts),
+        "websocket_endpoints": sorted(discovered_websockets),
+        "insecure_websockets": insecure_ws,
+        "grpc_endpoints": sorted(discovered_grpc),
         "detected_packages": detected_packages,
         "exposed_sourcemaps": exposed_sourcemaps,
         "exposed_secrets": exposed_secrets,

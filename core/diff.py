@@ -156,16 +156,23 @@ def render_diff_markdown(
     current_meta: dict,
     previous_meta: dict,
     risk: dict = None,
+    org_name: str = "",
+    report_title: str = "",
 ) -> str:
     """Render a PR-ready / Retest Markdown diff report."""
     s = delta.get("summary") or {}
     target = current_meta.get("target") or previous_meta.get("target") or "unknown"
+    heading = report_title or f"Web-Sentinel Executive Diff Report — `{target}`"
     lines = [
-        f"# Web-Sentinel Executive Diff Report — `{target}`",
+        f"# {heading}",
         "",
+    ]
+    if org_name:
+        lines.append(f"- **Organization / Client:** {org_name}")
+    lines.extend([
         f"- **Baseline Scan:** `{previous_meta.get('scan_time', '-')}` (`{previous_meta.get('name', '-')}`)",
         f"- **Current Scan:** `{current_meta.get('scan_time', '-')}` (`{current_meta.get('name', '-')}`)",
-    ]
+    ])
     if risk:
         d_val = risk.get("risk_delta", 0)
         sign = "+" if d_val > 0 else ""
@@ -229,10 +236,14 @@ def render_diff_html(
     current_meta: dict,
     previous_meta: dict,
     risk: dict = None,
+    org_name: str = "",
+    report_title: str = "",
 ) -> str:
     """Render a self-contained, printable Executive HTML Diff / Retest Report."""
     s = delta.get("summary") or {}
     target = current_meta.get("target") or previous_meta.get("target") or "unknown"
+    heading = report_title or "Web-Sentinel Executive Diff & Retest Report"
+    org_html = f" &nbsp;|&nbsp; Organization: <strong>{_esc(org_name)}</strong>" if org_name else ""
     risk_card = ""
     if risk:
         d_val = int(risk.get("risk_delta", 0))
@@ -295,7 +306,7 @@ def render_diff_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Web-Sentinel Diff Report - {_esc(target)}</title>
+<title>{_esc(heading)} - {_esc(target)}</title>
 <style>
   :root {{ --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --border:#334155; }}
   * {{ box-sizing:border-box; }}
@@ -332,9 +343,9 @@ def render_diff_html(
 <body>
 <div class="container">
   <header>
-    <h1>Web-Sentinel Executive Diff &amp; Retest Report</h1>
+    <h1>{_esc(heading)}</h1>
     <div class="meta">
-      Target: <strong>{_esc(target)}</strong> &nbsp;|&nbsp;
+      Target: <strong>{_esc(target)}</strong>{org_html} &nbsp;|&nbsp;
       Baseline: {_esc(previous_meta.get('scan_time', '-'))} ({_esc(previous_meta.get('name', '-'))}) &nbsp;|&nbsp;
       Current: {_esc(current_meta.get('scan_time', '-'))} ({_esc(current_meta.get('name', '-'))}) &nbsp;|&nbsp;
       v{_esc(VERSION)}
@@ -424,6 +435,8 @@ def save_diff_reports(
     formats: tuple = ("html", "md", "sarif"),
     risk: dict = None,
     prefix: str = None,
+    org_name: str = "",
+    report_title: str = "",
 ) -> list:
     """Write diff reports (HTML, Markdown, Delta SARIF, JSON) to `output_dir` and return file paths."""
     os.makedirs(output_dir, exist_ok=True)
@@ -438,12 +451,12 @@ def save_diff_reports(
         if f_low == "html":
             path = os.path.join(output_dir, f"{base}.html")
             with open(path, "w", encoding="utf-8") as fh:
-                fh.write(render_diff_html(delta, current_meta, previous_meta, risk=risk))
+                fh.write(render_diff_html(delta, current_meta, previous_meta, risk=risk, org_name=org_name, report_title=report_title))
             saved.append(path)
         elif f_low in ("md", "markdown"):
             path = os.path.join(output_dir, f"{base}.md")
             with open(path, "w", encoding="utf-8") as fh:
-                fh.write(render_diff_markdown(delta, current_meta, previous_meta, risk=risk))
+                fh.write(render_diff_markdown(delta, current_meta, previous_meta, risk=risk, org_name=org_name, report_title=report_title))
             saved.append(path)
         elif f_low == "sarif":
             path = os.path.join(output_dir, f"{base}.sarif")

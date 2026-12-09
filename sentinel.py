@@ -16,11 +16,12 @@ from dataclasses import dataclass, field
 # Add current folder to sys.path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from core.config import DEFAULT_TIMEOUT, DEFAULT_THREADS, DEFAULT_DELAY, VERSION
+from core.config import DEFAULT_TIMEOUT, DEFAULT_THREADS, DEFAULT_DELAY, VERSION, list_wordlist_profiles, WORDLIST_PROFILES
 from core.capabilities import detect_capabilities, format_capabilities_summary
 from core.concurrency import ScanCancelled, check_cancelled
 from core.http_client import PersistentSession, HttpTelemetry, normalize_url, parse_cli_headers
-from core.scope import clean_target, in_scope as _scope_in
+from core.scope import clean_target, in_scope as _scope_in, ScopePolicy, load_scope_file
+from core.issues import IssueExporter, VALID_PROVIDERS as ISSUE_PROVIDERS
 from core.config_profile import (
     load_config_profile,
     load_ignore_rules,
@@ -34,7 +35,7 @@ from core.oast import OastClient
 from core.profiler import ScanProfiler
 from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint
 from core.plugin_loader import discover_plugins, execute_plugin
-from core.reporter import Reporter
+from core.reporter import Reporter, save_workspace_reports
 from core.diff import (
     diff_findings,
     diff_fail_on_triggered,
@@ -42,7 +43,7 @@ from core.diff import (
     save_diff_reports,
     summarize_diff_risk,
 )
-from core.storage import SentinelStore
+from core.storage import SentinelStore, DEFAULT_WORKSPACE, normalize_workspace
 from core.notify import Notifier
 from core.monitor import evaluate_and_alert_diff, watch_loop
 from core.ui import (
@@ -105,6 +106,7 @@ class ScanContext:
     reporter: Reporter
     proxy: str = None
     wordlist: str = None
+    wordlist_profile: str = None
     default_headers: dict = field(default_factory=dict)
     threads: int = DEFAULT_THREADS
     timeout: float = DEFAULT_TIMEOUT
@@ -112,11 +114,15 @@ class ScanContext:
     output_dir: str = "reports"
     report_format: str = "all"
     exclude: list = field(default_factory=list)
+    scope_policy: ScopePolicy = field(default_factory=ScopePolicy)
     enable_blind: bool = True
     max_sub_scan: int = 5
     max_pages: int = 30
     max_scripts: int = 40
     profile: str = "appsec"
+    workspace: str = DEFAULT_WORKSPACE
+    org_name: str = ""
+    report_title: str = ""
     templates_dir: str = None
     template_packs: list = field(default_factory=list)
     template_tags: list = field(default_factory=list)
@@ -163,7 +169,14 @@ class ScanContext:
         )
 
     def in_scope(self, url: str) -> bool:
+        if self.scope_policy is not None and self.scope_policy.active:
+            return self.scope_policy.allows_url(url, extra_exclude=self.exclude)
         return _scope_in(url, self.exclude)
+
+    def host_in_scope(self, host: str) -> bool:
+        if self.scope_policy is not None and self.scope_policy.active:
+            return self.scope_policy.allows_host(host)
+        return True
 
 
 def _split_csv(value) -> list:
@@ -241,7 +254,7 @@ def ingest_subdomains(ctx: ScanContext, source, label: str = None, must_be_file:
         if not raw or raw.startswith("#"):
             continue
         host = (urlparse(raw).hostname if "://" in raw else raw.split("/", 1)[0].split(":", 1)[0]).strip().lower()
-        if host and (host == ctx.domain or host.endswith("." + ctx.domain)) and host not in seen:
+        if host and (host == ctx.domain or host.endswith("." + ctx.domain)) and ctx.host_in_scope(host) and host not in seen:
             seen.add(host)
             ctx.discovered_subdomains.append(host)
             added += 1
@@ -319,24 +332,47 @@ def build_context(
     if profile == "bugbounty" and raw_max_pages == 30:
         raw_max_pages = 60
 
+    workspace = normalize_workspace(getattr(args, "workspace", DEFAULT_WORKSPACE))
+    scope_src = getattr(args, "scope_file", None)
+    scope_policy = load_scope_file(scope_src) if scope_src else ScopePolicy()
+    org_name = str(getattr(args, "org_name", "") or "").strip()
+    report_title = str(getattr(args, "report_title", "") or "").strip()
+    merged_excludes = list(getattr(args, "exclude", []) or [])
+    for pe in scope_policy.path_excludes():
+        if pe not in merged_excludes:
+            merged_excludes.append(pe)
+
     ctx = ScanContext(
         domain=domain,
         url=url,
-        reporter=Reporter(target=domain, ignore_rules=ignore_rules, triage_map=triage_map, profile=profile),
+        reporter=Reporter(
+            target=domain,
+            ignore_rules=ignore_rules,
+            triage_map=triage_map,
+            profile=profile,
+            workspace=workspace,
+            org_name=org_name,
+            report_title=report_title,
+        ),
         proxy=args.proxy,
         wordlist=args.wordlist,
+        wordlist_profile=getattr(args, "wordlist_profile", None),
         default_headers=cli_headers,
         threads=args.threads,
         timeout=args.timeout,
         delay=args.delay,
         output_dir=args.output,
         report_format=args.format,
-        exclude=list(getattr(args, "exclude", []) or []),
+        exclude=merged_excludes,
+        scope_policy=scope_policy,
         enable_blind=not getattr(args, "no_blind", False),
         max_sub_scan=raw_max_sub,
         max_pages=raw_max_pages,
         max_scripts=getattr(args, "max_scripts", 40),
         profile=profile,
+        workspace=workspace,
+        org_name=org_name,
+        report_title=report_title,
         templates_dir=getattr(args, "templates_dir", None),
         template_packs=resolve_template_packs(_split_csv(getattr(args, "template_pack", None))),
         template_tags=_split_csv(getattr(args, "tags", None)),
@@ -386,13 +422,13 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
         ctx.reporter.add_result("Subdomain Enumeration", res)
         existing = set(ctx.discovered_subdomains)
         for h in res.get("active_hosts", []):
-            if h not in existing:
+            if ctx.host_in_scope(h) and h not in existing:
                 ctx.discovered_subdomains.append(h)
                 existing.add(h)
         if res.get("historical_urls"):
             seen_h = set(ctx.historical_urls)
             for hu in res["historical_urls"]:
-                if hu not in seen_h:
+                if ctx.in_scope(hu) and hu not in seen_h:
                     seen_h.add(hu)
                     ctx.historical_urls.append(hu)
         if ctx.discovered_subdomains:
@@ -452,6 +488,7 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
                 session=sess,
                 timeout=ctx.timeout,
                 cancel_event=ctx.cancel_event,
+                use_async=ctx.async_http,
             )
         seen_p = set(ctx.discovered_params)
         for p in c_res.get("parameters", []):
@@ -511,6 +548,7 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
             res = run_directory_fuzzer(
                 ctx.url,
                 custom_wordlist_path=ctx.wordlist,
+                wordlist_profile=ctx.wordlist_profile,
                 threads=ctx.threads,
                 detected_tech=ctx.detected_tech,
                 session=sess,
@@ -751,10 +789,11 @@ def _apply_config_profile(args):
         return args
     profile = load_config_profile(args.config)
     defaults = {
-        "target": None, "target_list": None, "modules": None, "wordlist": None,
+        "target": None, "target_list": None, "modules": None, "wordlist": None, "wordlist_profile": None,
+        "scope_file": None, "org_name": "", "report_title": "", "export_issues": None, "issues_min_severity": "high",
         "proxy": None, "cookie": None, "threads": DEFAULT_THREADS, "timeout": DEFAULT_TIMEOUT,
         "delay": DEFAULT_DELAY, "output": "reports", "format": "all", "fail_on": "none",
-        "max_sub_scan": 5, "max_pages": 30, "max_scripts": 40, "profile": "appsec",
+        "max_sub_scan": 5, "max_pages": 30, "max_scripts": 40, "profile": "appsec", "workspace": DEFAULT_WORKSPACE,
         "templates_dir": None, "tags": None, "severity": None,
         "ignore": None, "diff": None, "summary_md": None, "db": None, "auth_profile": None, "auth_profile_secondary": None,
         "plugins_dir": None, "import_subdomains": None, "import_urls": None,
@@ -763,7 +802,7 @@ def _apply_config_profile(args):
     for key, default_val in defaults.items():
         if key in profile and getattr(args, key, default_val) == default_val:
             setattr(args, key, profile[key])
-    for flag in ("all", "no_blind", "http2", "async_http", "profile_scan", "spa", "bounty", "authz_write_probes", "fail_on_new", "github_summary"):
+    for flag in ("all", "no_blind", "http2", "async_http", "profile_scan", "spa", "bounty", "authz_write_probes", "fail_on_new", "github_summary", "issues_dry_run"):
         if profile.get(flag) and not getattr(args, flag, False):
             setattr(args, flag, True)
     if profile.get("headers"):
@@ -949,13 +988,14 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
                     url=ctx.url,
                     status="done",
                     modules=ran_mods,
-                    options={"threads": ctx.threads, "timeout": ctx.timeout, "delay": ctx.delay, "format": ctx.report_format},
+                    options={"threads": ctx.threads, "timeout": ctx.timeout, "delay": ctx.delay, "format": ctx.report_format, "workspace": ctx.workspace},
                     counts=counts,
                     findings=findings,
                     telemetry=tel,
                     saved_files=[os.path.basename(p) for p in saved],
                     started_at=started,
                     finished_at=time.time(),
+                    workspace=ctx.workspace,
                 )
 
             links = [os.path.abspath(p) for p in saved]
@@ -966,6 +1006,25 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
                 )
             elif notifier.enabled():
                 notifier.send_scan_summary(ctx.domain, counts, findings, report_links=links)
+
+            issue_provider = getattr(args, "export_issues", None)
+            if issue_provider:
+                try:
+                    exporter = IssueExporter(provider=issue_provider, proxy=ctx.proxy, timeout=max(ctx.timeout, 12.0))
+                    exp_res = exporter.export(
+                        ctx.domain,
+                        findings,
+                        min_severity=getattr(args, "issues_min_severity", "high"),
+                        dry_run=bool(getattr(args, "issues_dry_run", False)),
+                        org_name=ctx.org_name,
+                    )
+                    mode_tag = "dry-run" if exp_res["dry_run"] else "live"
+                    print_info(
+                        f"Issue Tracker ({issue_provider}, {mode_tag}): eligible={exp_res['eligible']}, "
+                        f"created={exp_res['created_count']}, skipped_dup={exp_res['skipped_duplicates']}"
+                    )
+                except Exception as exc:
+                    print_warning(f"Issue tracker export gagal ({issue_provider}): {exc}")
 
             diff_delta = None
             diff_risk = None
@@ -988,6 +1047,8 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
                     output_dir=ctx.output_dir,
                     formats=("html", "md", "sarif"),
                     risk=diff_risk,
+                    org_name=ctx.org_name,
+                    report_title=ctx.report_title,
                 )
                 ds = diff_delta["summary"]
                 sign = "+" if diff_risk["risk_delta"] > 0 else ""
@@ -1044,6 +1105,15 @@ def main():
     parser.add_argument("--all", action="store_true", help="Jalankan seluruh modul 1-12 secara otomatis")
     parser.add_argument("-m", "--modules", help="Pilih modul spesifik (contoh: 1,3,4,7,10,11,12)")
     parser.add_argument("-w", "--wordlist", help="Path ke custom wordlist untuk directory fuzzing")
+    parser.add_argument("--wordlist-profile", choices=sorted(WORDLIST_PROFILES.keys()), help="Profil wordlist bawaan kurasi untuk Modul 5 (quick/api/cloud/backup/full)")
+    parser.add_argument("--list-wordlists", action="store_true", help="Tampilkan daftar profil wordlist bawaan beserta jumlah path lalu keluar")
+    parser.add_argument("--scope-file", help="File kebijakan scope terstruktur JSON atau HackerOne-style (in_scope / !out_of_scope)")
+    parser.add_argument("--org-name", default="", help="Nama organisasi/klien untuk branding Executive HTML/MD/Diff/Workspace reports")
+    parser.add_argument("--report-title", default="", help="Judul kustom untuk deliverable Executive HTML/MD/Diff/Workspace reports")
+    parser.add_argument("--export-issues", choices=list(ISSUE_PROVIDERS), help="Ekspor temuan ke issue tracker (github/gitlab/jira) ter-deduplikasi via fingerprint")
+    parser.add_argument("--issues-min-severity", choices=["critical", "high", "medium", "low"], default="high", help="Ambang minimum severity untuk --export-issues (default: high)")
+    parser.add_argument("--issues-dry-run", action="store_true", help="Pratinjau tiket --export-issues tanpa membuat issue di tracker")
+    parser.add_argument("--issues-from-report", metavar="REPORT_JSON", help="Ekspor tiket dari file report JSON Web-Sentinel secara offline lalu keluar")
     parser.add_argument("--templates-dir", help="Direktori tambahan berisi template JSON/YAML kustom")
     parser.add_argument("--update-templates", metavar="URL", help="Unduh & validasi paket template JSON/YAML dari URL ke ~/.websentinel/templates")
     parser.add_argument("--plugins-dir", help="Direktori berisi plugin AuditPlugin (.py) kustom")
@@ -1081,6 +1151,9 @@ def main():
     parser.add_argument("--delay", type=float, default=DEFAULT_DELAY, help="Jeda antar request HTTP dalam detik")
     parser.add_argument("-o", "--output", default="reports", help="Direktori output laporan (default: reports)")
     parser.add_argument("--db", help="Path database SQLite riwayat, triage & checkpoint (default: <output>/websentinel.db)")
+    parser.add_argument("--workspace", default=DEFAULT_WORKSPACE, help="Nama workspace / project multi-target di SQLite (default: default)")
+    parser.add_argument("--list-workspaces", action="store_true", help="Tampilkan daftar workspace multi-target beserta ringkasan risiko lalu keluar")
+    parser.add_argument("--workspace-report", metavar="WORKSPACE", help="Ekspor laporan eksekutif konsolidasi (HTML/MD/JSON) untuk satu workspace lalu keluar")
     parser.add_argument("--format", choices=["all", "full", "md", "json", "html", "sarif", "junit", "csv"], default="all", help="Format export laporan")
     parser.add_argument("--fail-on", choices=["none", "critical", "high", "medium", "low"], default="none", help="Exit code != 0 bila ada temuan >= severity ini")
     parser.add_argument("--notify", action="append", default=[], choices=["telegram", "discord", "slack", "webhook", "all"], help="Kirim notifikasi hasil/diff ke channel")
@@ -1157,6 +1230,83 @@ def main():
             print_danger(f"Update template gagal: {exc}")
             sys.exit(1)
 
+    if args.list_wordlists:
+        wprofs = list_wordlist_profiles()
+        print_info(f"Curated Wordlist Profiles ({len(wprofs)} profiles):")
+        print_table(
+            ["Profile", "Paths", "Name", "Description"],
+            [[w["id"], str(w["count"]), w["name"], w["description"]] for w in wprofs],
+        )
+        return
+
+    if args.issues_from_report:
+        if not args.export_issues:
+            print_danger("--issues-from-report memerlukan --export-issues {github,gitlab,jira}.")
+            sys.exit(1)
+        try:
+            meta, r_findings = load_report_findings(args.issues_from_report)
+            exporter = IssueExporter(provider=args.export_issues, proxy=args.proxy, timeout=max(args.timeout, 12.0))
+            exp_res = exporter.export(
+                meta["target"],
+                r_findings,
+                min_severity=args.issues_min_severity,
+                dry_run=bool(args.issues_dry_run),
+                org_name=args.org_name,
+            )
+            mode_tag = "dry-run" if exp_res["dry_run"] else "live"
+            print_success(
+                f"Issue export ({args.export_issues}, {mode_tag}) selesai untuk {meta['target']}: "
+                f"eligible={exp_res['eligible']}, created={exp_res['created_count']}, "
+                f"skipped_dup={exp_res['skipped_duplicates']}, preview={len(exp_res['preview'])}"
+            )
+            return
+        except Exception as exc:
+            print_danger(f"Gagal mengekspor issues dari report: {exc}")
+            sys.exit(1)
+
+    if args.list_workspaces:
+        db_path_ws = args.db or os.path.join(args.output, "websentinel.db")
+        ws_store = SentinelStore(db_path_ws)
+        ws_list = ws_store.list_workspaces()
+        print_info(f"Workspaces ({len(ws_list)}) in {db_path_ws}:")
+        rows = [
+            [
+                w["name"],
+                str(w["target_count"]),
+                str(w["scan_count"]),
+                str(w["risk_score"]),
+                str(w["total_findings"]),
+                w.get("description") or "-",
+            ]
+            for w in ws_list
+        ]
+        print_table(["Workspace", "Targets", "Scans", "Risk", "Findings", "Description"], rows)
+        return
+
+    if args.workspace_report:
+        try:
+            db_path_ws = args.db or os.path.join(args.output, "websentinel.db")
+            ws_store = SentinelStore(db_path_ws)
+            ws_summary = ws_store.get_workspace_summary(args.workspace_report)
+            if not ws_summary:
+                print_danger(f"Workspace '{args.workspace_report}' tidak ditemukan di {db_path_ws}.")
+                sys.exit(1)
+            saved = save_workspace_reports(
+                ws_summary,
+                output_dir=args.output,
+                org_name=args.org_name,
+                report_title=args.report_title,
+            )
+            print_success(
+                f"Laporan workspace '{ws_summary['name']}' selesai "
+                f"({ws_summary['target_count']} target, Risk {ws_summary['risk_score']}/100, {ws_summary['total_findings']} temuan). "
+                f"Output: {', '.join(saved)}"
+            )
+            return
+        except Exception as exc:
+            print_danger(f"Gagal mengekspor laporan workspace: {exc}")
+            sys.exit(1)
+
     if args.list_packs:
         packs = list_template_packs(extra_dirs=[args.templates_dir] if args.templates_dir else None)
         print_info(f"Curated Template Packs ({len(packs)} packs):")
@@ -1178,6 +1328,8 @@ def main():
                 output_dir=args.output,
                 formats=("html", "md", "sarif", "json"),
                 risk=risk,
+                org_name=args.org_name,
+                report_title=args.report_title,
             )
             ds = delta["summary"]
             sign = "+" if risk["risk_delta"] > 0 else ""

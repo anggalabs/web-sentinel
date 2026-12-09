@@ -14,7 +14,7 @@ from concurrent.futures import as_completed
 from core.concurrency import ScanThreadPool, check_cancelled
 from core.http_client import PersistentSession, managed_session, normalize_url
 from core.ui import print_info, print_success, print_warning, print_table
-from core.config import BUILTIN_SENSITIVE_PATHS, DEFAULT_TIMEOUT, load_wordlist_file
+from core.config import BUILTIN_SENSITIVE_PATHS, DEFAULT_TIMEOUT, load_wordlist_file, get_wordlist_profile
 
 _NON_HTML_EXT_OR_FILES = (
     ".env", ".git/head", ".git/config", ".git/index", ".gitignore", ".svn/entries",
@@ -171,15 +171,18 @@ def run_directory_fuzzer(
     timeout: float = DEFAULT_TIMEOUT,
     cancel_event=None,
     use_async: bool = False,
+    wordlist_profile: str = None,
 ):
     """
     Main runner for optimized sensitive file & directory fuzzer.
-    Supports baseline Soft-404 calibration, custom wordlists, stdlib async batch mode, and proxy routing.
+    Supports baseline Soft-404 calibration, curated wordlist profiles, custom wordlists,
+    stdlib async batch mode, and proxy routing.
     """
     url = normalize_url(url)
     if not url.endswith("/"):
         url += "/"
 
+    active_profile = None
     if custom_wordlist_path:
         loaded = load_wordlist_file(custom_wordlist_path)
         if loaded:
@@ -188,6 +191,10 @@ def run_directory_fuzzer(
         else:
             print_warning(f"Could not read {custom_wordlist_path}. Falling back to built-in list.")
             base_paths = BUILTIN_SENSITIVE_PATHS
+    elif wordlist_profile:
+        active_profile = str(wordlist_profile).strip().lower()
+        base_paths = get_wordlist_profile(active_profile, detected_tech=detected_tech)
+        print_info(f"Loaded {len(base_paths)} paths from curated wordlist profile '{active_profile}'.")
     else:
         base_paths = BUILTIN_SENSITIVE_PATHS
 
@@ -271,6 +278,7 @@ def run_directory_fuzzer(
         "scanned_paths": len(optimized_paths),
         "found_count": len(found_entries),
         "mode": mode,
+        "wordlist_profile": active_profile or ("custom" if custom_wordlist_path else "default"),
         "findings": [f"[{code}] {p} ({u})" for p, code, size, u in found_entries],
         "entries": [
             {"path": p, "status": code, "size": size, "url": u}

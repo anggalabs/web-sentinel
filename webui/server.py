@@ -31,16 +31,18 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from core.config import DEFAULT_TIMEOUT, DEFAULT_THREADS, DEFAULT_DELAY, VERSION  # noqa: E402
+from core.config import DEFAULT_TIMEOUT, DEFAULT_THREADS, DEFAULT_DELAY, VERSION, WORDLIST_PROFILES, list_wordlist_profiles  # noqa: E402
 from core.capabilities import detect_capabilities  # noqa: E402
 from core.concurrency import ScanCancelled, set_thread_sink, get_thread_sink  # noqa: E402
 from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint  # noqa: E402
 from core.plugin_loader import discover_plugins, execute_plugin  # noqa: E402
 from core.http_client import parse_cli_headers  # noqa: E402
+from core.scope import ScopePolicy, load_scope_file  # noqa: E402
+from core.issues import IssueExporter  # noqa: E402
 from core.auth import load_auth_profile  # noqa: E402
 from core.oast import OastClient  # noqa: E402
 from core.config_profile import export_ignore_from_triage  # noqa: E402
-from core.reporter import Reporter  # noqa: E402
+from core.reporter import Reporter, render_workspace_report_html, render_workspace_report_markdown  # noqa: E402
 from core.diff import (  # noqa: E402
     diff_findings,
     render_diff_html,
@@ -48,7 +50,7 @@ from core.diff import (  # noqa: E402
     render_diff_sarif,
     summarize_diff_risk,
 )
-from core.storage import SentinelStore, compute_risk_score  # noqa: E402
+from core.storage import SentinelStore, compute_risk_score, DEFAULT_WORKSPACE, normalize_workspace  # noqa: E402
 from core.monitor import ScheduleRunner, evaluate_and_alert_diff  # noqa: E402
 from core.ui import print_info, print_success, print_warning, Colors  # noqa: E402
 from modules.templates_scanner import (  # noqa: E402
@@ -307,12 +309,17 @@ class ScanJob:
             "cancel_requested": self.cancel_event.is_set(),
             "options": {
                 "profile": self.options.get("profile", "appsec"),
+                "workspace": self.options.get("workspace", DEFAULT_WORKSPACE),
                 "threads": self.options.get("threads"),
                 "timeout": self.options.get("timeout"),
                 "delay": self.options.get("delay"),
                 "format": self.options.get("format"),
                 "proxy": self.options.get("proxy"),
                 "wordlist": self.options.get("wordlist"),
+                "wordlist_profile": self.options.get("wordlist_profile"),
+                "has_scope_policy": bool(self.options.get("scope_rules")),
+                "org_name": self.options.get("org_name") or "",
+                "report_title": self.options.get("report_title") or "",
                 "exclude": list(self.options.get("exclude") or []),
                 "blind": not self.options.get("no_blind"),
                 "max_sub_scan": self.options.get("max_sub_scan", 5),
@@ -453,6 +460,7 @@ class JobManager:
         try:
             opts = job.options
             profile = str(opts.get("profile") or "appsec").lower()
+            workspace = normalize_workspace(opts.get("workspace") or DEFAULT_WORKSPACE)
             domain, url = sentinel.clean_target(job.target)
             job.domain, job.url = domain, url
             triage_map = self.store.get_triage_map() if self.store else {}
@@ -471,24 +479,44 @@ class JobManager:
                 elif oast_client.oast_url:
                     print_info(f"OAST external callback configured: {oast_client.oast_url}")
 
+            scope_policy = load_scope_file(opts["scope_rules"]) if opts.get("scope_rules") else ScopePolicy()
+            merged_exclude = list(opts.get("exclude") or [])
+            for pe in scope_policy.path_excludes():
+                if pe not in merged_exclude:
+                    merged_exclude.append(pe)
+            org_name = str(opts.get("org_name") or "").strip()
+            report_title = str(opts.get("report_title") or "").strip()
+
             ctx = sentinel.ScanContext(
                 domain=domain,
                 url=url,
-                reporter=Reporter(target=domain, triage_map=triage_map, profile=profile),
+                reporter=Reporter(
+                    target=domain,
+                    triage_map=triage_map,
+                    profile=profile,
+                    workspace=workspace,
+                    org_name=org_name,
+                    report_title=report_title,
+                ),
                 proxy=opts.get("proxy"),
                 wordlist=opts.get("wordlist"),
+                wordlist_profile=opts.get("wordlist_profile"),
                 default_headers=parse_cli_headers(opts.get("headers") or [], opts.get("cookie")),
                 threads=opts["threads"],
                 timeout=opts["timeout"],
                 delay=opts["delay"],
                 output_dir=self.output_dir,
                 report_format=opts["format"],
-                exclude=list(opts.get("exclude") or []),
+                exclude=merged_exclude,
+                scope_policy=scope_policy,
                 enable_blind=not opts.get("no_blind"),
                 max_sub_scan=opts.get("max_sub_scan", 15 if profile == "bugbounty" else 5),
                 max_pages=opts.get("max_pages", 60 if profile == "bugbounty" else 30),
                 max_scripts=opts.get("max_scripts", 40),
                 profile=profile,
+                workspace=workspace,
+                org_name=org_name,
+                report_title=report_title,
                 templates_dir=self.custom_templates_dir,
                 template_packs=list(opts.get("template_packs") or []),
                 template_tags=list(opts.get("tags") or []),
@@ -608,6 +636,7 @@ class JobManager:
                             created_at=job.created,
                             started_at=job.started,
                             finished_at=job.finished,
+                            workspace=ctx.workspace,
                         )
                         if job.schedule_id and final_status == "done":
                             delta = evaluate_and_alert_diff(
@@ -713,6 +742,7 @@ def parse_scan_request(payload: dict):
     profile = str(payload.get("profile") or "appsec").strip().lower()
     if profile not in PROFILES:
         raise ValueError(f"Profil tidak valid: {profile}. Pilihan: {', '.join(PROFILES)}")
+    workspace = normalize_workspace(payload.get("workspace"))
 
     threads = _num("threads", int, DEFAULT_THREADS, 1, 100)
     timeout = _num("timeout", float, DEFAULT_TIMEOUT, 0.5, 120)
@@ -752,6 +782,20 @@ def parse_scan_request(payload: dict):
         raise ValueError(f"File wordlist tidak ditemukan: {wordlist}")
     if wordlist:
         wordlist = os.path.expanduser(wordlist)
+
+    wordlist_profile = str(payload.get("wordlist_profile") or "").strip().lower() or None
+    if wordlist_profile and wordlist_profile not in WORDLIST_PROFILES:
+        raise ValueError(f"Profil wordlist tidak dikenal: {wordlist_profile}. Pilihan: {', '.join(WORDLIST_PROFILES.keys())}")
+
+    scope_rules = str(payload.get("scope_rules") or "").strip() or None
+    if scope_rules:
+        try:
+            load_scope_file(scope_rules)
+        except Exception as exc:
+            raise ValueError(f"Aturan scope tidak valid: {exc}")
+
+    org_name = str(payload.get("org_name") or "").strip()[:120]
+    report_title = str(payload.get("report_title") or "").strip()[:160]
 
     exclude_raw = payload.get("exclude") or []
     if isinstance(exclude_raw, str):
@@ -803,6 +847,7 @@ def parse_scan_request(payload: dict):
 
     options = {
         "profile": profile,
+        "workspace": workspace,
         "threads": threads,
         "timeout": timeout,
         "delay": delay,
@@ -811,6 +856,10 @@ def parse_scan_request(payload: dict):
         "headers": clean_headers,
         "cookie": cookie,
         "wordlist": wordlist,
+        "wordlist_profile": wordlist_profile,
+        "scope_rules": scope_rules,
+        "org_name": org_name,
+        "report_title": report_title,
         "exclude": exclude,
         "no_blind": no_blind,
         "max_sub_scan": max_sub_scan,
@@ -1231,10 +1280,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "template_packs": list_template_packs(
                         extra_dirs=[self.server.custom_templates_dir] if self.server.custom_templates_dir else None
                     ),
+                    "wordlist_profiles": list_wordlist_profiles(),
+                    "workspaces": self.server.store.list_workspaces(),
                     "profiles": list(PROFILES),
                     "formats": list(REPORT_FORMATS),
                     "defaults": {
                         "profile": "appsec",
+                        "workspace": DEFAULT_WORKSPACE,
                         "threads": DEFAULT_THREADS, "timeout": DEFAULT_TIMEOUT,
                         "delay": DEFAULT_DELAY, "format": "all", "max_sub_scan": 5,
                         "max_pages": 30, "max_scripts": 40, "blind": True,
@@ -1300,15 +1352,56 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     return self._error(404, "Riwayat scan tidak ditemukan.")
                 return self._json(200, scan_rec)
 
+            if path == "/api/wordlists/profiles":
+                return self._json(200, {"profiles": list_wordlist_profiles()})
+
+            if path == "/api/workspaces":
+                return self._json(200, {"workspaces": self.server.store.list_workspaces()})
+
+            m = re.match(r"^/api/workspaces/([A-Za-z0-9._\-]{1,64})/export$", path)
+            if m:
+                ws_name = normalize_workspace(m.group(1))
+                fmt = (qs.get("format", ["html"])[0] or "html").strip().lower()
+                if fmt not in ("html", "md", "json"):
+                    return self._error(400, "Format ekspor workspace tidak didukung (pilih: html, md, json).")
+                ws_sum = self.server.store.get_workspace_summary(ws_name)
+                if not ws_sum:
+                    return self._error(404, "Workspace tidak ditemukan.")
+                org_q = (qs.get("org_name", [""])[0] or "").strip()[:120]
+                title_q = (qs.get("report_title", [""])[0] or "").strip()[:160]
+                if fmt == "html":
+                    body = render_workspace_report_html(ws_sum, org_name=org_q, report_title=title_q).encode("utf-8")
+                    ctype = "text/html; charset=utf-8"
+                elif fmt == "md":
+                    body = render_workspace_report_markdown(ws_sum, org_name=org_q, report_title=title_q).encode("utf-8")
+                    ctype = "text/markdown; charset=utf-8"
+                else:
+                    body = json.dumps(ws_sum, indent=2).encode("utf-8")
+                    ctype = "application/json; charset=utf-8"
+                extra = {
+                    "Content-Security-Policy": REPORT_CSP,
+                    "Content-Disposition": f'attachment; filename="workspace_{ws_name}.{fmt}"',
+                }
+                return self._send_bytes(200, body, ctype, extra)
+
+            m = re.match(r"^/api/workspaces/([A-Za-z0-9._\-]{1,64})$", path)
+            if m:
+                ws_sum = self.server.store.get_workspace_summary(m.group(1))
+                if not ws_sum:
+                    return self._error(404, "Workspace tidak ditemukan.")
+                return self._json(200, ws_sum)
+
             if path == "/api/history":
                 domain = qs.get("domain", [None])[0]
+                workspace = qs.get("workspace", [None])[0] or None
                 limit = min(200, max(1, _int(qs.get("limit", ["50"])[0], 50)))
-                return self._json(200, {"scans": self.server.store.list_scans(limit=limit, domain=domain)})
+                return self._json(200, {"scans": self.server.store.list_scans(limit=limit, domain=domain, workspace=workspace)})
 
             if path == "/api/trends":
                 domain = qs.get("domain", [None])[0]
+                workspace = qs.get("workspace", [None])[0] or None
                 limit = min(100, max(1, _int(qs.get("limit", ["30"])[0], 30)))
-                return self._json(200, {"points": self.server.store.get_trends(domain=domain, limit=limit)})
+                return self._json(200, {"points": self.server.store.get_trends(domain=domain, limit=limit, workspace=workspace)})
 
             if path == "/api/triage":
                 return self._json(200, {"triage": self.server.store.get_triage_map()})
@@ -1322,7 +1415,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._send_bytes(200, body, "application/json; charset=utf-8", extra)
 
             if path == "/api/schedules":
-                return self._json(200, {"schedules": self.server.store.list_schedules()})
+                workspace = qs.get("workspace", [None])[0] or None
+                return self._json(200, {"schedules": self.server.store.list_schedules(workspace=workspace)})
 
             if path == "/api/reports":
                 return self._json(200, {
@@ -1413,6 +1507,47 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 return self._json(200, res)
 
+            if path == "/api/issues/export":
+                payload = self._read_json()
+                provider = str(payload.get("provider") or "").strip().lower()
+                min_sev = str(payload.get("min_severity") or "high").strip().lower()
+                dry_run = bool(payload.get("dry_run", True))
+                org_name = str(payload.get("org_name") or "").strip()[:120]
+                findings_src = []
+                target_label = str(payload.get("target") or "").strip()
+
+                if payload.get("scan_id"):
+                    rec = self.server.store.get_scan(str(payload["scan_id"]).strip())
+                    if not rec:
+                        return self._error(404, "Scan SQLite tidak ditemukan.")
+                    findings_src = rec.get("findings") or []
+                    target_label = target_label or rec.get("domain") or rec.get("target") or "target"
+                elif payload.get("report"):
+                    data, findings_src = self.server.reports._findings_for(str(payload["report"]), include_suppressed=False)
+                    if data is None:
+                        return self._error(404, "Report JSON tidak ditemukan.")
+                    target_label = target_label or str(data.get("target") or "target")
+                else:
+                    return self._error(400, "Sertakan 'scan_id' atau 'report' untuk mengekspor issues.")
+
+                exporter = IssueExporter(provider=provider)
+                res = exporter.export(
+                    target_label,
+                    findings_src,
+                    min_severity=min_sev,
+                    dry_run=dry_run,
+                    org_name=org_name,
+                )
+                return self._json(200, res)
+
+            if path == "/api/workspaces":
+                payload = self._read_json()
+                ws = self.server.store.create_workspace(
+                    name=payload.get("name", ""),
+                    description=payload.get("description", ""),
+                )
+                return self._json(201, ws)
+
             if path == "/api/schedules":
                 payload = self._read_json()
                 target, modules, options = parse_scan_request({**payload, "authorized": payload.get("authorized", True)})
@@ -1423,6 +1558,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 sched = self.server.store.create_schedule(
                     target=target, modules=modules, interval_minutes=interval,
                     options=options, notify_channels=notify, enabled=bool(payload.get("enabled", True)),
+                    workspace=options.get("workspace", DEFAULT_WORKSPACE),
                 )
                 return self._json(201, sched)
 
@@ -1493,6 +1629,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._error(403, "Request ditolak (cross-origin).")
         path = parsed.path
         try:
+            m = re.match(r"^/api/workspaces/([A-Za-z0-9._\-]{1,64})$", path)
+            if m:
+                try:
+                    deleted = self.server.store.delete_workspace(m.group(1))
+                except ValueError as exc:
+                    return self._error(400, str(exc))
+                if not deleted:
+                    return self._error(404, "Workspace tidak ditemukan.")
+                return self._json(200, {"deleted": True, "name": m.group(1)})
             m = re.match(r"^/api/schedules/([a-f0-9]{12})$", path)
             if m:
                 deleted = self.server.store.delete_schedule(m.group(1))
@@ -1531,6 +1676,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 def _submit_schedule_job(manager: JobManager, sched: dict) -> ScanJob:
     opts = dict(sched.get("options") or {})
     opts.setdefault("profile", "appsec")
+    opts.setdefault("workspace", sched.get("workspace") or DEFAULT_WORKSPACE)
     opts.setdefault("threads", DEFAULT_THREADS)
     opts.setdefault("timeout", DEFAULT_TIMEOUT)
     opts.setdefault("delay", DEFAULT_DELAY)

@@ -3,6 +3,25 @@
 All notable changes to Web-Sentinel are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [5.4.0] - 2026-12-10 — Workspaces, Correlation, OpenAPI 3.1, Scope Policy, Wordlist Profiles, Issue Exporter & Branding
+
+### Added
+- **Program Scope Policy Engine (`core/scope.py`, `--scope-file`)**: Added `ScopePolicy` supporting JSON (`in_scope` / `out_of_scope`) and HackerOne/Bugcrowd line syntax (`*.example.com`, `!staging.example.com`, `!/admin/delete*`) enforced across subdomain ingestion, recon, live prober, crawler, DAST, AuthZ, and Web Dashboard.
+- **Curated Tech-Adaptive Wordlist Profiles (`core/config.py`, `modules/fuzzer.py`, `--wordlist-profile`, `--list-wordlists`)**: Added 5 built-in profiles (`quick`, `api`, `cloud`, `backup`, `full`) with automatic tech-stack path boosts (`WordPress`, `Laravel`, `Spring`, `Django`, `PHP`, `Node`), `GET /api/wordlists/profiles`, and Web UI dropdown selector.
+- **Fingerprint-Deduped Issue Tracker Exporter (`core/issues.py`, `--export-issues`)**: Pure-stdlib exporter for **GitHub Issues**, **GitLab Issues**, and **Jira** that queries open tickets and matches `<!-- ws-fp:<fingerprint> -->` / `ws-fp-*` labels to prevent duplicate tickets; supports `--issues-min-severity`, `--issues-dry-run`, offline `--issues-from-report`, and `POST /api/issues/export`.
+- **Client Report Branding (`core/reporter.py`, `core/diff.py`, `--org-name`, `--report-title`)**: Customizable organization/client name and report title (strictly HTML-escaped) across Executive HTML, Markdown, Executive Diff, Workspace reports, and Web Dashboard scan options.
+- **Multi-Target Workspaces (`core/storage.py`, `core/reporter.py`, `sentinel.py`, `webui/`)**:
+  - Added backward-compatible SQLite `workspaces` table and `workspace` column migrations for `scans` & `schedules` (`create_workspace`, `list_workspaces`, `get_workspace_summary`, `delete_workspace` safely reassigning scans back to `default`).
+  - Added CLI `--workspace <name>`, `--list-workspaces`, and `--workspace-report <name>` exporting consolidated printable HTML, Markdown, and JSON executive workspace reports (`render_workspace_report_*`, `save_workspace_reports`).
+  - Added Web Dashboard REST APIs (`GET/POST /api/workspaces`, `GET/DELETE /api/workspaces/<name>`, `GET /api/workspaces/<name>/export?format=html|md|json`, `?workspace=` filtering on history/trends/schedules) plus interactive Workspace switcher & quick-create UI in `#/monitor` and New Scan form.
+- **Cross-Module Finding Correlation (`core/reporter.py`, `webui/static/app.js`)**: Automatically merges redundant generic `Directory Fuzzer` hits with richer verified `Template`/`API`/`DAST`/`Crawler` findings on the exact same URL (attaching `corroborated_by` and `✓ +Module` badges in the dashboard) and deduplicates root vs `Subdomain Deep Scan` overlaps.
+- **OpenAPI 3.1 Deep Schema Resolver, Async Spec Discovery & Realtime/RPC Discovery (`modules/api_audit.py`, `modules/crawler.py`)**:
+  - Upgraded `parse_openapi_spec()` with cycle-safe chained `$ref` resolution, `allOf`/`oneOf`/`anyOf` composition, OpenAPI 3.1 nullable type arrays, format-aware sample bodies (`email`/`uuid`/`uri`/`enum`/`example`), inherited path-item parameters, and OpenAPI 3.1 `webhooks` security checks.
+  - Extended `--async-http` concurrent batching to OpenAPI/Swagger spec discovery (`run_api_discovery(..., use_async=True)`) and added GraphQL `queries`/`mutations` extraction during introspection.
+  - Added passive **WebSocket (`ws://`/`wss://`)** & **gRPC-Web** endpoint discovery to `modules/crawler.py`, flagging cleartext `ws://` references on `https://` origins (`CWE-319`, `MEDIUM`) and rendering discovered endpoints in the Web Dashboard.
+
 ## [5.3.0] - 2026-12-09 — Template Engine v4, Async HTTP Worker, Executive Diff & DevSecOps CI Upgrade
 
 ### Added

@@ -11,11 +11,12 @@ import json
 import html
 import xml.etree.ElementTree as ET
 from datetime import datetime
+from urllib.parse import urlparse
 
 from core.config import VERSION
 from core.knowledge import enrich_finding
 from core.config_profile import apply_suppressions, finding_fingerprint
-from core.storage import compute_risk_score
+from core.storage import compute_risk_score, DEFAULT_WORKSPACE
 
 ANSI_CLEANER = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -48,6 +49,101 @@ def csv_safe(value) -> str:
     if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
         return "'" + s
     return s
+
+
+def _normalize_finding_url(loc: str) -> str:
+    """Canonicalize an HTTP(S) URL for cross-module correlation."""
+    raw = str(loc or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return raw.lower().rstrip("/")
+    p = urlparse(raw)
+    path = (p.path or "/").rstrip("/") or "/"
+    return f"{p.scheme.lower()}://{(p.netloc or '').lower()}{path.lower()}"
+
+
+def correlate_cross_module_findings(findings: list) -> list:
+    """Merge redundant cross-module findings referencing the exact same URL/issue.
+
+    - Correlates generic Directory Fuzzer path hits with richer Template / API / Crawler
+      findings on the exact same URL, keeping the highest-severity verified entry and
+      attaching `corroborated_by`.
+    - Deduplicates identical `(normalized_url, title)` hits across root & Subdomain Deep Scan.
+    """
+    if not findings:
+        return []
+
+    sev_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+    rich_modules = {
+        "Template Vulnerability Audit",
+        "API Security Audit",
+        "DAST Injection Audit",
+        "Web Crawler",
+    }
+
+    # Index highest-severity specific finding per normalized URL
+    rich_by_url = {}
+    for idx, f in enumerate(findings):
+        if f.get("module") not in rich_modules:
+            continue
+        loc = _normalize_finding_url(f.get("location", ""))
+        if not loc or not loc.startswith(("http://", "https://")):
+            continue
+        # Only correlate path-specific findings (not root "/" generic findings)
+        if urlparse(loc).path in ("", "/"):
+            continue
+        prev_idx = rich_by_url.get(loc)
+        if prev_idx is None:
+            rich_by_url[loc] = idx
+        else:
+            cur_r = sev_rank.get(str(f.get("severity", "INFO")).upper(), 5)
+            prv_r = sev_rank.get(str(findings[prev_idx].get("severity", "INFO")).upper(), 5)
+            if cur_r < prv_r:
+                rich_by_url[loc] = idx
+
+    merged_indices = set()
+    # Pass 1: Correlate generic Directory Fuzzer path hits into richer same-URL findings
+    for idx, f in enumerate(findings):
+        if f.get("module") != "Directory Fuzzer":
+            continue
+        loc = _normalize_finding_url(f.get("location", ""))
+        target_idx = rich_by_url.get(loc)
+        if target_idx is not None and target_idx != idx:
+            primary = findings[target_idx]
+            corrob = list(primary.get("corroborated_by") or [])
+            if "Directory Fuzzer" not in corrob:
+                corrob.append("Directory Fuzzer")
+                primary["corroborated_by"] = corrob
+                primary["confidence"] = "confirmed"
+                detail = str(primary.get("detail") or "")
+                note = "[Corroborated by Directory Fuzzer]"
+                if note not in detail:
+                    primary["detail"] = f"{detail} {note}".strip()
+            merged_indices.add(idx)
+
+    # Pass 2: Deduplicate exact same (normalized_url, title) across Subdomain Deep Scan & root modules
+    seen_exact = {}
+    out = []
+    for idx, f in enumerate(findings):
+        if idx in merged_indices:
+            continue
+        loc = _normalize_finding_url(f.get("location", ""))
+        title_key = str(f.get("title", "")).strip().lower()
+        exact_key = (loc, title_key)
+        if loc.startswith(("http://", "https://")) and exact_key in seen_exact:
+            existing = seen_exact[exact_key]
+            mod = str(f.get("module", ""))
+            if mod and mod != existing.get("module"):
+                corrob = list(existing.get("corroborated_by") or [])
+                if mod not in corrob:
+                    corrob.append(mod)
+                    existing["corroborated_by"] = corrob
+            if sev_rank.get(str(f.get("severity", "INFO")).upper(), 5) < sev_rank.get(str(existing.get("severity", "INFO")).upper(), 5):
+                existing["severity"] = f["severity"]
+            continue
+        seen_exact[exact_key] = f
+        out.append(f)
+
+    return out
 
 
 def _is_bugbounty_noise(finding: dict) -> bool:
@@ -89,16 +185,24 @@ class Reporter:
         ignore_rules: list = None,
         triage_map: dict = None,
         profile: str = "appsec",
+        workspace: str = DEFAULT_WORKSPACE,
+        org_name: str = "",
+        report_title: str = "",
     ):
         self.target = target
         self.ignore_rules = list(ignore_rules or [])
         self.triage_map = dict(triage_map or {})
         self.profile = str(profile or "appsec").lower().strip()
+        self.workspace = str(workspace or DEFAULT_WORKSPACE).strip().lower() or DEFAULT_WORKSPACE
+        self.org_name = str(org_name or "").strip()[:120]
+        self.report_title = str(report_title or "").strip()[:160]
         now = datetime.now()
         self.timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
         self.file_timestamp = now.strftime("%Y%m%d_%H%M%S") if timestamp_filenames else ""
         self.report_data = {
             "target": target,
+            "workspace": self.workspace,
+            "branding": {"org_name": self.org_name, "report_title": self.report_title},
             "scan_time": self.timestamp,
             "telemetry": {},
             "profiling": {},
@@ -239,6 +343,16 @@ class Reporter:
                     "detail": csrf.get("detail", "No CSRF token field detected in POST form"),
                     "confidence": "tentative",
                 })
+            for ws_url in crawl.get("insecure_websockets", []):
+                findings.append({
+                    "severity": "MEDIUM",
+                    "module": "Web Crawler",
+                    "title": "Insecure Cleartext WebSocket (ws://) on HTTPS Origin",
+                    "location": ws_url,
+                    "detail": "Cleartext ws:// WebSocket endpoint referenced from an HTTPS application (use wss://).",
+                    "cwe": "CWE-319",
+                    "confidence": "confirmed",
+                })
 
         fuzz = modules.get("Directory Fuzzer", {})
         if isinstance(fuzz, dict):
@@ -299,6 +413,8 @@ class Reporter:
                         "detail": cve_entry,
                         "confidence": "likely",
                     })
+
+        findings = correlate_cross_module_findings(findings)
 
         for f in findings:
             enrich_finding(f)
@@ -386,13 +502,20 @@ class Reporter:
         risk_score = compute_risk_score(counts)
         tel = self.report_data.get("telemetry") or {}
 
+        heading = self.report_title or "Web-Sentinel Security Audit Report"
         md_lines = [
-            "# Web-Sentinel Security Audit Report",
+            f"# {heading}",
             f"- **Target:** `{self.target}`",
+        ]
+        if self.org_name:
+            md_lines.append(f"- **Organization / Client:** {self.org_name}")
+        if self.workspace and self.workspace != DEFAULT_WORKSPACE:
+            md_lines.append(f"- **Workspace:** `{self.workspace}`")
+        md_lines.extend([
             f"- **Scan Date:** {self.timestamp}",
             f"- **Risk Score:** `{risk_score}/100`",
             f"- **Generated By:** Web-Sentinel v{VERSION}",
-        ]
+        ])
         if tel.get("requests"):
             md_lines.append(
                 f"- **HTTP Telemetry:** `{tel['requests']}` requests | "
@@ -606,12 +729,15 @@ class Reporter:
             )
 
         risk_color = "#f87171" if risk_score >= 60 else "#fb923c" if risk_score >= 30 else "#34d399"
+        doc_title = self.report_title or "Web-Sentinel Security Audit Report"
+        org_html = f" &nbsp;|&nbsp; Organization: <strong>{esc(self.org_name)}</strong>" if self.org_name else ""
+        ws_html = f" &nbsp;|&nbsp; Workspace: <strong>{esc(self.workspace)}</strong>" if self.workspace and self.workspace != DEFAULT_WORKSPACE else ""
         html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Web-Sentinel Report - {esc(self.target)}</title>
+<title>{esc(doc_title)} - {esc(self.target)}</title>
 <style>
   :root {{ --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --border:#334155; }}
   * {{ box-sizing:border-box; }}
@@ -653,8 +779,8 @@ class Reporter:
 <body>
 <div class="container">
   <header>
-    <h1>Web-Sentinel Security Audit Report</h1>
-    <div class="meta">Target: <strong>{esc(self.target)}</strong> &nbsp;|&nbsp; Scan Date: {esc(self.timestamp)} &nbsp;|&nbsp; v{esc(VERSION)}{tel_html}</div>
+    <h1>{esc(doc_title)}</h1>
+    <div class="meta">Target: <strong>{esc(self.target)}</strong>{org_html}{ws_html} &nbsp;|&nbsp; Scan Date: {esc(self.timestamp)} &nbsp;|&nbsp; v{esc(VERSION)}{tel_html}</div>
   </header>
   <section class="cards">
     <div class="card"><div class="num" style="color:{risk_color}">{risk_score}</div><div class="lbl">RISK SCORE</div></div>
@@ -885,3 +1011,151 @@ class Reporter:
         with open(out_path, mode, encoding="utf-8") as fh:
             fh.write(self.render_ci_summary(delta=delta, risk=risk, baseline_name=baseline_name))
         return out_path
+
+
+def render_workspace_report_markdown(ws: dict, org_name: str = "", report_title: str = "") -> str:
+    """Render a consolidated multi-target Workspace Executive Markdown report."""
+    name = ws.get("name", DEFAULT_WORKSPACE)
+    counts = ws.get("counts") or {}
+    heading = report_title or f"Web-Sentinel Workspace Executive Report — `{name}`"
+    lines = [
+        f"# {heading}",
+        "",
+        f"- **Workspace:** `{name}`" + (f" ({ws['description']})" if ws.get("description") else ""),
+    ]
+    if org_name:
+        lines.append(f"- **Organization / Client:** {org_name}")
+    lines.extend([
+        f"- **Targets Audited:** `{ws.get('target_count', 0)}` | **Total Scans:** `{ws.get('scan_count', 0)}` | **Consolidated Risk Score:** **{ws.get('risk_score', 0)}/100**",
+        "",
+        "| CRITICAL | HIGH | MEDIUM | LOW | INFO | Total Active |",
+        "| :---: | :---: | :---: | :---: | :---: | :---: |",
+        f"| **{counts.get('CRITICAL', 0)}** | **{counts.get('HIGH', 0)}** | {counts.get('MEDIUM', 0)} | {counts.get('LOW', 0)} | {counts.get('INFO', 0)} | **{ws.get('total_findings', 0)}** |",
+        "",
+    ])
+    targets = ws.get("targets") or []
+    if targets:
+        lines.extend([
+            "## Targets Breakdown",
+            "",
+            "| Domain / Target | Risk Score | CRIT | HIGH | MED | LOW | Total |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ])
+        for t in targets:
+            tc = t.get("counts") or {}
+            lines.append(
+                f"| `{t.get('domain', '-')}` | **{t.get('risk_score', 0)}** | {tc.get('CRITICAL', 0)} | "
+                f"{tc.get('HIGH', 0)} | {tc.get('MEDIUM', 0)} | {tc.get('LOW', 0)} | {t.get('total_findings', 0)} |"
+            )
+        lines.append("")
+
+    findings = ws.get("findings") or []
+    if findings:
+        lines.extend([
+            f"## Consolidated Active Findings ({len(findings)})",
+            "",
+            "| Severity | Target | Module | Finding | Ref | Location |",
+            "| :---: | :--- | :--- | :--- | :--- | :--- |",
+        ])
+        for f in findings:
+            ref = " / ".join(x for x in (f.get("owasp"), f.get("cwe")) if x) or "-"
+            lines.append(
+                f"| **{f.get('severity', 'INFO')}** | `{f.get('target_domain', '-')}` | {f.get('module', '-')} "
+                f"| {f.get('title', '-')} | {ref} | `{f.get('location', '-')}` |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def render_workspace_report_html(ws: dict, org_name: str = "", report_title: str = "") -> str:
+    """Render a self-contained printable Workspace Executive HTML report (strictly escaped)."""
+    name = ws.get("name", DEFAULT_WORKSPACE)
+    counts = ws.get("counts") or {}
+    risk = int(ws.get("risk_score", 0))
+    risk_color = "#f87171" if risk >= 60 else "#fb923c" if risk >= 30 else "#34d399"
+    heading = report_title or "Web-Sentinel Workspace Executive Report"
+    org_html = f" &nbsp;|&nbsp; Organization: <strong>{esc(org_name)}</strong>" if org_name else ""
+
+    t_rows = "".join(
+        "<tr>"
+        f"<td><code>{esc(t.get('domain', '-'))}</code></td>"
+        f"<td><strong>{esc(t.get('risk_score', 0))}</strong></td>"
+        f"<td>{esc((t.get('counts') or {}).get('CRITICAL', 0))}</td>"
+        f"<td>{esc((t.get('counts') or {}).get('HIGH', 0))}</td>"
+        f"<td>{esc((t.get('counts') or {}).get('MEDIUM', 0))}</td>"
+        f"<td>{esc((t.get('counts') or {}).get('LOW', 0))}</td>"
+        f"<td>{esc(t.get('total_findings', 0))}</td>"
+        "</tr>"
+        for t in (ws.get("targets") or [])
+    )
+    f_rows = "".join(
+        "<tr>"
+        f"<td><span class='badge sev-{esc(str(f.get('severity', 'info')).lower())}'>{esc(f.get('severity', 'INFO'))}</span></td>"
+        f"<td><code>{esc(f.get('target_domain', '-'))}</code></td>"
+        f"<td>{esc(f.get('module', '-'))}</td>"
+        f"<td><strong>{esc(f.get('title', '-'))}</strong></td>"
+        f"<td><code>{esc(f.get('location', '-'))}</code></td>"
+        f"<td>{esc(f.get('detail', '-'))}</td>"
+        "</tr>"
+        for f in (ws.get("findings") or [])
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>{esc(heading)} - {esc(name)}</title>
+<style>
+  :root {{ --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --border:#334155; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); padding:24px; line-height:1.5; }}
+  .container {{ max-width:1160px; margin:0 auto; }}
+  header {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:20px 24px; margin-bottom:20px; }}
+  h1 {{ margin:0 0 8px 0; font-size:1.55rem; color:#38bdf8; }}
+  h2 {{ margin:24px 0 12px 0; font-size:1.15rem; border-bottom:1px solid var(--border); padding-bottom:6px; }}
+  .meta {{ color:var(--muted); font-size:0.9rem; }}
+  .cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:12px; margin-bottom:20px; }}
+  .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; text-align:center; }}
+  .card .num {{ font-size:1.8rem; font-weight:700; }} .card .lbl {{ font-size:0.78rem; color:var(--muted); }}
+  table {{ width:100%; border-collapse:collapse; background:var(--card); border-radius:8px; overflow:hidden; margin-bottom:20px; }}
+  th, td {{ padding:10px 12px; border-bottom:1px solid var(--border); text-align:left; vertical-align:top; font-size:0.88rem; }}
+  th {{ background:#0b1220; color:#cbd5e1; }} code {{ background:#0b1220; padding:2px 6px; border-radius:4px; color:#7dd3fc; word-break:break-all; }}
+  .badge {{ display:inline-block; padding:2px 8px; border-radius:4px; font-weight:700; font-size:0.74rem; }}
+  .sev-critical {{ background:#7f1d1d; color:#fecaca; }} .sev-high {{ background:#7c2d12; color:#fed7aa; }}
+  .sev-medium {{ background:#713f12; color:#fef08a; }} .sev-low {{ background:#1e3a8a; color:#bfdbfe; }}
+  .sev-info {{ background:#334155; color:#e2e8f0; }}
+  @media print {{ body {{ background:#fff; color:#0f172a; padding:0; }} header,.card,table {{ background:#fff; border-color:#cbd5e1; color:#0f172a; }} th {{ background:#f1f5f9; color:#0f172a; }} code {{ background:#f8fafc; color:#0f172a; }} }}
+</style></head><body><div class="container">
+<header><h1>{esc(heading)}</h1>
+<div class="meta">Workspace: <strong>{esc(name)}</strong>{org_html} &nbsp;|&nbsp; Targets: {esc(ws.get('target_count', 0))} &nbsp;|&nbsp; Scans: {esc(ws.get('scan_count', 0))} &nbsp;|&nbsp; v{esc(VERSION)}</div></header>
+<section class="cards">
+  <div class="card"><div class="num" style="color:{risk_color}">{risk}</div><div class="lbl">RISK SCORE</div></div>
+  <div class="card"><div class="num" style="color:#f87171">{esc(counts.get('CRITICAL', 0))}</div><div class="lbl">CRITICAL</div></div>
+  <div class="card"><div class="num" style="color:#fb923c">{esc(counts.get('HIGH', 0))}</div><div class="lbl">HIGH</div></div>
+  <div class="card"><div class="num" style="color:#facc15">{esc(counts.get('MEDIUM', 0))}</div><div class="lbl">MEDIUM</div></div>
+  <div class="card"><div class="num" style="color:#60a5fa">{esc(counts.get('LOW', 0))}</div><div class="lbl">LOW</div></div>
+</section>
+<h2>Targets Breakdown</h2>
+<table><thead><tr><th>Target</th><th>Risk</th><th>CRIT</th><th>HIGH</th><th>MED</th><th>LOW</th><th>Total</th></tr></thead><tbody>{t_rows or '<tr><td colspan="7">No targets recorded.</td></tr>'}</tbody></table>
+<h2>Consolidated Active Findings ({esc(ws.get('total_findings', 0))})</h2>
+<table><thead><tr><th>Severity</th><th>Target</th><th>Module</th><th>Finding</th><th>Location</th><th>Detail</th></tr></thead><tbody>{f_rows or '<tr><td colspan="6">No active findings.</td></tr>'}</tbody></table>
+</div></body></html>"""
+
+
+def save_workspace_reports(ws: dict, output_dir: str = "reports", org_name: str = "", report_title: str = "") -> list:
+    """Save consolidated Workspace Markdown, HTML, and JSON reports to `output_dir`."""
+    os.makedirs(output_dir, exist_ok=True)
+    safe_ws = re.sub(r"[^A-Za-z0-9._\-]", "_", str(ws.get("name", DEFAULT_WORKSPACE)))
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = os.path.join(output_dir, f"workspace_{safe_ws}_{stamp}")
+    saved = []
+    md_path = base + ".md"
+    with open(md_path, "w", encoding="utf-8") as fh:
+        fh.write(render_workspace_report_markdown(ws, org_name=org_name, report_title=report_title))
+    saved.append(md_path)
+    html_path = base + ".html"
+    with open(html_path, "w", encoding="utf-8") as fh:
+        fh.write(render_workspace_report_html(ws, org_name=org_name, report_title=report_title))
+    saved.append(html_path)
+    json_path = base + ".json"
+    with open(json_path, "w", encoding="utf-8") as fh:
+        json.dump(ws, fh, indent=2)
+    saved.append(json_path)
+    return saved

@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-5.3.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.4.0-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -354,6 +354,10 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `--all` | Run all modules (1–12). |
 | `-m, --modules` | Comma-separated module selection (e.g. `3,4,7,10,11,12`). |
 | `-w, --wordlist` | Custom wordlist for directory fuzzing. |
+| `--wordlist-profile`, `--list-wordlists` | Use curated tech-adaptive built-in wordlist profile (`quick`, `api`, `cloud`, `backup`, `full`) or list profiles & counts. |
+| `--scope-file` | Structured HackerOne/Bugcrowd-style JSON or text scope policy (`in_scope` / `!out_of_scope`) enforced across recon, crawl, DAST & AuthZ. |
+| `--org-name`, `--report-title` | Client/organization branding & custom deliverable titles for HTML, Markdown, Executive Diff & Workspace reports. |
+| `--export-issues`, `--issues-min-severity`, `--issues-dry-run`, `--issues-from-report` | Export fingerprint-deduped findings to **GitHub Issues**, **GitLab Issues**, or **Jira** (live or dry-run preview, online or from saved JSON report). |
 | `--templates-dir` | Additional directory of custom JSON/YAML detection templates. |
 | `--update-templates` | Download and validate a `.zip`/template bundle into `~/.websentinel/templates`. |
 | `--plugins-dir` | Directory containing custom `AuditPlugin` (`.py`) plugins. |
@@ -383,6 +387,7 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `--delay` | Delay between requests in seconds (rate limiting). |
 | `-o, --output` | Report output directory (default `reports`). |
 | `--db` | SQLite history/triage/checkpoint database path (default `<output>/websentinel.db`). |
+| `--workspace`, `--list-workspaces`, `--workspace-report` | Assign scans to a multi-target SQLite workspace (`--workspace <name>`), list workspaces with rollup risk scores, or export consolidated HTML/MD/JSON workspace reports. |
 | `--format` | Report format: `all`, `full`, `md`, `json`, `html`, `sarif`, `junit`, `csv`. |
 | `--fail-on` | Non-zero exit when non-suppressed findings reach this severity (CI/CD). |
 | `--notify` | Send summary/diff alerts to `telegram`, `discord`, `slack`, `webhook`, or `all`. |
@@ -415,6 +420,7 @@ web-sentinel/
 │   ├── diff.py               # Scan-to-scan comparison & Executive HTML/MD/Delta SARIF diff exporters
 │   ├── dsl.py                # Safe pure-Python AST DSL matcher evaluator (zero eval)
 │   ├── http_client.py        # Keep-alive HTTP client, HTTP/2 adapter, PoC curl builder
+│   ├── issues.py             # Fingerprint-deduped GitHub/GitLab/Jira issue tracker exporter
 │   ├── knowledge.py          # OWASP/API/ASVS/CWE/CVSS mapping and remediation guidance
 │   ├── monitor.py            # Continuous monitoring (--watch) & dashboard schedule runner
 │   ├── notify.py             # Telegram, Discord, Slack & Generic Webhook notifications
@@ -422,9 +428,9 @@ web-sentinel/
 │   ├── plugin_loader.py      # AuditPlugin SDK (--plugins-dir & entry points)
 │   ├── profiler.py           # Per-module timing, HTTP throughput & bottleneck scan profiler
 │   ├── reporter.py           # Markdown, JSON, HTML, SARIF, JUnit XML & CSV exporters
-│   ├── scope.py              # Unified URL scope & --exclude matcher
+│   ├── scope.py              # Unified URL scope, --exclude matcher & --scope-file policy engine
 │   ├── secrets.py            # Entropy-filtered hardcoded secret detector
-│   ├── storage.py            # Thread-safe SQLite store (scans, findings, triage, schedules)
+│   ├── storage.py            # Thread-safe SQLite store (workspaces, scans, findings, triage, schedules)
 │   ├── ui.py                 # ANSI output, tables, UTF-8 output handling
 │   └── yaml_lite.py          # Pure-Python YAML subset parser with PyYAML delegation
 ├── modules/
@@ -434,7 +440,7 @@ web-sentinel/
 │   ├── headers_tech.py       # Security headers quality, WAF, cookies & versions
 │   ├── crawler.py            # Spider: HTML, forms, external JS, secrets & source maps
 │   ├── param_miner.py        # Hidden query parameter mining
-│   ├── api_audit.py          # OpenAPI/Swagger JSON vectors & GraphQL deep audit
+│   ├── api_audit.py          # OpenAPI 3.0/3.1 ($ref/allOf/oneOf/webhooks), async discovery & GraphQL audit
 │   ├── spa_crawler.py        # Optional Playwright SPA crawler & DOM sink scanner
 │   ├── fuzzer.py             # Soft-404-calibrated directory fuzzer
 │   ├── misconfigs.py         # CORS, clickjacking & HTTP method audit

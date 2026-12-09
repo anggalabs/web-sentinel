@@ -7,6 +7,7 @@ Thread-safe with WAL mode.
 """
 
 import os
+import re
 import json
 import time
 import uuid
@@ -17,6 +18,19 @@ from contextlib import contextmanager
 from core.config_profile import finding_fingerprint
 
 VALID_TRIAGE_STATUSES = ("open", "false_positive", "accepted_risk", "fixed")
+DEFAULT_WORKSPACE = "default"
+_WORKSPACE_RE = re.compile(r"^[a-z0-9][a-z0-9._\-]{0,63}$")
+
+
+def normalize_workspace(name: str = None) -> str:
+    """Normalize and validate a workspace/project slug (defaults to 'default')."""
+    raw = str(name or "").strip().lower()
+    if not raw:
+        return DEFAULT_WORKSPACE
+    cleaned = re.sub(r"[^a-z0-9._\-]+", "-", raw).strip("-")[:64]
+    if not cleaned or not _WORKSPACE_RE.match(cleaned):
+        raise ValueError("Nama workspace harus diawali huruf/angka dan hanya boleh berisi a-z, 0-9, ., _, - (maks 64 karakter).")
+    return cleaned
 
 
 def compute_risk_score(counts: dict) -> int:
@@ -52,11 +66,24 @@ class SentinelStore:
         finally:
             conn.close()
 
+    def _ensure_column(self, conn: sqlite3.Connection, table: str, column: str, ddl: str):
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
     def _init_db(self):
         with self._lock, self._connect() as conn:
             conn.executescript("""
+                CREATE TABLE IF NOT EXISTS workspaces (
+                    name TEXT PRIMARY KEY,
+                    description TEXT DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS scans (
                     id TEXT PRIMARY KEY,
+                    workspace TEXT NOT NULL DEFAULT 'default',
                     target TEXT NOT NULL,
                     domain TEXT,
                     url TEXT,
@@ -104,6 +131,7 @@ class SentinelStore:
 
                 CREATE TABLE IF NOT EXISTS schedules (
                     id TEXT PRIMARY KEY,
+                    workspace TEXT NOT NULL DEFAULT 'default',
                     target TEXT NOT NULL,
                     modules_json TEXT NOT NULL,
                     options_json TEXT,
@@ -128,6 +156,186 @@ class SentinelStore:
                     updated_at REAL NOT NULL
                 );
             """)
+            # Backward-compatible migrations for pre-v5.4 databases
+            self._ensure_column(conn, "scans", "workspace", "TEXT NOT NULL DEFAULT 'default'")
+            self._ensure_column(conn, "schedules", "workspace", "TEXT NOT NULL DEFAULT 'default'")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_scans_workspace_created ON scans(workspace, created_at DESC)"
+            )
+            now = time.time()
+            conn.execute(
+                "INSERT OR IGNORE INTO workspaces (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (DEFAULT_WORKSPACE, "Default workspace", now, now),
+            )
+
+    # ------------------------------------------------------------------ workspaces
+    def create_workspace(self, name: str, description: str = "") -> dict:
+        ws = normalize_workspace(name)
+        desc = str(description or "").strip()[:300]
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO workspaces (name, description, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    description = CASE WHEN excluded.description != '' THEN excluded.description ELSE workspaces.description END,
+                    updated_at = excluded.updated_at
+                """,
+                (ws, desc, now, now),
+            )
+            row = conn.execute("SELECT * FROM workspaces WHERE name = ?", (ws,)).fetchone()
+        return dict(row)
+
+    def delete_workspace(self, name: str) -> bool:
+        ws = normalize_workspace(name)
+        if ws == DEFAULT_WORKSPACE:
+            raise ValueError("Workspace 'default' tidak dapat dihapus.")
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE scans SET workspace = ? WHERE workspace = ?", (DEFAULT_WORKSPACE, ws))
+            conn.execute("UPDATE schedules SET workspace = ? WHERE workspace = ?", (DEFAULT_WORKSPACE, ws))
+            cur = conn.execute("DELETE FROM workspaces WHERE name = ?", (ws,))
+            return cur.rowcount > 0
+
+    def list_workspaces(self) -> list:
+        """List all workspaces with aggregate target count, latest risk score & severity rollup."""
+        with self._lock, self._connect() as conn:
+            ws_rows = conn.execute("SELECT * FROM workspaces ORDER BY name ASC").fetchall()
+            scan_rows = conn.execute(
+                "SELECT id, workspace, domain, target, status, counts_json, risk_score, created_at "
+                "FROM scans ORDER BY created_at DESC"
+            ).fetchall()
+
+        by_ws = {}
+        for wr in ws_rows:
+            by_ws[wr["name"]] = {
+                "name": wr["name"],
+                "description": wr["description"] or "",
+                "created": wr["created_at"],
+                "updated": wr["updated_at"],
+                "scan_count": 0,
+                "targets": [],
+                "latest_per_domain": {},
+                "last_scan_at": None,
+            }
+
+        for sr in scan_rows:
+            ws_name = sr["workspace"] or DEFAULT_WORKSPACE
+            bucket = by_ws.setdefault(ws_name, {
+                "name": ws_name, "description": "", "created": sr["created_at"], "updated": sr["created_at"],
+                "scan_count": 0, "targets": [], "latest_per_domain": {}, "last_scan_at": None,
+            })
+            bucket["scan_count"] += 1
+            if bucket["last_scan_at"] is None:
+                bucket["last_scan_at"] = sr["created_at"]
+            dom = sr["domain"] or sr["target"]
+            if dom and dom not in bucket["targets"]:
+                bucket["targets"].append(dom)
+            if sr["status"] == "done" and dom not in bucket["latest_per_domain"]:
+                bucket["latest_per_domain"][dom] = {
+                    "id": sr["id"],
+                    "risk_score": int(sr["risk_score"] or 0),
+                    "counts": json.loads(sr["counts_json"] or "{}"),
+                    "created": sr["created_at"],
+                }
+
+        out = []
+        for ws_name, b in sorted(by_ws.items(), key=lambda kv: (kv[0] != DEFAULT_WORKSPACE, kv[0])):
+            agg_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+            max_risk = 0
+            for latest in b["latest_per_domain"].values():
+                max_risk = max(max_risk, latest["risk_score"])
+                for sev in agg_counts:
+                    agg_counts[sev] += int(latest["counts"].get(sev, 0) or 0)
+            out.append({
+                "name": b["name"],
+                "description": b["description"],
+                "created": b["created"],
+                "updated": b["updated"],
+                "scan_count": b["scan_count"],
+                "target_count": len(b["targets"]),
+                "targets": b["targets"],
+                "counts": agg_counts,
+                "total_findings": sum(agg_counts.values()),
+                "risk_score": compute_risk_score(agg_counts),
+                "max_target_risk": max_risk,
+                "last_scan_at": b["last_scan_at"],
+            })
+        return out
+
+    def get_workspace_summary(self, name: str) -> dict:
+        """Build a consolidated multi-target security summary for a workspace from latest scans."""
+        ws = normalize_workspace(name)
+        with self._lock, self._connect() as conn:
+            ws_row = conn.execute("SELECT * FROM workspaces WHERE name = ?", (ws,)).fetchone()
+            scans = conn.execute(
+                "SELECT * FROM scans WHERE workspace = ? ORDER BY created_at DESC",
+                (ws,),
+            ).fetchall()
+            if not ws_row and not scans:
+                return None
+
+            latest_done = {}
+            for s in scans:
+                dom = s["domain"] or s["target"]
+                if s["status"] == "done" and dom not in latest_done:
+                    latest_done[dom] = self._row_to_scan(s)
+
+            triage_map = {r["fingerprint"]: dict(r) for r in conn.execute("SELECT * FROM triage").fetchall()}
+            suppressed_states = {"false_positive", "accepted_risk"}
+
+            consolidated = []
+            seen_fp = set()
+            target_summaries = []
+            for dom, sc in sorted(latest_done.items()):
+                f_rows = conn.execute("SELECT * FROM findings WHERE scan_id = ?", (sc["id"],)).fetchall()
+                active_for_dom = []
+                for fr in f_rows:
+                    item = dict(fr)
+                    fp = item.get("fingerprint") or ""
+                    t_st = (triage_map.get(fp) or {}).get("status", "open")
+                    if t_st in suppressed_states:
+                        continue
+                    item["target_domain"] = dom
+                    active_for_dom.append(item)
+                    if fp not in seen_fp:
+                        seen_fp.add(fp)
+                        consolidated.append(item)
+                dom_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+                for f in active_for_dom:
+                    sv = str(f.get("severity", "INFO")).upper()
+                    if sv in dom_counts:
+                        dom_counts[sv] += 1
+                target_summaries.append({
+                    "domain": dom,
+                    "scan_id": sc["id"],
+                    "url": sc["url"],
+                    "last_scan_at": sc["created"],
+                    "counts": dom_counts,
+                    "risk_score": compute_risk_score(dom_counts),
+                    "total_findings": len(active_for_dom),
+                })
+
+        sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+        consolidated.sort(key=lambda f: sev_order.get(str(f.get("severity", "INFO")).upper(), 5))
+        total_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+        for f in consolidated:
+            sv = str(f.get("severity", "INFO")).upper()
+            if sv in total_counts:
+                total_counts[sv] += 1
+        target_summaries.sort(key=lambda t: (-t["risk_score"], t["domain"]))
+
+        return {
+            "name": ws,
+            "description": (ws_row["description"] or "") if ws_row else "",
+            "scan_count": len(scans),
+            "target_count": len(target_summaries),
+            "targets": target_summaries,
+            "counts": total_counts,
+            "risk_score": compute_risk_score(total_counts),
+            "total_findings": len(consolidated),
+            "findings": consolidated,
+        }
 
     # ------------------------------------------------------------------ scans
     def save_scan(
@@ -147,20 +355,27 @@ class SentinelStore:
         created_at: float = None,
         started_at: float = None,
         finished_at: float = None,
+        workspace: str = DEFAULT_WORKSPACE,
     ):
         now = time.time()
+        ws = normalize_workspace(workspace)
         risk = compute_risk_score(counts)
         with self._lock, self._connect() as conn:
             conn.execute(
+                "INSERT OR IGNORE INTO workspaces (name, description, created_at, updated_at) VALUES (?, '', ?, ?)",
+                (ws, now, now),
+            )
+            conn.execute(
                 """
                 INSERT OR REPLACE INTO scans
-                    (id, target, domain, url, status, modules_json, options_json,
+                    (id, workspace, target, domain, url, status, modules_json, options_json,
                      counts_json, telemetry_json, risk_score, saved_files_json, error,
                      created_at, started_at, finished_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     scan_id,
+                    ws,
                     target,
                     domain,
                     url,
@@ -205,8 +420,10 @@ class SentinelStore:
                 )
 
     def _row_to_scan(self, row: sqlite3.Row) -> dict:
+        keys = row.keys()
         return {
             "id": row["id"],
+            "workspace": row["workspace"] if "workspace" in keys and row["workspace"] else DEFAULT_WORKSPACE,
             "target": row["target"],
             "domain": row["domain"],
             "url": row["url"],
@@ -223,18 +440,21 @@ class SentinelStore:
             "finished": row["finished_at"],
         }
 
-    def list_scans(self, limit: int = 100, domain: str = None) -> list:
+    def list_scans(self, limit: int = 100, domain: str = None, workspace: str = None) -> list:
+        clauses, params = [], []
+        if workspace:
+            clauses.append("workspace = ?")
+            params.append(normalize_workspace(workspace))
+        if domain:
+            clauses.append("domain = ?")
+            params.append(domain)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
         with self._lock, self._connect() as conn:
-            if domain:
-                cur = conn.execute(
-                    "SELECT * FROM scans WHERE domain = ? ORDER BY created_at DESC LIMIT ?",
-                    (domain, limit),
-                )
-            else:
-                cur = conn.execute(
-                    "SELECT * FROM scans ORDER BY created_at DESC LIMIT ?",
-                    (limit,),
-                )
+            cur = conn.execute(
+                f"SELECT * FROM scans {where} ORDER BY created_at DESC LIMIT ?",
+                tuple(params),
+            )
             return [self._row_to_scan(r) for r in cur.fetchall()]
 
     def get_scan(self, scan_id: str):
@@ -267,28 +487,30 @@ class SentinelStore:
             f_rows = conn.execute("SELECT * FROM findings WHERE scan_id = ?", (row["id"],)).fetchall()
             return [dict(fr) for fr in f_rows]
 
-    def get_trends(self, domain: str = None, limit: int = 30) -> list:
+    def get_trends(self, domain: str = None, limit: int = 30, workspace: str = None) -> list:
         """Return chronological risk_score and severity counts for charting."""
+        clauses, params = ["status = 'done'"], []
+        if workspace:
+            clauses.append("workspace = ?")
+            params.append(normalize_workspace(workspace))
+        if domain:
+            clauses.append("domain = ?")
+            params.append(domain)
+        where = "WHERE " + " AND ".join(clauses)
+        params.append(limit)
         with self._lock, self._connect() as conn:
-            if domain:
-                cur = conn.execute(
-                    """SELECT id, domain, target, risk_score, counts_json, created_at, status
-                       FROM scans WHERE domain = ? AND status = 'done'
-                       ORDER BY created_at DESC LIMIT ?""",
-                    (domain, limit),
-                )
-            else:
-                cur = conn.execute(
-                    """SELECT id, domain, target, risk_score, counts_json, created_at, status
-                       FROM scans WHERE status = 'done'
-                       ORDER BY created_at DESC LIMIT ?""",
-                    (limit,),
-                )
+            cur = conn.execute(
+                f"""SELECT id, workspace, domain, target, risk_score, counts_json, created_at, status
+                    FROM scans {where}
+                    ORDER BY created_at DESC LIMIT ?""",
+                tuple(params),
+            )
             points = []
             for r in reversed(cur.fetchall()):
                 counts = json.loads(r["counts_json"] or "{}")
                 points.append({
                     "id": r["id"],
+                    "workspace": r["workspace"] or DEFAULT_WORKSPACE,
                     "domain": r["domain"],
                     "target": r["target"],
                     "risk_score": r["risk_score"] or 0,
@@ -336,21 +558,28 @@ class SentinelStore:
         options: dict = None,
         notify_channels: list = None,
         enabled: bool = True,
+        workspace: str = DEFAULT_WORKSPACE,
     ) -> dict:
         sid = uuid.uuid4().hex[:12]
+        ws = normalize_workspace(workspace)
         interval = max(1, min(int(interval_minutes or 60), 43200))
         now = time.time()
         next_run = now + (interval * 60)
         with self._lock, self._connect() as conn:
             conn.execute(
+                "INSERT OR IGNORE INTO workspaces (name, description, created_at, updated_at) VALUES (?, '', ?, ?)",
+                (ws, now, now),
+            )
+            conn.execute(
                 """
                 INSERT INTO schedules
-                    (id, target, modules_json, options_json, interval_minutes,
+                    (id, workspace, target, modules_json, options_json, interval_minutes,
                      notify_channels_json, enabled, created_at, last_run_at, next_run_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
                 """,
                 (
                     sid,
+                    ws,
                     target,
                     json.dumps(modules or []),
                     json.dumps(options or {}, default=str),
@@ -364,8 +593,10 @@ class SentinelStore:
         return self.get_schedule(sid)
 
     def _row_to_schedule(self, row: sqlite3.Row) -> dict:
+        keys = row.keys()
         return {
             "id": row["id"],
+            "workspace": row["workspace"] if "workspace" in keys and row["workspace"] else DEFAULT_WORKSPACE,
             "target": row["target"],
             "modules": json.loads(row["modules_json"] or "[]"),
             "options": json.loads(row["options_json"] or "{}"),
@@ -379,9 +610,15 @@ class SentinelStore:
             "last_diff": json.loads(row["last_diff_json"]) if row["last_diff_json"] else None,
         }
 
-    def list_schedules(self) -> list:
+    def list_schedules(self, workspace: str = None) -> list:
         with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM schedules ORDER BY created_at DESC").fetchall()
+            if workspace:
+                rows = conn.execute(
+                    "SELECT * FROM schedules WHERE workspace = ? ORDER BY created_at DESC",
+                    (normalize_workspace(workspace),),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM schedules ORDER BY created_at DESC").fetchall()
             return [self._row_to_schedule(r) for r in rows]
 
     def get_schedule(self, schedule_id: str):

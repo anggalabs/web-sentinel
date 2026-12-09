@@ -4,27 +4,26 @@
 > Read this first at session start. Updated automatically before ending any session/turn that changes files.
 
 ## Snapshot
-- **Version / Branch**: `v5.3.0` released on `master` (tag `v5.3.0` -> GitHub, PyPI & GHCR Docker)
-- **Last Verified**: `2026-12-09` (`105/105 tests OK`, `63/63 templates valid`, `0 ResourceWarnings`)
-- **Last Session**: `2026-12-09 23:20 WIB` | Agent: `Gemini (Antigravity)` | Device: `Termux-Android`
+- **Version / Branch**: **`v5.4.0`** released on `master` (GitHub + PyPI + GHCR Docker)
+- **Last Verified**: `2026-12-10` (`115/115 tests OK`, `63/63 templates valid`, `0 ResourceWarnings`)
+- **Last Session**: `2026-12-10 00:35 WIB` | Agent: `Gemini (Antigravity)` | Device: `Termux-Android`
 
-## Completed in Last Session (Release `v5.3.0`: Stages 2–4)
-- **Stage 2 — Template Engine v4, Async HTTP & Scan Profiler (`core/dsl.py`, `core/async_http.py`, `core/profiler.py`, `modules/templates_scanner.py`, `modules/web_prober.py`, `templates/`)**:
-  - Safe zero-`eval` AST `dsl` matchers + `payloads` matrix (`batteringram`/`pitchfork`/`clusterbomb`) + 3 defensive v4 YAML templates (**63 bundled rules**).
-  - Pure-stdlib `asyncio` HTTP worker (`--async-http`) + `ScanProfiler` (`--profile-scan`) across CLI, JSON/MD/HTML reports, and Web Dashboard.
-- **Stage 3 — Async Fuzzer/Crawler, Executive Diff Exporters & Curated Template Packs (`modules/fuzzer.py`, `modules/crawler.py`, `core/diff.py`, `modules/templates_scanner.py`)**:
-  - Extended `--async-http` to Module 4 (BFS waves + JS/SourceMap batches) and Module 5 (Soft-404/SPA-safe fuzzer).
-  - Executive HTML / PR Markdown / Delta SARIF 2.1.0 diff exporters (`--diff`, `--diff-reports`, `--fail-on-new`, `/api/reports/<name>/diff/export`) + 8 curated Template Packs (`--template-pack`, `--list-packs`, `/api/templates/packs`).
-- **Stage 4 — CI Step Summary, GitHub Action v5.3 & SQLite History Diff (`core/reporter.py`, `sentinel.py`, `action.yml`, `webui/`)**:
-  - Added `--summary-md` / `--github-summary` (`Reporter.render_ci_summary` / `save_ci_summary`) and upgraded `action.yml` with safe `env:` inputs (`profile`, `template-packs`, `async-http`, `diff-baseline`, `fail-on-new`, `step-summary`), Delta SARIF upload, and structured outputs.
-  - Added `GET /api/history/<id>`, `GET /api/history/diff`, `GET /api/history/diff/export` (triage-aware) + interactive SQLite History Diff panel & Engine v4 Template Card badges in `webui/static/app.js`.
-- Bumped version to `5.3.0` (`pyproject.toml`, `core/config.py`, `README.md`, `CHANGELOG.md`, `AGENTS.md`) and pushed `master` + tag `v5.3.0`.
+## Completed in Last Session (`v5.4.0` — Stages 5–8)
+- **Stage 5 — Multi-Target Workspaces & Cross-Module Correlation (`core/storage.py`, `core/reporter.py`, `sentinel.py`, `webui/`)**:
+  - SQLite `workspaces` table + idempotent `PRAGMA table_info` migration for `scans`/`schedules`, rollup Risk Score, CLI `--workspace`/`--list-workspaces`/`--workspace-report`, Web UI workspace switcher & export APIs, plus `correlate_cross_module_findings()` (`corroborated_by` + `✓ +Module` badges).
+- **Stage 6 — OpenAPI 3.1 Deep Resolver, Async Spec Discovery & WebSocket/gRPC-Web (`modules/api_audit.py`, `modules/crawler.py`)**:
+  - Cycle-safe chained `$ref`, `allOf`/`oneOf`/`anyOf`, nullable types, format-aware sample bodies, `webhooks` checks, async OpenAPI discovery, GraphQL `queries`/`mutations`, and passive WebSocket (`ws://`/`wss://`, `CWE-319`) & gRPC-Web discovery.
+- **Stage 7 — Program Scope Policy & Curated Wordlist Profiles (`core/scope.py`, `core/config.py`, `modules/fuzzer.py`)**:
+  - `ScopePolicy` (`--scope-file`, HackerOne syntax & JSON `in_scope`/`out_of_scope`) + 5 tech-adaptive `WORDLIST_PROFILES` (`quick`, `api`, `cloud`, `backup`, `full`, `--wordlist-profile`, `--list-wordlists`, `GET /api/wordlists/profiles`).
+- **Stage 8 — Fingerprint-Deduped Issue Tracker Exporter & Client Branding (`core/issues.py`, `core/reporter.py`, `core/diff.py`, `webui/`)**:
+  - `IssueExporter` for GitHub/GitLab/Jira (`<!-- ws-fp:<fp> -->` & `ws-fp-*` dedup, `--export-issues`, `--issues-min-severity`, `--issues-dry-run`, `--issues-from-report`, `POST /api/issues/export`) + HTML-escaped `--org-name`/`--report-title` branding.
+- Bumped `pyproject.toml` + `core/config.py` to `5.4.0`, finalized `CHANGELOG.md`/`README.md`/`AGENTS.md`, tagged `v5.4.0`, pushed to GitHub -> PyPI + GHCR.
 
 ## Next Up (Start Here)
 1. On Laptop or another device: `git pull` and run `python scripts/verify.py`.
-2. Next feature candidates (`v5.4.0`): Multi-target Workspace/Project grouping in SQLite & Web UI, Async DAST fast-check acceleration, or OpenAPI v3.1 / gRPC-Web discovery.
+2. Next roadmap candidates (`v5.5.0`): Plugin Marketplace / custom YAML pack loader, Webhook/Slack digest scheduler for Workspaces, or optional SARIF/CycloneDX SBOM correlation.
 
 ## Active Decisions & Environment Notes
-- **Action Security**: `action.yml` passes all inputs via `env: WS_*` variables (never raw `${{ inputs.* }}` inside shell `run:`).
-- **Diff & Sandbox Safety**: HTML diff escapes all cells; Web UI diff exports enforce `REPORT_CSP` (`sandbox;`); `core/async_http.py` cleans loops/sockets (`0 ResourceWarnings` on Python 3.14); `core/dsl.py` uses strict AST whitelist.
+- **Issue Deduplication**: `core/issues.py` queries open issues labeled `web-sentinel` and matches `<!-- ws-fp:<fp> -->` (GitHub/GitLab) or `ws-fp-<fp[:12]>` (Jira) to prevent duplicates.
+- **Branding & Migration Safety**: `--org-name`/`--report-title` strictly escaped with `html.escape(..., quote=True)`; SQLite migrations are idempotent via `PRAGMA table_info`.
 - **Auto-Handoff**: `.agents/hooks.json`, `.claude/settings.json`, and `.gemini/settings.json` enforce `HANDOFF.md` updates automatically.
