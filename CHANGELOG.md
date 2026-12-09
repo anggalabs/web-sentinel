@@ -5,6 +5,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 
 ## [Unreleased]
 
+## [5.5.1] - 2026-12-10 — Enterprise Web Dashboard & Universal Cross-Browser/Device Compatibility
+
+### Improved
+- **Enterprise Web Dashboard & Universal Cross-Browser/Device Compatibility (`webui/`)**:
+  - **Executive Overview (`#/overview`)**: Added pure-SVG Risk Score Radial Gauge, enterprise KPI strip, Severity Distribution bar, Quick Launch bar, Workspaces posture table, and recent activity feed.
+  - **Global Command Palette (`Ctrl+K`/`⌘K`) & Slide-Over Finding Inspector Drawer**: Instant fuzzy navigation across views, actions, scans, workspaces & reports; clicking any finding opens a full inspector drawer with PoC `curl`, corroboration tags, inline triage + note editor, and 1-click GitHub/GitLab/Jira export.
+  - **Hub & Ecosystem Workbench (`#/hub`) + Enhanced `#/monitor`**: Added visual Plugin Manager + 1-click `.py` scaffold, drag-and-drop HAR 1.2 / Burp XML Traffic Previewer (`POST /api/import/preview` → 1-click New Scan), Wordlist Profiles Explorer, Workspace Remediation Delta table, Scheduled Workspace Digests CRUD, SBOM download buttons, and native browser file pickers on New Scan.
+  - **Cross-Device & Cross-Browser Hardening**: Added Dark/Light WCAG-AA theme switcher, PWA `manifest.webmanifest`, strict `style-src 'self'` CSP compliance (zero inline `style:` attributes), explicit `.mod-card.checked` & non-native `<dialog>` fallbacks (older Safari/Firefox/WebViews), `kids()` fallback without `replaceChildren`, `100dvh` + `viewport-fit=cover` + `safe-area-inset-bottom`, iOS 16px anti-zoom inputs, `@media (hover: none)` always-visible copy buttons, adaptive tablet sidebar drawer + native-feel mobile 5-tab bottom bar, and `@media print` stylesheet.
+
 ## [5.5.0] - 2026-12-10 — CycloneDX 1.5 SBOM+VEX, Workspace Digests/Trends, Custom Packs/Plugin Hub & HAR/Burp Import
 
 ### Added

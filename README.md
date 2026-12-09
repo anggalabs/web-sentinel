@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-5.5.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.5.1-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -120,10 +120,14 @@ on Linux, macOS, Windows, and Termux (Android).
 - **Official Plugin SDK** (`--plugins-dir` / `web_sentinel.plugins`) for custom `AuditPlugin` modules.
 - **Config profiles** (`--config`) and **suppression baselines** (`--ignore`) respected by
   reports and `--fail-on`.
-- **Interactive web dashboard v3** (`--web`) with concurrent scans, real-time **SSE** live
-  console, instant cooperative cancel, capabilities indicator, Compliance Scorecard, Copy PoC
-  `curl`, checkpoint resume, finding triage, JSON+YAML Template Playground, optional
-  `--auth-token`, and SVG risk trend monitoring (`#/monitor`).
+- **Enterprise Interactive Web Dashboard** (`--web`, zero external CDN assets, PWA-ready):
+  Executive Security Posture Overview (`#/overview` with SVG Risk Gauge & KPIs), Global
+  **Command Palette (`Ctrl+K`/`⌘K`)**, **Dark/Light Theme**, **Slide-Over Finding Inspector
+  Drawer** (PoC `curl`, inline triage + notes & 1-click GitHub/GitLab/Jira issue export),
+  **Plugins/HAR-Burp/Wordlists Hub (`#/hub`)**, native file pickers, adaptive desktop/tablet
+  drawer + mobile bottom tab bar (`100dvh`, `safe-area-inset`, iOS anti-zoom, `@media print`),
+  concurrent scans, real-time **SSE** console, JSON+YAML Template Playground, optional
+  `--auth-token`, and Workspace Trends/Digests (`#/monitor`).
 - **Continuous monitoring** (`--watch <minutes>`) & notifications to Telegram, Discord, Slack,
   and Generic JSON Webhooks.
 

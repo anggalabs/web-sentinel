@@ -29,6 +29,14 @@
     refresh: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>',
     copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>',
     plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+    bell: '<svg viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+    search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+    sun: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+    moon: '<svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+    upload: '<svg viewBox="0 0 24 24"><path d="M12 15V3m0 0-4 4m4-4 4 4M4 19h16"/></svg>',
+    plug: '<svg viewBox="0 0 24 24"><path d="M12 22v-5M9 8V2M15 8V2M18 8v5a6 6 0 0 1-12 0V8z"/></svg>',
+    send: '<svg viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4 20-7z"/></svg>',
+    eye: '<svg viewBox="0 0 24 24"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>',
   };
 
   const state = { meta: null, viewer: null };
@@ -57,12 +65,52 @@
     }
     return node;
   }
-  /** replaceChildren that skips null/false (native one would print "null"). */
-  function kids(node, ...children) { node.replaceChildren(); return add(node, children); }
+  /** Cross-browser replaceChildren with fallback for Safari <14 / older WebViews. */
+  function kids(node, ...children) {
+    if (typeof node.replaceChildren === 'function') node.replaceChildren();
+    else while (node.firstChild) node.removeChild(node.firstChild);
+    return add(node, children);
+  }
   function icon(name) {
+    if (!ICONS[name]) return null;
     const s = el('span', { class: 'ic', 'aria-hidden': 'true' });
     s.innerHTML = ICONS[name]; // constant markup only
     return s.firstChild;
+  }
+  function openModal(dlg) {
+    if (!dlg) return;
+    if (typeof dlg.showModal === 'function') {
+      if (!dlg.open) {
+        try { dlg.showModal(); return; } catch { /* fallback */ }
+      } else return;
+    }
+    dlg.setAttribute('data-open', 'true');
+    dlg.setAttribute('open', '');
+  }
+  function closeModal(dlg) {
+    if (!dlg) return;
+    if (typeof dlg.close === 'function' && dlg.open) {
+      try { dlg.close(); } catch { /* ignore */ }
+    }
+    dlg.removeAttribute('data-open');
+    dlg.removeAttribute('open');
+  }
+  function isModalOpen(dlg) {
+    return !!(dlg && (dlg.open || dlg.getAttribute('data-open') === 'true'));
+  }
+  function fileLoadBtn(label, accept, onLoad) {
+    const inp = el('input', {
+      type: 'file', accept,
+      onchange: (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => { onLoad(String(reader.result || ''), file.name); e.target.value = ''; };
+        reader.onerror = () => toast('Gagal membaca file dari perangkat.', 'error');
+        reader.readAsText(file);
+      },
+    });
+    return el('label', { class: 'file-pick', title: `Muat file ${accept}` }, inp, label);
   }
   function btn(label, opts = {}) {
     const { kind = '', ico, size = '', ...rest } = opts;
@@ -276,10 +324,56 @@
     setTimeout(() => t.remove(), kind === 'error' ? 6000 : 3000);
   }
 
+  // ------------------------------------------------------------------ theme & responsive shell
+  const THEME_KEY = 'ws.theme.v1';
+  function getInitialTheme() {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch { /* ignore */ }
+    try {
+      if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) return 'light';
+    } catch { /* ignore */ }
+    return 'dark';
+  }
+  function applyTheme(theme) {
+    const t = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', t);
+    const metaTheme = document.getElementById('meta-theme-color');
+    if (metaTheme) metaTheme.setAttribute('content', t === 'light' ? '#f3f6fb' : '#0a0f1c');
+    const tbtn = document.getElementById('theme-toggle');
+    if (tbtn) {
+      kids(tbtn, icon(t === 'light' ? 'moon' : 'sun'));
+      tbtn.title = t === 'light' ? 'Beralih ke tema gelap' : 'Beralih ke tema terang';
+    }
+    try { localStorage.setItem(THEME_KEY, t); } catch { /* ignore */ }
+  }
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    applyTheme(cur === 'dark' ? 'light' : 'dark');
+  }
+  function setMobileNav(open) {
+    const sb = document.getElementById('sidebar');
+    const scrim = document.getElementById('nav-scrim');
+    const tog = document.getElementById('nav-toggle');
+    if (!sb) return;
+    sb.classList.toggle('open', !!open);
+    if (scrim) scrim.hidden = !open;
+    if (tog) tog.setAttribute('aria-expanded', open ? 'true' : 'false');
+    document.body.classList.toggle('no-scroll', !!open);
+  }
   function setServerState(online) {
     const node = document.getElementById('server-state');
-    node.className = `server-state ${online ? 'online' : 'offline'}`;
-    node.lastChild.textContent = online ? `Server aktif · v${state.meta?.version || ''}` : 'Server tidak terhubung';
+    if (node) {
+      node.className = `server-state ${online ? 'online' : 'offline'}`;
+      node.lastChild.textContent = online ? `Server aktif · v${state.meta?.version || ''}` : 'Server tidak terhubung';
+    }
+    const pill = document.getElementById('topbar-status');
+    if (pill) {
+      pill.className = `topbar-pill ${online ? 'online' : 'offline'}`;
+      const txt = pill.querySelector('.txt');
+      if (txt) txt.textContent = online ? `v${state.meta?.version || 'Online'}` : 'Offline';
+    }
   }
 
   function downloadBlob(name, text, type = 'application/json') {
@@ -290,7 +384,15 @@
   }
 
   function fileLinks(files) {
-    const order = [['html', 'HTML', 'external'], ['md', 'MD', 'download'], ['json', 'JSON', 'download'], ['sarif', 'SARIF', 'download'], ['xml', 'JUnit', 'download'], ['csv', 'CSV', 'download']];
+    const order = [
+      ['html', 'HTML', 'external'],
+      ['md', 'MD', 'download'],
+      ['json', 'JSON', 'download'],
+      ['sarif', 'SARIF', 'download'],
+      ['sbom', 'SBOM', 'download'],
+      ['xml', 'JUnit', 'download'],
+      ['csv', 'CSV', 'download'],
+    ];
     return el('span', { class: 'file-links' }, order.filter(([ext]) => files[ext]).map(([ext, label, ico]) => ext === 'html'
       ? linkBtn(label, withToken(`/reports/${encodeURIComponent(files[ext])}`), { ico, target: '_blank', rel: 'noopener', title: 'Buka laporan HTML di tab baru' })
       : linkBtn(label, withToken(`/reports/${encodeURIComponent(files[ext])}?dl=1`), { ico, title: `Unduh ${label}` })));
@@ -307,7 +409,17 @@
 
   // ------------------------------------------------------------------ router
   let teardown = null;
+  const NAV_TITLES = {
+    overview: 'Executive Overview',
+    new: 'Scan Baru',
+    scans: 'Pemindaian',
+    reports: 'Laporan Tersimpan',
+    templates: 'Template & Playground',
+    monitor: 'Monitoring & Workspaces',
+    hub: 'Hub · Plugins, Traffic & Wordlists',
+  };
   const routes = [
+    [/^#\/overview$/, viewOverview, 'overview'],
     [/^#\/new$/, viewNew, 'new'],
     [/^#\/scans$/, viewScans, 'scans'],
     [/^#\/scans\/([a-f0-9]{12})$/, (m, life) => viewScan(m[1], life), 'scans'],
@@ -315,24 +427,29 @@
     [/^#\/reports\/([^/]+)$/, (m, life) => viewReport(decodeURIComponent(m[1]), life), 'reports'],
     [/^#\/templates$/, viewTemplates, 'templates'],
     [/^#\/monitor$/, viewMonitor, 'monitor'],
+    [/^#\/hub$/, viewHub, 'hub'],
   ];
 
   function render() {
     if (teardown) { teardown(); teardown = null; }
     state.viewer = null;
-    const [hash, qs = ''] = (location.hash || '#/new').split('?');
+    setMobileNav(false);
+    closeFindingDrawer();
+    const [hash, qs = ''] = (location.hash || '#/overview').split('?');
     for (const [re, fn, nav] of routes) {
       const m = hash.match(re);
       if (!m) continue;
       const life = { alive: true, cleanups: [], on(f) { this.cleanups.push(f); }, path: hash, params: new URLSearchParams(qs) };
       teardown = () => { life.alive = false; life.cleanups.forEach((f) => f()); };
       document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === nav));
+      const tt = document.getElementById('topbar-title');
+      if (tt) tt.textContent = NAV_TITLES[nav] || 'Web-Sentinel';
       kids(app);
       window.scrollTo(0, 0);
       fn(m, life);
       return;
     }
-    location.replace('#/new');
+    location.replace('#/overview');
   }
 
   function poll(life, fn, interval) {
@@ -380,10 +497,12 @@
 
     // --- modules
     const checks = {};
+    const cardEls = {};
     const cards = meta.modules.map((m) => {
-      const input = el('input', { type: 'checkbox', value: m.id, checked: initialModules.has(m.id), onchange: refresh });
+      const isInit = initialModules.has(m.id);
+      const input = el('input', { type: 'checkbox', value: m.id, checked: isInit, onchange: refresh });
       checks[m.id] = input;
-      return el('label', { class: 'mod-card' }, input,
+      const card = el('label', { class: `mod-card ${isInit ? 'checked' : ''}` }, input,
         el('span', { class: 'mod-num' }, m.id),
         el('span', { class: 'mod-body' },
           el('span', { class: 'mod-name' }, m.name),
@@ -391,6 +510,8 @@
           el('span', { class: 'mod-tags' },
             el('span', { class: `tag tag-${m.kind}` }, KIND_LABEL[m.kind]),
             m.depends ? el('span', { class: 'tag' }, `butuh ${m.depends.join(', ')}`) : null)));
+      cardEls[m.id] = card;
+      return card;
     });
     const selected = () => meta.modules.map((m) => m.id).filter((id) => checks[id].checked);
     const setSelected = (ids) => { const s = new Set(ids); for (const id in checks) checks[id].checked = s.has(id); refresh(); };
@@ -432,9 +553,9 @@
       authprof2: el('textarea', { id: 'f-authprof2', rows: 2, placeholder: 'Path/JSON akun sekunder untuk BOLA/IDOR & differential AuthZ (Modul 12)', spellcheck: 'false' }),
       wordlist: el('input', { type: 'text', id: 'f-wordlist', placeholder: '/path/to/common.txt', value: prefs.wordlist || '', spellcheck: 'false' }),
       wlprof: el('select', { id: 'f-wlprof' },
-        el('option', { value: '', selected: !prefs.wlprof }, 'Default built-in (~95 paths)'),
-        ...(meta.wordlist_profiles || []).map((w) => el('option', { value: w.id, selected: prefs.wlprof === w.id }, `${w.id} — ${w.name} (${w.count} paths)`))),
-      scoperules: el('textarea', { id: 'f-scoperules', rows: 2, placeholder: '*.example.com\n!staging.example.com\n!/admin/delete*', spellcheck: 'false', value: prefs.scoperules || '' }),
+        el('option', { value: '', selected: !(prefill?.wordlist_profile || prefs.wlprof) }, 'Default built-in (~95 paths)'),
+        ...(meta.wordlist_profiles || []).map((w) => el('option', { value: w.id, selected: (prefill?.wordlist_profile || prefs.wlprof) === w.id }, `${w.id} — ${w.name} (${w.count} paths)`))),
+      scoperules: el('textarea', { id: 'f-scoperules', rows: 2, placeholder: '*.example.com\n!staging.example.com\n!/admin/delete*', spellcheck: 'false', value: prefill?.scope_rules || prefs.scoperules || '' }),
       orgname: el('input', { type: 'text', id: 'f-orgname', placeholder: 'Acme Corp (opsional untuk branding laporan)', value: prefs.orgname || '', spellcheck: 'false' }),
       reptitle: el('input', { type: 'text', id: 'f-reptitle', placeholder: 'Q4 External Security Assessment (opsional)', value: prefs.reptitle || '', spellcheck: 'false' }),
       tags: el('input', { type: 'text', id: 'f-tags', placeholder: 'api, cloud, php, exposure', value: prefs.tags || '', spellcheck: 'false' }),
@@ -443,8 +564,8 @@
       exclude: el('textarea', { id: 'f-exclude', rows: 2, placeholder: '/logout\n/admin/delete*', spellcheck: 'false', value: prefs.exclude || '' }),
       impsubs: el('textarea', { id: 'f-impsubs', rows: 2, placeholder: 'Path file subfinder.txt atau tempel 1 subdomain per baris', spellcheck: 'false' }),
       impurls: el('textarea', { id: 'f-impurls', rows: 2, placeholder: 'Path file gau.txt atau tempel 1 URL (http/https) per baris', spellcheck: 'false' }),
-      imphar: el('textarea', { id: 'f-imphar', rows: 2, placeholder: 'Path file .har lokal atau tempel JSON HAR 1.2 (DevTools)', spellcheck: 'false' }),
-      impburp: el('textarea', { id: 'f-impburp', rows: 2, placeholder: 'Path file burp.xml lokal atau tempel Burp Suite Save Items XML', spellcheck: 'false' }),
+      imphar: el('textarea', { id: 'f-imphar', rows: 2, placeholder: 'Path file .har lokal atau tempel JSON HAR 1.2 (DevTools)', spellcheck: 'false', value: prefill?.import_har || '' }),
+      impburp: el('textarea', { id: 'f-impburp', rows: 2, placeholder: 'Path file burp.xml lokal atau tempel Burp Suite Save Items XML', spellcheck: 'false', value: prefill?.import_burp || '' }),
       plugins: el('input', { type: 'text', id: 'f-plugins', placeholder: (meta.plugins || []).map((p) => p.id).join(', ') || 'Filter plugin ID (kosong = semua aktif)', value: prefs.plugins || '', spellcheck: 'false' }),
       oasturl: el('input', { type: 'text', id: 'f-oasturl', placeholder: 'https://oast.example.com/{{token}}', value: prefs.oasturl || '', spellcheck: 'false' }),
       oastpoll: el('input', { type: 'text', id: 'f-oastpoll', placeholder: 'https://oast.example.com/poll (opsional)', value: prefs.oastpoll || '', spellcheck: 'false' }),
@@ -465,11 +586,14 @@
         if (String(f.maxpages.value) === '60') f.maxpages.value = '30';
       }
     }
-    const fld = (id, label, input, hint) => el('div', { class: 'field' }, el('label', { for: id }, label), input, hint ? el('div', { class: 'hint' }, hint) : null);
+    const fld = (id, label, input, hint, extraHead = null) => el('div', { class: 'field' },
+      extraHead ? el('div', { class: 'field-head' }, el('label', { for: id }, label), extraHead) : el('label', { for: id }, label),
+      input,
+      hint ? el('div', { class: 'hint' }, hint) : null);
     const profileField = el('div', { class: 'fields-grid' },
       fld('f-profile', 'Profil Audit', f.profile, 'Bug Bounty menyaring noise informational/N/A dan memperluas batas crawl & subdomain.'),
       fld('f-workspace', 'Workspace / Project', f.workspace, 'Kelompokkan banyak target dalam 1 program SQLite untuk Risk Score & laporan konsolidasi.'));
-    const advanced = el('details', { class: 'advanced', open: !!(prefs.proxy || prefs.wordlist || prefs.exclude || prefs.tags || prefs.oasturl || prefs.oastlisten) },
+    const advanced = el('details', { class: 'advanced', open: !!(prefill?.import_har || prefill?.import_burp || prefill?.wordlist_profile || prefs.proxy || prefs.wordlist || prefs.exclude || prefs.tags || prefs.oasturl || prefs.oastlisten) },
       el('summary', {}, 'Opsi lanjutan', el('span', { class: 'muted small' }, '— threads, crawl, OAST, external import, auth profile, proxy')),
       el('div', { class: 'advanced-body' },
         el('div', { class: 'fields-grid' },
@@ -501,10 +625,13 @@
         fld('f-impsubs', 'Import Subdomains (subfinder/amass)', f.impsubs, 'Path file lokal atau tempel daftar subdomain (1 per baris).'),
         fld('f-impurls', 'Import URLs (katana/gau/waymore)', f.impurls, 'Path file lokal atau tempel daftar URL (1 per baris) untuk DAST & AuthZ.'),
         el('div', { class: 'fields-grid' },
-          fld('f-imphar', 'Import Browser HAR 1.2', f.imphar, 'Ekstrak endpoint terautentikasi, form, JSON API & JWT. Tidak disimpan di browser.'),
-          fld('f-impburp', 'Import Burp Suite XML', f.impburp, 'Ekstrak request base64/raw dari Burp Save Items XML. Tidak disimpan di browser.')),
+          fld('f-imphar', 'Import Browser HAR 1.2', f.imphar, 'Ekstrak endpoint terautentikasi, form, JSON API & JWT. Tidak disimpan di browser.',
+            fileLoadBtn('Pilih .har', '.har,.json', (txt, nm) => { f.imphar.value = txt; toast(`HAR dimuat: ${nm}`, 'ok'); })),
+          fld('f-impburp', 'Import Burp Suite XML', f.impburp, 'Ekstrak request base64/raw dari Burp Save Items XML. Tidak disimpan di browser.',
+            fileLoadBtn('Pilih .xml', '.xml', (txt, nm) => { f.impburp.value = txt; toast(`Burp XML dimuat: ${nm}`, 'ok'); }))),
         fld('f-plugins', 'Filter AuditPlugin (opsional)', f.plugins, 'Pisahkan koma ID plugin yang ingin dijalankan; kosongkan untuk menjalankan semua plugin terdaftar.'),
-        fld('f-scoperules', 'Program Scope Rules (HackerOne / JSON)', f.scoperules, 'Aturan in-scope (*.example.com) & out-of-scope (!staging.example.com, !/logout) atau path file scope.'),
+        fld('f-scoperules', 'Program Scope Rules (HackerOne / JSON)', f.scoperules, 'Aturan in-scope (*.example.com) & out-of-scope (!staging.example.com, !/logout) atau path file scope.',
+          fileLoadBtn('Pilih file', '.txt,.json', (txt, nm) => { f.scoperules.value = txt; toast(`Scope dimuat: ${nm}`, 'ok'); })),
         fld('f-exclude', 'Scope exclude', f.exclude, 'Glob/prefix path yang dilewati crawler & DAST. Satu per baris.'),
         el('label', { class: 'checkline', for: 'f-blind' }, f.blind,
           el('span', {}, 'Aktifkan uji blind time-based (SQLi & command injection). ',
@@ -547,6 +674,9 @@
       el('div', { class: 'submit-bar' }, summary, el('span', { class: 'actions' }, el('span', { class: 'muted small' }, el('kbd', {}, 'Ctrl'), ' + ', el('kbd', {}, 'Enter')), ' ', submit)));
 
     function refresh() {
+      for (const id in checks) {
+        if (cardEls[id]) cardEls[id].classList.toggle('checked', checks[id].checked);
+      }
       const sel = selected();
       const s = new Set(sel);
       presetBtns.forEach((b, i) => {
@@ -1188,9 +1318,12 @@
         return el('tr', { class: isSup ? 'suppressed-row' : '' },
           el('td', {}, sevBadge(f.severity)),
           el('td', {},
-            el('strong', {}, f.title),
+            el('button', {
+              type: 'button', class: 'finding-link', title: 'Buka Inspektor Temuan',
+              onclick: () => openFindingDrawer(f, { onUpdate: drawTable, openModule }),
+            }, f.title),
             (Array.isArray(f.corroborated_by) && f.corroborated_by.length)
-              ? el('div', { class: 'chips', style: 'margin-top:4px' },
+              ? el('div', { class: 'chips mt-xs' },
                   ...f.corroborated_by.map((m) => el('span', { class: 'chip good' }, `✓ +${m}`)))
               : null),
           el('td', { class: 'nowrap' }, el('button', { type: 'button', class: 'link-btn', title: 'Buka hasil modul', onclick: () => openModule(f.module) }, f.module)),
@@ -1958,16 +2091,21 @@
         el('span', { class: 'muted small' }, 'Hanya mengirim notifikasi jika ditemukan temuan baru atau regresi dibanding scan sebelumnya.'),
         btn('Simpan Jadwal', { kind: 'primary', type: 'submit', ico: 'plus' })));
 
+    const wsRemBox = el('div', { class: 'card stack', hidden: true });
+    const digestCard = el('div', { class: 'card stack' });
+
     app.append(el('div', { class: 'page' },
-      pageHead({ title: 'Monitoring, Workspaces & Tren Risiko', sub: 'Pengelompokan project multi-target, grafik tren risiko SQLite, perbandingan lintas-scan, dan jadwal monitoring otomatis.',
+      pageHead({ title: 'Monitoring, Workspaces & Tren Risiko', sub: 'Pengelompokan project multi-target, grafik tren risiko SQLite, delta remediasi, jadwal monitoring & workspace digest.',
         actions: [
           btn('Ekspor .websentinel-ignore.json', { ico: 'download', onclick: exportIgnoreFromUi }),
           btn('Muat ulang', { ico: 'refresh', onclick: loadAll }),
         ] }),
       wsCard,
+      wsRemBox,
       trendBox,
       schedForm,
       el('div', { class: 'card stack' }, el('h3', {}, 'Jadwal Aktif'), schedList),
+      digestCard,
       histDiffCard,
       histDiffOut,
       histBox));
@@ -1976,12 +2114,15 @@
       try {
         const wsQ = activeWorkspace ? `&workspace=${encodeURIComponent(activeWorkspace)}` : '';
         const wsOnly = activeWorkspace ? `?workspace=${encodeURIComponent(activeWorkspace)}` : '';
-        const [wsRes, tr, sc, hi] = await Promise.all([
+        const reqs = [
           api('/api/workspaces'),
           api(`/api/trends?limit=30${wsQ}`),
           api(`/api/schedules${wsOnly}`),
           api(`/api/history?limit=40${wsQ}`),
-        ]);
+          api(`/api/digests${wsOnly}`),
+        ];
+        if (activeWorkspace) reqs.push(api(`/api/workspaces/${encodeURIComponent(activeWorkspace)}/trends`).catch(() => null));
+        const [wsRes, tr, sc, hi, dgRes, wsTrends] = await Promise.all(reqs);
         if (!life.alive) return;
 
         const wsList = wsRes.workspaces || [];
@@ -2027,6 +2168,64 @@
             } })));
 
         kids(trendBox, el('h3', {}, `Tren Risk Score${activeWorkspace ? ` (${activeWorkspace})` : ' (SQLite)'}`), renderTrendSvg(tr.points || []));
+
+        if (activeWorkspace && wsTrends && Array.isArray(wsTrends.targets_delta)) {
+          const rem = wsTrends.remediation_summary || {};
+          const sign = (rem.net_risk_delta || 0) > 0 ? '+' : '';
+          kids(wsRemBox,
+            el('div', { class: 'card-title' },
+              el('h3', {}, `Delta Remediasi Workspace · ${activeWorkspace}`),
+              el('div', { class: 'chips' },
+                el('span', { class: 'chip bad' }, `+${rem.total_new || 0} baru`),
+                el('span', { class: 'chip good' }, `-${rem.total_fixed || 0} diperbaiki`),
+                el('span', { class: 'chip warn' }, `${rem.total_regressed || 0} regresi`),
+                el('span', { class: 'chip' }, `Net Risk ${sign}${rem.net_risk_delta || 0}`))),
+            wsTrends.targets_delta.length
+              ? dataTable(['Domain', 'Prev Risk', 'Curr Risk', 'Delta', 'Baru', 'Fixed', 'Regresi'], wsTrends.targets_delta.map((td) => [
+                mono(td.domain), String(td.previous_risk_score), riskBadge(td.current_risk_score),
+                el('span', { class: `chip ${td.risk_delta > 0 ? 'bad' : td.risk_delta < 0 ? 'good' : ''}` }, `${td.risk_delta > 0 ? '+' : ''}${td.risk_delta}`),
+                `+${td.new}`, `-${td.fixed}`, String(td.regressed),
+              ]))
+              : el('span', { class: 'muted small' }, 'Belum ada scan selesai pada workspace ini.'));
+          wsRemBox.hidden = false;
+        } else {
+          wsRemBox.hidden = true;
+          kids(wsRemBox);
+        }
+
+        // Scheduled Workspace Digests card
+        const dWsInp = el('input', { type: 'text', value: activeWorkspace || 'default', placeholder: 'workspace', spellcheck: 'false' });
+        const dIntInp = el('input', { type: 'number', min: 5, max: 43200, value: '1440' });
+        const dChanInp = el('input', { type: 'text', placeholder: 'slack, discord, telegram, webhook', spellcheck: 'false' });
+        const digests = (dgRes && dgRes.digests) || [];
+        kids(digestCard,
+          el('h3', {}, 'Jadwal Workspace Digest Otomatis'),
+          el('div', { class: 'fields-grid' },
+            el('div', { class: 'field' }, el('label', {}, 'Workspace'), dWsInp),
+            el('div', { class: 'field' }, el('label', {}, 'Interval (menit)'), dIntInp),
+            el('div', { class: 'field' }, el('label', {}, 'Channel Notifikasi'), dChanInp)),
+          el('div', { class: 'submit-bar' },
+            el('span', { class: 'muted small' }, 'Kirim ringkasan konsolidasi multi-target secara berkala.'),
+            btn('Tambah Digest', { size: 'sm', kind: 'primary', ico: 'bell', onclick: async () => {
+              try {
+                await api('/api/digests', {
+                  method: 'POST',
+                  body: { workspace: dWsInp.value.trim() || 'default', interval_minutes: Number(dIntInp.value) || 1440, notify_channels: dChanInp.value },
+                });
+                toast('Jadwal digest tersimpan', 'ok');
+                loadAll();
+              } catch (err) { toast(err.message, 'error'); }
+            } })),
+          digests.length
+            ? dataTable(['Workspace', 'Interval', 'Channel', 'Terkirim Terakhir', 'Aksi'], digests.map((dg) => [
+              mono(dg.workspace), `${dg.interval_minutes} mnt`, chips(dg.notify_channels),
+              dg.last_sent_at ? ago(dg.last_sent_at) : 'Belum pernah',
+              btn('Hapus', { size: 'sm', kind: 'danger', onclick: async () => {
+                try { await api(`/api/digests/${dg.id}`, { method: 'DELETE' }); toast('Digest dihapus', 'ok'); loadAll(); }
+                catch (err) { toast(err.message, 'error'); }
+              } }),
+            ]))
+            : el('span', { class: 'muted small' }, 'Belum ada jadwal digest workspace.'));
 
         const schedules = sc.schedules || [];
         kids(schedList, schedules.length
@@ -2116,17 +2315,563 @@
       el('details', {}, el('summary', {}, 'Lihat JSON'), el('pre', { class: 'json' }, JSON.stringify(t, null, 2))));
   }
 
-  // ================================================================== global status & keys
+  // ================================================================== SLIDE-OVER FINDING INSPECTOR
+  function closeFindingDrawer() {
+    const dr = document.getElementById('finding-drawer');
+    const sc = document.getElementById('drawer-scrim');
+    if (dr) dr.hidden = true;
+    if (sc) sc.hidden = true;
+    document.body.classList.remove('no-scroll');
+  }
+
+  function openFindingDrawer(f, { onUpdate, openModule } = {}) {
+    const dr = document.getElementById('finding-drawer');
+    const sc = document.getElementById('drawer-scrim');
+    const sevEl = document.getElementById('drawer-sev');
+    const titleEl = document.getElementById('drawer-title');
+    const bodyEl = document.getElementById('drawer-body');
+    if (!dr || !bodyEl) return;
+
+    kids(sevEl,
+      el('div', { class: 'chips' },
+        sevBadge(f.severity),
+        f.confidence ? el('span', { class: 'tag' }, f.confidence) : null,
+        f.cvss_score ? el('span', { class: 'ref-tag' }, `CVSS ${f.cvss_score}`) : null,
+        f.module ? el('button', { type: 'button', class: 'ref-tag', onclick: () => { closeFindingDrawer(); if (openModule) openModule(f.module); } }, f.module) : null));
+    titleEl.textContent = f.title || 'Temuan Keamanan';
+
+    const blocks = [];
+    blocks.push(el('div', { class: 'drawer-block' }, el('h4', {}, 'Lokasi Target'), copyable(f.location || '-')));
+
+    if (f.owasp || f.owasp_api || f.asvs || f.cwe) {
+      blocks.push(el('div', { class: 'drawer-block' }, el('h4', {}, 'Kepatuhan & Klasifikasi'), refCell(f)));
+    }
+    if (Array.isArray(f.corroborated_by) && f.corroborated_by.length) {
+      blocks.push(el('div', { class: 'drawer-block' }, el('h4', {}, 'Koroborasi Lintas-Modul'),
+        el('div', { class: 'chips' }, ...f.corroborated_by.map((m) => el('span', { class: 'chip good' }, `✓ +${m}`)))));
+    }
+    blocks.push(el('div', { class: 'drawer-block' }, el('h4', {}, 'Bukti & Detail'),
+      el('div', { class: 'small' }, f.detail || '-')));
+
+    if (f.poc_curl) {
+      blocks.push(el('div', { class: 'drawer-block' },
+        el('div', { class: 'field-head' }, el('h4', {}, 'Proof-of-Concept (curl)'),
+          btn('Salin PoC', { size: 'sm', ico: 'copy', onclick: () => copyText(f.poc_curl) })),
+        el('pre', { class: 'poc-pre' }, f.poc_curl)));
+    }
+    if (f.remediation) {
+      blocks.push(el('div', { class: 'drawer-block' }, el('h4', {}, 'Rekomendasi Perbaikan'),
+        el('div', { class: 'small' }, f.remediation),
+        ...(f.references || []).map((u) => el('div', { class: 'small' }, extLink(u, u)))));
+    }
+
+    if (f.fingerprint) {
+      const TRIAGE_OPTS = [['open', 'Open'], ['false_positive', 'False Positive'], ['accepted_risk', 'Accepted Risk'], ['fixed', 'Fixed']];
+      const stSel = el('select', { 'aria-label': 'Status triage' },
+        ...TRIAGE_OPTS.map(([v, lbl]) => el('option', { value: v, selected: (f.triage_status || 'open') === v }, lbl)));
+      const noteInp = el('textarea', { rows: 2, placeholder: 'Catatan triage / tiket remediasi…', value: f.triage_note || '' });
+      blocks.push(el('div', { class: 'card stack' },
+        el('div', { class: 'field-head' }, el('strong', { class: 'small' }, 'Triage & Baseline'), el('code', { class: 'small' }, f.fingerprint.slice(0, 12))),
+        el('div', { class: 'field' }, el('label', {}, 'Status'), stSel),
+        el('div', { class: 'field' }, el('label', {}, 'Catatan'), noteInp),
+        btn('Simpan Triage', { kind: 'primary', size: 'sm', onclick: async () => {
+          try {
+            await api('/api/triage', { method: 'POST', body: { fingerprint: f.fingerprint, status: stSel.value, note: noteInp.value.trim(), target: f.location || '' } });
+            f.triage_status = stSel.value;
+            f.triage_note = noteInp.value.trim();
+            f.suppressed = stSel.value === 'false_positive' || stSel.value === 'accepted_risk';
+            toast(`Triage disimpan: ${stSel.value}`, 'ok');
+            if (onUpdate) onUpdate();
+          } catch (err) { toast(err.message, 'error'); }
+        } })));
+    }
+
+    // 1-click Issue Tracker Export right from inspector
+    const provSel = el('select', { 'aria-label': 'Issue tracker provider' },
+      el('option', { value: 'github' }, 'GitHub Issues'),
+      el('option', { value: 'gitlab' }, 'GitLab Issues'),
+      el('option', { value: 'jira' }, 'Jira'));
+    const issOut = el('div', { class: 'small muted' });
+    async function runIssue(dryRun) {
+      issOut.textContent = 'Memproses…';
+      try {
+        const res = await api('/api/issues/export', {
+          method: 'POST',
+          body: {
+            provider: provSel.value,
+            target: f.location || 'target',
+            findings: [f],
+            min_severity: String(f.severity || 'low').toLowerCase(),
+            dry_run: dryRun,
+          },
+        });
+        issOut.textContent = dryRun
+          ? `Dry-run (${provSel.value}): eligible=${res.eligible}, preview=${(res.preview || []).length} tiket siap dibuat.`
+          : `Live (${provSel.value}): dibuat=${res.created_count}, duplikat dilewati=${res.skipped_duplicates}.`;
+        toast(dryRun ? 'Pratinjau tiket siap' : 'Ekspor issue selesai', 'ok');
+      } catch (err) {
+        issOut.textContent = err.message;
+        toast(err.message, 'error');
+      }
+    }
+    blocks.push(el('div', { class: 'card stack' },
+      el('strong', { class: 'small' }, 'Ekspor ke Issue Tracker (Deduped)'),
+      el('div', { class: 'toolbar' }, provSel,
+        btn('Dry-Run', { size: 'sm', ico: 'eye', onclick: () => runIssue(true) }),
+        btn('Buat Tiket', { size: 'sm', kind: 'primary', ico: 'send', onclick: () => runIssue(false) })),
+      issOut));
+
+    kids(bodyEl, ...blocks);
+    dr.hidden = false;
+    if (sc) sc.hidden = false;
+    document.body.classList.add('no-scroll');
+  }
+
+  // ================================================================== VIEW: Executive Overview (#/overview)
+  function renderRiskGaugeSvg(score) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 180 112');
+    svg.setAttribute('class', 'gauge-svg');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', `Skor Risiko ${score} dari 100`);
+
+    const s = Math.max(0, Math.min(100, Number(score || 0)));
+    const r = 68;
+    const len = Math.PI * r;
+    const dPath = 'M 22 92 A 68 68 0 0 1 158 92';
+    const color = s >= 70 ? 'var(--danger)' : s >= 35 ? 'var(--warn)' : 'var(--ok)';
+    const tier = s >= 70 ? 'Tinggi' : s >= 35 ? 'Sedang' : 'Rendah';
+
+    const track = document.createElementNS(ns, 'path');
+    track.setAttribute('d', dPath);
+    track.setAttribute('class', 'gauge-track');
+    svg.appendChild(track);
+
+    const fill = document.createElementNS(ns, 'path');
+    fill.setAttribute('d', dPath);
+    fill.setAttribute('class', 'gauge-fill');
+    fill.setAttribute('stroke', color);
+    fill.setAttribute('stroke-dasharray', String(len));
+    fill.setAttribute('stroke-dashoffset', String(len * (1 - s / 100)));
+    svg.appendChild(fill);
+
+    const txt = document.createElementNS(ns, 'text');
+    txt.setAttribute('x', '90'); txt.setAttribute('y', '78'); txt.setAttribute('text-anchor', 'middle');
+    txt.setAttribute('class', 'gauge-num');
+    txt.textContent = String(s);
+    svg.appendChild(txt);
+
+    const sub = document.createElementNS(ns, 'text');
+    sub.setAttribute('x', '90'); sub.setAttribute('y', '98'); sub.setAttribute('text-anchor', 'middle');
+    sub.setAttribute('class', 'gauge-sub');
+    sub.textContent = `RISK · ${tier}`;
+    svg.appendChild(sub);
+    return svg;
+  }
+
+  function viewOverview(_m, life) {
+    const heroBox = el('div', { class: 'overview-hero' }, el('div', { class: 'skeleton' }), el('div', { class: 'skeleton' }));
+    const distCard = el('div', { class: 'card stack' });
+    const trendCard = el('div', { class: 'card stack' });
+    const wsBox = el('div', { class: 'card stack' });
+    const recentBox = el('div', { class: 'card list-card' });
+
+    const quickInp = el('input', { type: 'text', placeholder: 'Mulai audit cepat: example.com atau https://api.site.com', spellcheck: 'false' });
+    const quickForm = el('form', { class: 'card stack', onsubmit: (e) => {
+      e.preventDefault();
+      const target = quickInp.value.trim();
+      if (!target) { location.hash = '#/new'; return; }
+      try { sessionStorage.setItem('ws.prefill', JSON.stringify({ target })); } catch { /* ignore */ }
+      location.hash = '#/new';
+    } },
+      el('div', { class: 'card-title' },
+        el('h3', {}, 'Quick Launch Audit'),
+        el('span', { class: 'muted small' }, 'Tekan Ctrl+K kapan saja untuk Command Palette')),
+      el('div', { class: 'quick-launch' },
+        quickInp,
+        btn('Konfigurasi Scan', { kind: 'primary', type: 'submit', ico: 'play' }),
+        btn('Bug Bounty Preset', { ico: 'search', onclick: () => {
+          const target = quickInp.value.trim();
+          try { sessionStorage.setItem('ws.prefill', JSON.stringify({ target, profile: 'bugbounty', modules: ['1', '3', '4', '5', '6', '7', '9', '11', '12'] })); } catch { /* ignore */ }
+          location.hash = '#/new';
+        } })));
+
+    app.append(el('div', { class: 'page' },
+      pageHead({
+        title: 'Executive Security Overview',
+        sub: 'Ringkasan postur keamanan lintas target, distribusi kerentanan, tren risiko, dan ekosistem audit.',
+        actions: [
+          btn('Scan Baru', { kind: 'primary', ico: 'plus', onclick: () => { location.hash = '#/new'; } }),
+          btn('Hub & Plugins', { ico: 'plug', onclick: () => { location.hash = '#/hub'; } }),
+        ],
+      }),
+      heroBox,
+      quickForm,
+      el('div', { class: 'grid-2' }, distCard, trendCard),
+      el('div', { class: 'grid-2' }, wsBox, recentBox)));
+
+    (async () => {
+      try {
+        const [wsRes, hiRes, trRes, jobsRes, plgRes] = await Promise.all([
+          api('/api/workspaces'),
+          api('/api/history?limit=25'),
+          api('/api/trends?limit=25'),
+          api('/api/jobs'),
+          api('/api/plugins').catch(() => ({ valid: [], errors: [] })),
+        ]);
+        if (!life.alive) return;
+
+        const workspaces = wsRes.workspaces || [];
+        const scans = hiRes.scans || [];
+        const jobs = jobsRes.jobs || [];
+        const activeJobs = jobs.filter((j) => j.status === 'running' || j.status === 'queued');
+
+        const agg = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, INFO: 0 };
+        let maxRisk = 0;
+        if (workspaces.length) {
+          workspaces.forEach((w) => {
+            maxRisk = Math.max(maxRisk, Number(w.risk_score || 0));
+            const c = w.counts || {};
+            SEVS.forEach((s) => { agg[s] += Number(c[s] || 0); });
+          });
+        } else if (scans.length) {
+          const last = scans[0];
+          maxRisk = Number(last.risk_score || 0);
+          const c = last.counts || {};
+          SEVS.forEach((s) => { agg[s] += Number(c[s] || 0); });
+        }
+        const totalFindings = SEVS.reduce((acc, s) => acc + agg[s], 0);
+        const critHigh = agg.CRITICAL + agg.HIGH;
+        const tplCount = state.meta?.template_count || 63;
+        const plugCount = (plgRes.valid || []).length;
+
+        kids(heroBox,
+          el('div', { class: 'gauge-box' },
+            renderRiskGaugeSvg(maxRisk),
+            el('div', { class: 'small muted' }, `${workspaces.length} workspace · ${scans.length} riwayat scan`)),
+          el('div', { class: 'kpi-grid' },
+            el('div', { class: `kpi ${critHigh ? 'tone-bad' : 'tone-good'}` },
+              el('span', { class: 'k' }, 'Critical & High'),
+              el('span', { class: 'v' }, String(critHigh)),
+              el('span', { class: 'sub' }, `${agg.CRITICAL} CRIT · ${agg.HIGH} HIGH`)),
+            el('div', { class: 'kpi tone-accent' },
+              el('span', { class: 'k' }, 'Total Temuan Aktif'),
+              el('span', { class: 'v' }, String(totalFindings)),
+              el('span', { class: 'sub' }, `${agg.MEDIUM} MED · ${agg.LOW} LOW · ${agg.INFO} INFO`)),
+            el('div', { class: `kpi ${activeJobs.length ? 'tone-warn' : ''}` },
+              el('span', { class: 'k' }, 'Aktivitas Scan'),
+              el('span', { class: 'v' }, String(activeJobs.length)),
+              el('span', { class: 'sub' }, activeJobs.length ? 'Sedang berjalan / antre' : `${jobs.length} sesi ini · ${scans.length} tersimpan`)),
+            el('div', { class: 'kpi tone-good' },
+              el('span', { class: 'k' }, 'Engine & Ekosistem'),
+              el('span', { class: 'v' }, `${tplCount}+`),
+              el('span', { class: 'sub' }, `Template v4 · ${plugCount} plugin aktif`))));
+
+        // Severity distribution bar
+        const bar = el('div', { class: 'sev-dist-bar' },
+          ...(totalFindings
+            ? SEVS.filter((s) => agg[s] > 0).map((s) => {
+                const seg = el('div', { class: `sev-dist-seg c-${s}`, title: `${s}: ${agg[s]}` });
+                seg.style.width = `${(agg[s] / totalFindings) * 100}%`;
+                return seg;
+              })
+            : []));
+        const legend = el('div', { class: 'sev-legend' },
+          ...SEVS.map((s) => el('span', { class: 'sev-legend-item' },
+            el('span', { class: `sev-legend-dot c-${s}` }),
+            el('strong', {}, s),
+            el('span', { class: 'muted' }, String(agg[s])))));
+        kids(distCard,
+          el('div', { class: 'card-title' }, el('h3', {}, 'Distribusi Severity Global'), el('a', { href: '#/reports', class: 'small' }, 'Lihat laporan →')),
+          totalFindings ? [bar, legend] : empty('Belum ada temuan terbuka', 'Jalankan scan pertama dari Quick Launch di atas atau halaman Scan Baru.', true));
+
+        kids(trendCard,
+          el('div', { class: 'card-title' }, el('h3', {}, 'Tren Risk Score Terbaru'), el('a', { href: '#/monitor', class: 'small' }, 'Detail monitoring →')),
+          renderTrendSvg(trRes.points || []));
+
+        kids(wsBox,
+          el('div', { class: 'card-title' }, el('h3', {}, 'Postur Workspaces'), el('a', { href: '#/monitor', class: 'small' }, 'Kelola →')),
+          workspaces.length
+            ? dataTable(['Workspace', 'Target', 'Risk', 'Temuan', 'Ekspor'], workspaces.slice(0, 6).map((w) => [
+              mono(w.name), String(w.target_count), riskBadge(w.risk_score), String(w.total_findings),
+              linkBtn('HTML', withToken(`/api/workspaces/${encodeURIComponent(w.name)}/export?format=html`), { size: 'sm', ico: 'download' }),
+            ]))
+            : empty('Belum ada workspace', 'Buat workspace di Monitoring atau saat memulai Scan Baru.'));
+
+        const mergedRecent = [
+          ...jobs.slice(0, 5).map((j) => ({ href: `#/scans/${j.id}`, title: j.domain || j.target, sub: `${STATUS_LABEL[j.status] || j.status} · ${ago(j.created)}`, badge: statusBadge(j.status), sev: miniSev(j.counts) })),
+          ...scans.filter((s) => !jobs.some((j) => j.id === s.id)).slice(0, 5).map((s) => ({ href: '#/monitor', title: s.domain || s.target, sub: `SQLite · ${s.workspace || 'default'} · ${ago(s.created)}`, badge: riskBadge(s.risk_score), sev: miniSev(s.counts) })),
+        ].slice(0, 6);
+        kids(recentBox,
+          el('div', { class: 'card-title' }, el('h3', {}, 'Aktivitas & Riwayat Terbaru'), el('a', { href: '#/scans', class: 'small' }, 'Semua scan →')),
+          ...(mergedRecent.length
+            ? mergedRecent.map((item) => el('a', { class: 'row', href: item.href },
+              el('div', { class: 'grow' }, el('span', { class: 't' }, item.title), el('span', { class: 's' }, item.sub)),
+              item.sev, item.badge))
+            : [el('div', { class: 'row' }, el('span', { class: 'muted small' }, 'Belum ada aktivitas scan.'))]));
+      } catch (err) {
+        if (life.alive) kids(heroBox, notice('error', err.message));
+      }
+    })();
+  }
+
+  // ================================================================== VIEW: Hub & Plugins (#/hub)
+  function viewHub(_m, life) {
+    const plugCard = el('div', { class: 'card stack' });
+    const trafficCard = el('div', { class: 'card stack' });
+    const wlCard = el('div', { class: 'card stack' });
+
+    // 1. Traffic Import Workbench (HAR 1.2 & Burp Suite XML)
+    const kindSel = el('select', { 'aria-label': 'Format traffic' },
+      el('option', { value: 'har' }, 'Browser HAR 1.2 (.har / JSON)'),
+      el('option', { value: 'burp' }, 'Burp Suite Save Items (.xml)'));
+    const rawTraffic = el('textarea', { rows: 6, placeholder: 'Tempel JSON HAR 1.2 atau Burp Suite XML di sini, atau pilih/tarik file ke kotak di atas…', spellcheck: 'false' });
+    const previewOut = el('div', { class: 'stack' });
+    let lastPreview = null;
+
+    const dropzone = el('div', { class: 'dropzone' },
+      el('div', { class: 'stack' },
+        el('strong', {}, 'Tarik & lepas file .har / .xml ke sini'),
+        el('div', { class: 'small muted' }, 'Seluruh parsing berjalan lokal — token rahasia tidak pernah dicatat ulang di log.'),
+        el('div', {}, fileLoadBtn('Pilih file .har atau .xml dari perangkat', '.har,.json,.xml', (txt, name) => {
+          rawTraffic.value = txt;
+          if (name.toLowerCase().endsWith('.xml') || txt.trim().startsWith('<')) kindSel.value = 'burp';
+          else kindSel.value = 'har';
+          toast(`File dimuat: ${name}`, 'ok');
+          runPreview();
+        }))));
+    dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (!file) return;
+      const r = new FileReader();
+      r.onload = () => {
+        const txt = String(r.result || '');
+        rawTraffic.value = txt;
+        kindSel.value = file.name.toLowerCase().endsWith('.xml') || txt.trim().startsWith('<') ? 'burp' : 'har';
+        toast(`File dimuat: ${file.name}`, 'ok');
+        runPreview();
+      };
+      r.readAsText(file);
+    });
+
+    async function runPreview() {
+      const content = rawTraffic.value.trim();
+      if (!content) { toast('Isi atau pilih file HAR / Burp XML terlebih dahulu.', 'error'); return; }
+      try {
+        const res = await api('/api/import/preview', { method: 'POST', body: { type: kindSel.value, content } });
+        lastPreview = { type: kindSel.value, content, summary: res };
+        const firstHost = (res.hosts && res.hosts[0]) || '';
+        kids(previewOut,
+          stats([
+            ['Requests', res.requests_parsed],
+            ['URLs', res.urls],
+            ['Forms', res.forms],
+            ['JSON Vectors', res.api_vectors, res.api_vectors ? 'good' : ''],
+            ['Params', res.params],
+            ['JWT Terdeteksi', res.tokens_detected, res.tokens_detected ? 'warn' : ''],
+          ]),
+          res.hosts && res.hosts.length ? el('div', { class: 'field' }, el('span', { class: 'field-label' }, 'Host Terdeteksi'), chips(res.hosts)) : null,
+          el('div', { class: 'actions' },
+            btn('Gunakan di Scan Baru (DAST + AuthZ)', { kind: 'primary', ico: 'play', onclick: () => {
+              const pre = {
+                target: firstHost,
+                modules: ['3', '4', '7', '9', '12'],
+                import_har: lastPreview.type === 'har' ? lastPreview.content : '',
+                import_burp: lastPreview.type === 'burp' ? lastPreview.content : '',
+              };
+              try { sessionStorage.setItem('ws.prefill', JSON.stringify(pre)); } catch { /* ignore */ }
+              location.hash = '#/new';
+            } })));
+        toast('Pratinjau traffic berhasil dianalisis', 'ok');
+      } catch (err) {
+        kids(previewOut, notice('error', err.message));
+      }
+    }
+
+    kids(trafficCard,
+      el('div', { class: 'card-title' }, el('h3', {}, 'HAR 1.2 & Burp Suite XML Traffic Workbench')),
+      dropzone,
+      el('div', { class: 'toolbar' }, kindSel, btn('Analisis & Pratinjau', { kind: 'primary', size: 'sm', ico: 'eye', onclick: runPreview })),
+      rawTraffic,
+      previewOut);
+
+    async function loadHub() {
+      try {
+        const [plgRes, wlRes] = await Promise.all([
+          api('/api/plugins'),
+          api('/api/wordlists/profiles'),
+        ]);
+        if (!life.alive) return;
+
+        // Plugins card + scaffold form
+        const pIdInp = el('input', { type: 'text', placeholder: 'custom_header_check', spellcheck: 'false' });
+        const pNameInp = el('input', { type: 'text', placeholder: 'Custom Header Audit (opsional)', spellcheck: 'false' });
+        const pKindSel = el('select', { 'aria-label': 'Jenis plugin' },
+          el('option', { value: 'passive' }, 'passive'),
+          el('option', { value: 'active' }, 'active'),
+          el('option', { value: 'intrusive' }, 'intrusive'));
+        const validPlugs = plgRes.valid || [];
+        const errPlugs = plgRes.errors || [];
+        const plugRows = [
+          ...validPlugs.map((p) => [mono(p.id), p.name, el('span', { class: `tag tag-${p.kind}` }, p.kind), sevBadge('SECURE'), el('code', {}, p.source || '-')]),
+          ...errPlugs.map((e) => [mono(e.id || '-'), '-', '-', sevBadge('ERROR'), `${e.source}: ${(e.errors || []).join('; ')}`]),
+        ];
+        kids(plugCard,
+          el('div', { class: 'card-title' },
+            el('h3', {}, `AuditPlugin Manager (${validPlugs.length} aktif${errPlugs.length ? `, ${errPlugs.length} error` : ''})`),
+            btn('Muat ulang', { size: 'sm', ico: 'refresh', onclick: loadHub })),
+          plugRows.length
+            ? dataTable(['Plugin ID', 'Nama', 'Tipe', 'Status', 'Sumber / Error'], plugRows)
+            : empty('Belum ada AuditPlugin terdaftar', 'Buat skeleton plugin baru di bawah atau jalankan server dengan --plugins-dir <folder>.'),
+          el('div', { class: 'fields-grid' },
+            el('div', { class: 'field' }, el('label', {}, 'ID Plugin Baru'), pIdInp),
+            el('div', { class: 'field' }, el('label', {}, 'Nama Tampilan'), pNameInp),
+            el('div', { class: 'field' }, el('label', {}, 'Tipe'), pKindSel)),
+          el('div', { class: 'submit-bar' },
+            el('span', { class: 'muted small' }, 'Generate starter class AuditPlugin (.py) siap pakai.'),
+            btn('Scaffold Plugin (.py)', { kind: 'primary', size: 'sm', ico: 'plus', onclick: async () => {
+              if (!pIdInp.value.trim()) { toast('Masukkan ID plugin terlebih dahulu.', 'error'); return; }
+              try {
+                const created = await api('/api/plugins/scaffold', {
+                  method: 'POST',
+                  body: { id: pIdInp.value.trim(), name: pNameInp.value.trim(), kind: pKindSel.value },
+                });
+                toast(`Plugin dibuat: ${created.path}`, 'ok');
+                pIdInp.value = ''; pNameInp.value = '';
+                loadHub();
+              } catch (err) { toast(err.message, 'error'); }
+            } })));
+
+        // Wordlist profiles explorer
+        const wprofs = wlRes.profiles || [];
+        kids(wlCard,
+          el('div', { class: 'card-title' }, el('h3', {}, `Curated Wordlist Profiles (${wprofs.length})`)),
+          dataTable(['Profile', 'Paths', 'Nama', 'Deskripsi', 'Aksi'], wprofs.map((w) => [
+            mono(w.id), String(w.count), w.name, w.description,
+            btn('Pakai di Scan', { size: 'sm', ico: 'play', onclick: () => {
+              try { sessionStorage.setItem('ws.prefill', JSON.stringify({ wordlist_profile: w.id, modules: ['3', '5', '7'] })); } catch { /* ignore */ }
+              location.hash = '#/new';
+            } }),
+          ])));
+      } catch (err) {
+        if (life.alive) kids(plugCard, notice('error', err.message));
+      }
+    }
+
+    app.append(el('div', { class: 'page' },
+      pageHead({
+        title: 'Hub · Plugins, Traffic Import & Wordlists',
+        sub: 'Kelola AuditPlugin kustom, pratinjau rekaman HAR/Burp sebelum audit, dan jelajahi profil wordlist kurasi.',
+      }),
+      trafficCard,
+      plugCard,
+      wlCard));
+    loadHub();
+  }
+
+  // ================================================================== GLOBAL COMMAND PALETTE (Ctrl+K)
+  const cmdState = { items: [], filtered: [], idx: 0 };
+  async function openCommandPalette() {
+    const dlg = document.getElementById('cmd-palette');
+    const inp = document.getElementById('cmd-input');
+    if (!dlg || !inp) return;
+    inp.value = '';
+    cmdState.idx = 0;
+
+    const baseItems = [
+      { group: 'Navigasi', label: 'Executive Overview', sub: '#/overview', run: () => { location.hash = '#/overview'; } },
+      { group: 'Navigasi', label: 'Scan Baru', sub: '#/new', run: () => { location.hash = '#/new'; } },
+      { group: 'Navigasi', label: 'Daftar Pemindaian', sub: '#/scans', run: () => { location.hash = '#/scans'; } },
+      { group: 'Navigasi', label: 'Laporan Tersimpan', sub: '#/reports', run: () => { location.hash = '#/reports'; } },
+      { group: 'Navigasi', label: 'Monitoring & Workspaces', sub: '#/monitor', run: () => { location.hash = '#/monitor'; } },
+      { group: 'Navigasi', label: 'Katalog Template & Playground', sub: '#/templates', run: () => { location.hash = '#/templates'; } },
+      { group: 'Navigasi', label: 'Hub · Plugins, HAR/Burp & Wordlists', sub: '#/hub', run: () => { location.hash = '#/hub'; } },
+      { group: 'Aksi Cepat', label: 'Ganti Tema Gelap / Terang', sub: 'Toggle dark/light theme', run: () => toggleTheme() },
+      { group: 'Aksi Cepat', label: 'Ekspor .websentinel-ignore.json', sub: 'Unduh baseline suppression dari Triage', run: () => exportIgnoreFromUi() },
+      { group: 'Aksi Cepat', label: 'Pintasan Keyboard', sub: 'Tampilkan daftar shortcut', run: () => openModal(document.getElementById('shortcuts')) },
+    ];
+    cmdState.items = baseItems;
+    drawCommandPalette();
+    openModal(dlg);
+    setTimeout(() => inp.focus(), 20);
+
+    try {
+      const [jobsRes, wsRes, repRes] = await Promise.all([
+        api('/api/jobs').catch(() => ({ jobs: [] })),
+        api('/api/workspaces').catch(() => ({ workspaces: [] })),
+        api('/api/reports').catch(() => ({ reports: [] })),
+      ]);
+      const dynamic = [];
+      (jobsRes.jobs || []).slice(0, 6).forEach((j) => dynamic.push({
+        group: 'Scan Terbaru', label: j.domain || j.target, sub: `${STATUS_LABEL[j.status] || j.status} · ${j.id}`,
+        run: () => { location.hash = `#/scans/${j.id}`; },
+      }));
+      (wsRes.workspaces || []).slice(0, 6).forEach((w) => dynamic.push({
+        group: 'Workspaces', label: w.name, sub: `${w.target_count} target · Risk ${w.risk_score}/100`,
+        run: () => { location.hash = '#/monitor'; },
+      }));
+      (repRes.reports || []).slice(0, 6).forEach((r) => {
+        if (r.files && r.files.json) {
+          dynamic.push({
+            group: 'Laporan', label: r.target || r.base, sub: r.files.json,
+            run: () => { location.hash = `#/reports/${encodeURIComponent(r.files.json)}`; },
+          });
+        }
+      });
+      cmdState.items = [...baseItems, ...dynamic];
+      if (isModalOpen(dlg)) drawCommandPalette();
+    } catch { /* keep base items */ }
+  }
+
+  function drawCommandPalette() {
+    const inp = document.getElementById('cmd-input');
+    const list = document.getElementById('cmd-list');
+    if (!inp || !list) return;
+    const q = inp.value.trim().toLowerCase();
+    cmdState.filtered = q
+      ? cmdState.items.filter((it) => `${it.group} ${it.label} ${it.sub}`.toLowerCase().includes(q))
+      : cmdState.items;
+    if (cmdState.idx >= cmdState.filtered.length) cmdState.idx = 0;
+
+    if (!cmdState.filtered.length) {
+      kids(list, el('div', { class: 'cmd-empty muted small' }, 'Tidak ada perintah yang cocok.'));
+      return;
+    }
+    const nodes = [];
+    let lastGroup = '';
+    cmdState.filtered.forEach((it, idx) => {
+      if (it.group !== lastGroup) {
+        lastGroup = it.group;
+        nodes.push(el('div', { class: 'cmd-group' }, it.group));
+      }
+      nodes.push(el('button', {
+        type: 'button', role: 'option',
+        class: `cmd-item ${idx === cmdState.idx ? 'selected' : ''}`,
+        onclick: () => { closeModal(document.getElementById('cmd-palette')); it.run(); },
+      }, el('span', {}, it.label), el('span', { class: 'cmd-sub' }, it.sub || '')));
+    });
+    kids(list, ...nodes);
+  }
+
+  // ================================================================== global status, controls & keys
   async function refreshStatus() {
     try {
       const s = await api('/api/status');
       state.lastStatus = s;
-      const badge = document.getElementById('nav-running');
       const runningN = s.running_count ?? (s.running ? 1 : 0);
       const n = runningN + s.queued;
-      badge.hidden = !n;
-      badge.textContent = n;
-      badge.title = runningN ? `Berjalan: ${runningN} scan${s.queued ? ` · ${s.queued} antre` : ''}` : '';
+      for (const id of ['nav-running', 'bnav-running']) {
+        const badge = document.getElementById(id);
+        if (!badge) continue;
+        badge.hidden = !n;
+        badge.textContent = n;
+        badge.title = runningN ? `Berjalan: ${runningN} scan${s.queued ? ` · ${s.queued} antre` : ''}` : '';
+      }
     } catch { /* indicator already updated */ }
   }
 
@@ -2135,26 +2880,74 @@
   }
 
   document.addEventListener('keydown', (e) => {
+    const cmdDlg = document.getElementById('cmd-palette');
+    const scDlg = document.getElementById('shortcuts');
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (isModalOpen(cmdDlg)) closeModal(cmdDlg);
+      else openCommandPalette();
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (isModalOpen(cmdDlg)) { closeModal(cmdDlg); return; }
+      if (isModalOpen(scDlg)) { closeModal(scDlg); return; }
+      const dr = document.getElementById('finding-drawer');
+      if (dr && !dr.hidden) { closeFindingDrawer(); return; }
+      const sb = document.getElementById('sidebar');
+      if (sb && sb.classList.contains('open')) { setMobileNav(false); return; }
+    }
+    if (isModalOpen(cmdDlg)) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); cmdState.idx = (cmdState.idx + 1) % Math.max(1, cmdState.filtered.length); drawCommandPalette(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); cmdState.idx = (cmdState.idx - 1 + Math.max(1, cmdState.filtered.length)) % Math.max(1, cmdState.filtered.length); drawCommandPalette(); }
+      else if (e.key === 'Enter' && cmdState.filtered[cmdState.idx]) {
+        e.preventDefault();
+        const chosen = cmdState.filtered[cmdState.idx];
+        closeModal(cmdDlg);
+        chosen.run();
+      }
+      return;
+    }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    const dlg = document.getElementById('shortcuts');
-    if (dlg.open) return;
+    if (isModalOpen(scDlg)) return;
     if (isTyping(e.target)) {
       if (e.key === 'Escape') e.target.blur();
       return;
     }
-    const go = { n: '#/new', s: '#/scans', r: '#/reports', t: '#/templates', m: '#/monitor' }[e.key.toLowerCase()];
+    const go = { o: '#/overview', n: '#/new', s: '#/scans', r: '#/reports', t: '#/templates', m: '#/monitor', h: '#/hub' }[e.key.toLowerCase()];
     if (go) { e.preventDefault(); location.hash = go; return; }
     if (e.key === '/') {
       const s = app.querySelector('[data-search]:not([hidden]), input[type=search]');
       if (s) { e.preventDefault(); s.focus(); }
       return;
     }
-    if (e.key === '?') { e.preventDefault(); dlg.showModal(); return; }
+    if (e.key === '?') { e.preventDefault(); openModal(scDlg); return; }
     if (/^[1-4]$/.test(e.key) && state.viewer) { e.preventDefault(); state.viewer.setTabIndex(Number(e.key) - 1); }
   });
 
-  document.getElementById('open-shortcuts').addEventListener('click', () => document.getElementById('shortcuts').showModal());
+  // Wire global shell controls safely
+  const bindClick = (id, fn) => { const n = document.getElementById(id); if (n) n.addEventListener('click', fn); };
+  bindClick('open-shortcuts', () => openModal(document.getElementById('shortcuts')));
+  bindClick('shortcuts-close', () => closeModal(document.getElementById('shortcuts')));
+  bindClick('open-cmd', openCommandPalette);
+  bindClick('theme-toggle', toggleTheme);
+  bindClick('sidebar-theme', () => { toggleTheme(); setMobileNav(false); });
+  bindClick('nav-toggle', () => setMobileNav(!document.getElementById('sidebar').classList.contains('open')));
+  bindClick('nav-close', () => setMobileNav(false));
+  bindClick('nav-scrim', () => setMobileNav(false));
+  bindClick('bnav-more', () => setMobileNav(!document.getElementById('sidebar').classList.contains('open')));
+  bindClick('drawer-close', closeFindingDrawer);
+  bindClick('drawer-scrim', closeFindingDrawer);
+
+  const cmdInpEl = document.getElementById('cmd-input');
+  if (cmdInpEl) cmdInpEl.addEventListener('input', () => { cmdState.idx = 0; drawCommandPalette(); });
+  for (const id of ['cmd-palette', 'shortcuts']) {
+    const dlg = document.getElementById(id);
+    if (dlg) dlg.addEventListener('click', (e) => { if (e.target === dlg) closeModal(dlg); });
+  }
+
   window.addEventListener('hashchange', render);
+  applyTheme(getInitialTheme());
 
   // ------------------------------------------------------------------ boot
   function renderAuthGate() {
@@ -2167,7 +2960,7 @@
       try {
         state.meta = await api('/api/meta');
         setServerState(true);
-        if (!location.hash) location.replace('#/new');
+        if (!location.hash) location.replace('#/overview');
         render();
         refreshStatus();
       } catch (ex) {
@@ -2195,7 +2988,7 @@
       kids(app, el('div', { class: 'page' }, notice('error', e.message)));
       return;
     }
-    if (!location.hash) location.replace('#/new');
+    if (!location.hash) location.replace('#/overview');
     render();
     refreshStatus();
     setInterval(refreshStatus, 3000);

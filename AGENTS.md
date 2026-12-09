@@ -7,7 +7,7 @@ This file carries persistent architectural context, invariants, and workflow con
 ## 1. Project Overview & Positioning
 
 - **Repository**: `https://github.com/anggalabs/web-sentinel`
-- **PyPI Package**: `web-sentinel` (latest published: **`v5.5.0`**)
+- **PyPI Package**: `web-sentinel` (latest published: **`v5.5.1`**)
 - **Container Image**: `ghcr.io/anggalabs/web-sentinel`
 - **Positioning**: Industry-grade modular Web/API Security Audit & Reconnaissance Platform serving **both Pentesters/Bug Bounty Hunters and AppSec/DevSecOps CI teams**.
 - **User Preferences**:
@@ -28,7 +28,7 @@ This file carries persistent architectural context, invariants, and workflow con
 
 ---
 
-## 3. Codebase Map (v5.5.0)
+## 3. Codebase Map (v5.5.1)
 
 ### Entry Point
 - `sentinel.py` — CLI entry point, grouped `--help` (`build_arg_parser`), `ScanContext`, Modules 1–12 pipeline, grouped interactive menu, `--list-modules`, `-q`/`--quiet`, `--no-color`, `--profile bugbounty`/`--bounty`, `--import-subdomains`/`--import-urls`/`--import-har`/`--import-burp` (`ingest_subdomains`/`ingest_urls`/`ingest_har`/`ingest_burp`), `--scope-file`, `--wordlist-profile`/`--list-wordlists`, `--config`, `--ignore`, `--export-ignore`/`--from-report`, `--ignore-add`/`--ignore-reason`, `--diff`/`--diff-reports`/`--fail-on-new`, `--summary-md`/`--github-summary`, `--workspace`/`--list-workspaces`/`--workspace-report`/`--workspace-trends`/`--workspace-digest`, `--export-issues`/`--issues-min-severity`/`--issues-dry-run`/`--issues-from-report`, `--org-name`/`--report-title`, `--resume`, `--plugins-dir`/`--plugin`/`--list-plugins`/`--validate-plugins`/`--new-plugin`, `--template-pack`/`--packs-dir`/`--list-packs`/`--new-template`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--async-http`, `--profile-scan`, `--watch`, `--web`.
@@ -75,7 +75,7 @@ This file carries persistent architectural context, invariants, and workflow con
 
 ### Web Dashboard (`webui/`)
 - `webui/server.py` — Pure-stdlib `ThreadingHTTPServer`, concurrent `JobManager` with thread-scoped `StdoutRouter`, full v5.4 scan options (`profile`, `workspace`, `wordlist_profile`, `scope_rules`, `org_name`/`report_title`, `Bug Bounty` preset, `async_http`, `template_packs`, `max_pages`/`max_scripts`, `auth_profile`, `oast_*`, `import_*` with redacted summaries & OAST `finally:` cleanup), SSE live stream (`/api/jobs/<id>/stream`), SQLite workspaces/history/trends/triage/schedules/checkpoints APIs (`GET/POST /api/workspaces`, `GET/DELETE /api/workspaces/<name>`, `/export`, `GET /api/history/<id>`, `GET /api/history/diff` & `/export`), `GET /api/wordlists/profiles`, `POST /api/issues/export`, `GET /api/triage/export-ignore`, `GET /api/reports/<name>/diff/export`, `GET /api/templates/packs`, Engine v4 JSON+YAML Template Playground APIs, optional `--auth-token`.
-- `webui/static/{index.html,app.js,style.css}` — Vanilla JS SPA, zero external CDN/assets, strict `textContent` rendering, Workspaces multi-target switcher & consolidated report export, Wordlist Profile selector, Program Scope rules & Report Branding inputs, `✓ +Module` corroboration badges, WebSocket/gRPC-Web/OpenAPI 3.1 webhooks renderers, `Live Web Prober`, collapsible `Scan Performance Profile` panel, Executive Diff HTML/MD/Delta SARIF export + Risk Delta chip (file reports & SQLite history), Curated Template Pack filter chips & Engine v4 card badges, enhanced Module 12 renderers, Engine v4 Template Playground, and one-click `.websentinel-ignore.json` triage export.
+- `webui/static/{index.html,app.js,style.css,manifest.webmanifest}` — Zero-CDN PWA-ready vanilla JS SPA, strict `textContent` & CSP `style-src 'self'` compliance, Dark/Light themes, adaptive desktop sidebar + tablet drawer + mobile 5-tab bottom bar (`100dvh`, `safe-area-inset`, iOS anti-zoom, `@media print`, `.checked` & `<dialog>` fallbacks), Executive Overview (`#/overview` SVG Risk Gauge), Command Palette (`Ctrl+K`/`⌘K`), Slide-Over Finding Inspector Drawer (triage/notes/PoC/1-click Issue Export), Hub (`#/hub` Plugins, HAR/Burp drag-and-drop previewer & Wordlists), Workspace Remediation Delta + Scheduled Digests (`#/monitor`), browser file pickers, `✓ +Module` corroboration badges, SBOM download links, and Engine v4 Template Playground.
 
 ### DevSecOps Distribution
 - `Dockerfile`, `.dockerignore` — Non-root multi-stage Python 3.12 image (`ARG EXTRAS=""`).
@@ -113,7 +113,7 @@ python sentinel.py --version
 python sentinel.py --validate-templates
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
-*(Baseline `v5.5.0`: **125/125 tests OK**, **63/63 templates valid**, **0 ResourceWarnings**.)*
+*(Baseline `v5.5.1`: **128/128 tests OK**, **63/63 templates valid**, **0 ResourceWarnings**.)*
 
 ### Release Checklist (GitHub + PyPI + GHCR Docker)
 1. Bump version in both `pyproject.toml` and `core/config.py` (`VERSION`).

@@ -69,7 +69,7 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 TEMPLATES_DIR = os.path.join(ROOT_DIR, "templates")
 
 SAFE_REPORT_NAME = re.compile(r"^[A-Za-z0-9._\-]+\.(json|md|html|sarif|xml|csv)$")
-SAFE_STATIC_NAME = re.compile(r"^[A-Za-z0-9._\-]+\.(html|css|js|svg)$")
+SAFE_STATIC_NAME = re.compile(r"^[A-Za-z0-9._\-]+\.(html|css|js|svg|webmanifest)$")
 SAFE_TEMPLATE_ID = re.compile(r"^[A-Za-z0-9_\-]{2,64}$")
 TARGET_REGEX = re.compile(r"^(https?://)?[A-Za-z0-9.\-_\[\]:]+(/\S*)?$")
 
@@ -78,6 +78,7 @@ STATIC_TYPES = {
     ".css": "text/css; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
 }
 REPORT_TYPES = {
     ".json": "application/json; charset=utf-8",
@@ -90,7 +91,7 @@ REPORT_TYPES = {
 
 APP_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    "manifest-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
 REPORT_CSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'"
 

@@ -1,0 +1,17 @@
+{
+  "name": "Web-Sentinel Security Dashboard",
+  "short_name": "Web-Sentinel",
+  "description": "Industry-Grade Modular Web/API Security Audit & Recon Platform",
+  "start_url": "/#/overview",
+  "display": "standalone",
+  "background_color": "#0a0f1c",
+  "theme_color": "#0a0f1c",
+  "icons": [
+    {
+      "src": "/static/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
