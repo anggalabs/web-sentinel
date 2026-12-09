@@ -922,6 +922,21 @@ class Reporter:
                 writer.writerow([csv_safe(f.get(c, "")) for c in cols])
         return filepath
 
+    def build_sbom(self) -> dict:
+        """Build a CycloneDX 1.5 JSON SBOM + VEX document from detected tech, packages, APIs & findings."""
+        from core.sbom import build_cyclonedx_sbom
+
+        findings = self.extract_security_findings()
+        return build_cyclonedx_sbom(self.report_data, findings=findings, org_name=self.org_name)
+
+    def save_sbom(self, output_dir: str = "reports", filename_prefix: str = None) -> str:
+        """Export CycloneDX 1.5 SBOM + VEX JSON (`*.cdx.json`) for Dependency-Track & DevSecOps pipelines."""
+        filepath = self._build_filepath(output_dir, "cdx.json", filename_prefix)
+        bom = self.build_sbom()
+        with open(filepath, "w", encoding="utf-8") as fh:
+            json.dump(bom, fh, indent=2, ensure_ascii=False)
+        return filepath
+
     def render_ci_summary(self, delta: dict = None, risk: dict = None, baseline_name: str = None) -> str:
         """Render a compact GitHub-Flavored Markdown summary ideal for CI Step Summaries & PR comments."""
         findings = self.extract_security_findings()

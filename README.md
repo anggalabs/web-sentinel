@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-5.4.1-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.5.0-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -349,6 +349,7 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `--ignore-add`, `--ignore-reason` | Append finding fingerprint(s) (repeatable) to `--ignore` file (default `.websentinel-ignore.json`) and exit. |
 | `--profile`, `--bounty` | Report profile: `appsec` (full compliance) or `bugbounty` (`--bounty`, high-signal noise filter). |
 | `--import-subdomains`, `--import-urls` | Ingest external subdomain/URL lists (`subfinder`, `amass`, `katana`, `gau`, `waymore`). |
+| `--import-har`, `--import-burp` | Import real browser **HAR 1.2** or **Burp Suite XML** traffic to extract authenticated endpoints, forms, JSON API vectors, params & JWTs directly into DAST/AuthZ. |
 | `--max-pages`, `--max-scripts` | Crawler page limit (default `30` / `60` in `bugbounty`) and JS bundle inspection cap (default `40`). |
 | `--resume` | Resume an interrupted scan from SQLite checkpoint (`SCAN_ID`). |
 | `--all` | Run all modules (1–12). |
@@ -360,9 +361,9 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `--export-issues`, `--issues-min-severity`, `--issues-dry-run`, `--issues-from-report` | Export fingerprint-deduped findings to **GitHub Issues**, **GitLab Issues**, or **Jira** (live or dry-run preview, online or from saved JSON report). |
 | `--templates-dir` | Additional directory of custom JSON/YAML detection templates. |
 | `--update-templates` | Download and validate a `.zip`/template bundle into `~/.websentinel/templates`. |
-| `--plugins-dir` | Directory containing custom `AuditPlugin` (`.py`) plugins. |
+| `--plugins-dir`, `--plugin`, `--list-plugins`, `--validate-plugins`, `--new-plugin` | Discover, selectively filter (`--plugin <id>`), validate health, or scaffold runnable `AuditPlugin` (`.py`) modules. |
 | `--tags`, `--severity` | Filter templates by comma-separated tags or severities. |
-| `--template-pack`, `--list-packs` | Filter templates using curated packs (`quick-wins`, `cloud-devops`, `api-graphql`, `java-spring`, `php-cms`, `python-web`, `secrets-vcs`, `v4-dsl`) or list packs & counts. |
+| `--template-pack`, `--packs-dir`, `--list-packs`, `--new-template` | Filter templates using built-in or custom JSON/YAML packs (`~/.websentinel/packs/` or manifest file), list packs & counts, or scaffold a validated Engine v4 YAML template. |
 | `--validate-templates` | Validate all bundled and custom JSON/YAML templates and exit. |
 | `--diff`, `--diff-reports` | Compare current scan against a baseline JSON (`--diff`) or compare two saved JSON reports offline (`--diff-reports`) and export Executive HTML, PR Markdown & Delta SARIF. |
 | `--fail-on-new` | With `--diff`, exit non-zero (`2`) only when **new or regressed** findings meet `--fail-on`. |
@@ -387,8 +388,8 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `--delay` | Delay between requests in seconds (rate limiting). |
 | `-o, --output` | Report output directory (default `reports`). |
 | `--db` | SQLite history/triage/checkpoint database path (default `<output>/websentinel.db`). |
-| `--workspace`, `--list-workspaces`, `--workspace-report` | Assign scans to a multi-target SQLite workspace (`--workspace <name>`), list workspaces with rollup risk scores, or export consolidated HTML/MD/JSON workspace reports. |
-| `--format` | Report format: `all`, `full`, `md`, `json`, `html`, `sarif`, `junit`, `csv`. |
+| `--workspace`, `--list-workspaces`, `--workspace-report`, `--workspace-trends`, `--workspace-digest` | Assign scans to a multi-target SQLite workspace, view rollup risk scores or per-target remediation trends, export consolidated HTML/MD/JSON reports, or send/preview consolidated workspace digests via `--notify`. |
+| `--format` | Report format: `all`, `full`, `md`, `json`, `html`, `sarif`, `junit`, `csv`, `sbom` (CycloneDX 1.5 `.cdx.json` + VEX, also included in `full`). |
 | `--fail-on` | Non-zero exit when non-suppressed findings reach this severity (CI/CD). |
 | `--notify` | Send summary/diff alerts to `telegram`, `discord`, `slack`, `webhook`, or `all`. |
 | `--watch` | Continuous monitoring loop: rescan every N minutes and alert on new/regressed findings. |

@@ -216,3 +216,47 @@ class Notifier:
             report_links=report_links,
             extra_payload={"event": "monitor_diff_alert", "target": target, "diff_summary": diff_result.get("summary")},
         )
+
+    def send_workspace_digest(
+        self,
+        ws_summary: dict,
+        ws_trends: dict = None,
+        report_links: list = None,
+    ) -> dict:
+        """Send a consolidated multi-target executive digest for a workspace."""
+        if not self.channels or not ws_summary:
+            return {}
+        ws_name = ws_summary.get("name", "default")
+        counts = ws_summary.get("counts") or {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+        risk_score = int(ws_summary.get("risk_score", 0))
+        target_count = int(ws_summary.get("target_count", 0))
+        total_findings = int(ws_summary.get("total_findings", 0))
+
+        parts = [f"Targets: {target_count} | Workspace Risk: {risk_score}/100 | Open Findings: {total_findings}"]
+        rem = (ws_trends or {}).get("remediation_summary") or {}
+        if rem:
+            sign = "+" if int(rem.get("net_risk_delta", 0)) > 0 else ""
+            parts.append(
+                f"Delta: +{rem.get('total_new', 0)} new, {rem.get('total_regressed', 0)} regressed, "
+                f"-{rem.get('total_fixed', 0)} fixed (net risk {sign}{rem.get('net_risk_delta', 0)})"
+            )
+        top_targets = (ws_summary.get("targets") or [])[:4]
+        if top_targets:
+            t_str = ", ".join(f"{t['domain']} ({t['risk_score']}/100)" for t in top_targets)
+            parts.append(f"Top Risk Targets: {t_str}")
+
+        return self._dispatch_message(
+            header=f"📊 Web-Sentinel Workspace Digest — {ws_name}",
+            summary_text="\n".join(parts),
+            counts=counts,
+            items=(ws_summary.get("findings") or [])[:6],
+            report_links=report_links,
+            extra_payload={
+                "event": "workspace_digest",
+                "workspace": ws_name,
+                "risk_score": risk_score,
+                "target_count": target_count,
+                "targets": top_targets,
+                "remediation_summary": rem,
+            },
+        )

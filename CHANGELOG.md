@@ -5,6 +5,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 
 ## [Unreleased]
 
+## [5.5.0] - 2026-12-10 — CycloneDX 1.5 SBOM+VEX, Workspace Digests/Trends, Custom Packs/Plugin Hub & HAR/Burp Import
+
+### Added
+- **CycloneDX 1.5 SBOM + VEX Exporter (`core/sbom.py`, `core/reporter.py`, `--format sbom` / `full`)**: Generates OWASP Dependency-Track-compatible `.cdx.json` SBOMs harvesting detected JS libraries (`pkg:npm`), server banners, technologies, OpenAPI/GraphQL/WebSocket `services[]`, OSV.dev CVEs linked to affected components, and high-signal application findings; grouped cleanly in Web Dashboard `ReportStore`.
+- **Workspace Scheduled Digest Alerts & Multi-Target Remediation Trends (`core/storage.py`, `core/notify.py`, `core/monitor.py`, `sentinel.py`, `webui/`)**:
+  - Added `SentinelStore.get_workspace_trends()` computing per-target risk deltas & remediation stats (`new`/`fixed`/`regressed`/`improving`/`regressing`), plus SQLite `workspace_digests` table and `ScheduleRunner` automated consolidated digest dispatching to Slack, Discord, Telegram, and JSON Webhooks (`Notifier.send_workspace_digest()`).
+  - Added CLI `--workspace-trends <name>` & `--workspace-digest <name>`, Web APIs `GET /api/workspaces/<name>/trends`, `POST /api/workspaces/<name>/digest`, `GET/POST/DELETE /api/digests`, and one-click Digest Preview in `#/monitor`.
+- **Community Template & Plugin Hub (`modules/templates_scanner.py`, `core/plugin_loader.py`, `sentinel.py`, `webui/`)**:
+  - Added Custom Template Pack Loader auto-discovering JSON/YAML pack manifests from `~/.websentinel/packs/`, `--packs-dir`, or direct `--template-pack <file.yaml>` paths.
+  - Added validated scaffolding & plugin health tooling: `--new-template <id>`, `--new-plugin <id>`, `--list-plugins`, `--validate-plugins`, selective `--plugin <id>` execution, plus Web APIs `GET /api/plugins`, `POST /api/plugins/scaffold`, and per-scan `enabled_plugins` filtering.
+- **Browser HAR 1.2 & Burp Suite XML Traffic Importer + Live TTY Progress (`core/traffic_import.py`, `core/ui.py`, `sentinel.py`, `modules/`, `webui/`)**:
+  - Added pure-stdlib `--import-har` & `--import-burp` (with XML `<!ENTITY>` protection) extracting in-scope URLs, forms, JSON API vectors, parameters, subdomains, and JWT tokens (never logged raw) straight into DAST/API/AuthZ, plus `POST /api/import/preview` and Web UI import fields.
+  - Added thread-safe `LiveProgress` pure-stdlib TTY progress bar for Fuzzer, Template Scanner, and Live Web Prober (automatically silent in `--quiet`, CI pipes, and Web UI `StdoutRouter`).
+
 ## [5.4.1] - 2026-12-10 — Industry-Standard Responsive CLI UX Overhaul
 
 ### Improved

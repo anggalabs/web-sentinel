@@ -15,6 +15,8 @@ import re
 import shutil
 import sys
 import textwrap
+import threading
+import time
 
 from core.config import VERSION
 
@@ -520,3 +522,72 @@ def print_table(headers, rows, title: str = None, max_width: int = None, right_a
     for row in norm_rows:
         cells = [_pad_cell(row[i], col_widths[i], col_aligns[i]) for i in range(ncols)]
         _emit("  " + sep_bar.join(cells))
+
+
+class LiveProgress:
+    """Thread-safe pure-stdlib TTY progress bar (silent no-op in non-TTY, CI, Web UI & --quiet)."""
+
+    def __init__(self, label: str, total: int, unit: str = "req", min_interval: float = 0.08):
+        self.label = str(label or "Working")
+        self.total = max(0, int(total or 0))
+        self.unit = str(unit or "item")
+        self.min_interval = max(0.02, float(min_interval))
+        self.completed = 0
+        self._lock = threading.Lock()
+        self._started = time.monotonic()
+        self._last_draw = 0.0
+        self._active = self._should_enable()
+        self._drawn = False
+
+    def _should_enable(self) -> bool:
+        if self.total <= 0 or is_quiet() or _is_webui_router():
+            return False
+        try:
+            return bool(sys.stdout.isatty())
+        except Exception:
+            return False
+
+    def format_line(self) -> str:
+        elapsed = max(0.001, time.monotonic() - self._started)
+        pct = min(100, int((self.completed / max(1, self.total)) * 100))
+        rate = self.completed / elapsed
+        width = get_terminal_width()
+        bar_w = 18 if width >= 72 else 10
+        filled = int((pct / 100.0) * bar_w)
+        bar = "=" * filled + (">" if filled < bar_w and pct > 0 else "")
+        bar = bar.ljust(bar_w)
+        line = f"  [{bar}] {self.completed}/{self.total} ({pct:3d}%) · {rate:.1f} {self.unit}/s · {self.label}"
+        return truncate_visible(line, max(24, width - 1))
+
+    def update(self, step: int = 1):
+        with self._lock:
+            self.completed = min(self.total, self.completed + int(step or 0))
+            if not self._active:
+                return
+            now = time.monotonic()
+            if self.completed < self.total and (now - self._last_draw) < self.min_interval:
+                return
+            self._last_draw = now
+            self._drawn = True
+            try:
+                sys.stdout.write("\r\x1b[2K" + self.format_line())
+                sys.stdout.flush()
+            except Exception:
+                self._active = False
+
+    def finish(self):
+        with self._lock:
+            if self._drawn:
+                try:
+                    sys.stdout.write("\r\x1b[2K")
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+                self._drawn = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.finish()
+        return False

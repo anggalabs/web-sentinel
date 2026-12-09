@@ -420,7 +420,7 @@
       timeout: el('input', { type: 'number', id: 'f-timeout', min: 0.5, max: 120, step: 0.5, value: String(prefs.timeout ?? d.timeout) }),
       delay: el('input', { type: 'number', id: 'f-delay', min: 0, max: 30, step: 0.1, value: String(prefs.delay ?? d.delay) }),
       format: el('select', { id: 'f-format' },
-        [['all', 'Standar (MD, JSON, HTML, SARIF)'], ['full', 'Lengkap (+ JUnit XML & CSV)'], ['html', 'HTML saja'], ['json', 'JSON saja'], ['md', 'Markdown saja'], ['sarif', 'SARIF saja'], ['junit', 'JUnit XML saja'], ['csv', 'CSV saja'], ['none', 'Jangan simpan']]
+        [['all', 'Standar (MD, JSON, HTML, SARIF)'], ['full', 'Lengkap (+ JUnit XML, CSV & CycloneDX SBOM)'], ['sbom', 'CycloneDX 1.5 SBOM (.cdx.json)'], ['html', 'HTML saja'], ['json', 'JSON saja'], ['md', 'Markdown saja'], ['sarif', 'SARIF saja'], ['junit', 'JUnit XML saja'], ['csv', 'CSV saja'], ['none', 'Jangan simpan']]
           .map(([v, l]) => el('option', { value: v, selected: (prefs.format ?? d.format) === v }, l))),
       maxsub: el('input', { type: 'number', id: 'f-maxsub', min: 0, max: 50, value: String(prefs.maxsub ?? (initProfile === 'bugbounty' ? 15 : (d.max_sub_scan ?? 5))) }),
       maxpages: el('input', { type: 'number', id: 'f-maxpages', min: 1, max: 500, value: String(prefs.maxpages ?? (initProfile === 'bugbounty' ? 60 : (d.max_pages ?? 30))) }),
@@ -443,6 +443,9 @@
       exclude: el('textarea', { id: 'f-exclude', rows: 2, placeholder: '/logout\n/admin/delete*', spellcheck: 'false', value: prefs.exclude || '' }),
       impsubs: el('textarea', { id: 'f-impsubs', rows: 2, placeholder: 'Path file subfinder.txt atau tempel 1 subdomain per baris', spellcheck: 'false' }),
       impurls: el('textarea', { id: 'f-impurls', rows: 2, placeholder: 'Path file gau.txt atau tempel 1 URL (http/https) per baris', spellcheck: 'false' }),
+      imphar: el('textarea', { id: 'f-imphar', rows: 2, placeholder: 'Path file .har lokal atau tempel JSON HAR 1.2 (DevTools)', spellcheck: 'false' }),
+      impburp: el('textarea', { id: 'f-impburp', rows: 2, placeholder: 'Path file burp.xml lokal atau tempel Burp Suite Save Items XML', spellcheck: 'false' }),
+      plugins: el('input', { type: 'text', id: 'f-plugins', placeholder: (meta.plugins || []).map((p) => p.id).join(', ') || 'Filter plugin ID (kosong = semua aktif)', value: prefs.plugins || '', spellcheck: 'false' }),
       oasturl: el('input', { type: 'text', id: 'f-oasturl', placeholder: 'https://oast.example.com/{{token}}', value: prefs.oasturl || '', spellcheck: 'false' }),
       oastpoll: el('input', { type: 'text', id: 'f-oastpoll', placeholder: 'https://oast.example.com/poll (opsional)', value: prefs.oastpoll || '', spellcheck: 'false' }),
       oastlisten: el('input', { type: 'text', id: 'f-oastlisten', placeholder: '127.0.0.1:8899 (listener lokal)', value: prefs.oastlisten || '', spellcheck: 'false' }),
@@ -497,6 +500,10 @@
           fld('f-oastpublic', 'OAST Public URL', f.oastpublic, 'URL iklan jika listener di balik NAT/tunnel')),
         fld('f-impsubs', 'Import Subdomains (subfinder/amass)', f.impsubs, 'Path file lokal atau tempel daftar subdomain (1 per baris).'),
         fld('f-impurls', 'Import URLs (katana/gau/waymore)', f.impurls, 'Path file lokal atau tempel daftar URL (1 per baris) untuk DAST & AuthZ.'),
+        el('div', { class: 'fields-grid' },
+          fld('f-imphar', 'Import Browser HAR 1.2', f.imphar, 'Ekstrak endpoint terautentikasi, form, JSON API & JWT. Tidak disimpan di browser.'),
+          fld('f-impburp', 'Import Burp Suite XML', f.impburp, 'Ekstrak request base64/raw dari Burp Save Items XML. Tidak disimpan di browser.')),
+        fld('f-plugins', 'Filter AuditPlugin (opsional)', f.plugins, 'Pisahkan koma ID plugin yang ingin dijalankan; kosongkan untuk menjalankan semua plugin terdaftar.'),
         fld('f-scoperules', 'Program Scope Rules (HackerOne / JSON)', f.scoperules, 'Aturan in-scope (*.example.com) & out-of-scope (!staging.example.com, !/logout) atau path file scope.'),
         fld('f-exclude', 'Scope exclude', f.exclude, 'Glob/prefix path yang dilewati crawler & DAST. Satu per baris.'),
         el('label', { class: 'checkline', for: 'f-blind' }, f.blind,
@@ -597,6 +604,8 @@
         oast_url: f.oasturl.value.trim(), oast_poll_url: f.oastpoll.value.trim(),
         oast_listen: f.oastlisten.value.trim(), oast_public_url: f.oastpublic.value.trim(),
         import_subdomains: f.impsubs.value, import_urls: f.impurls.value,
+        import_har: f.imphar.value, import_burp: f.impburp.value,
+        enabled_plugins: f.plugins.value.trim(),
         authorized: true,
       };
       submit.disabled = true;
@@ -606,7 +615,7 @@
         savePrefs({
           profile: body.profile, workspace: body.workspace, modules: body.modules, threads: body.threads, timeout: body.timeout, delay: body.delay,
           format: body.format, proxy: body.proxy, wordlist: body.wordlist, wlprof: body.wordlist_profile,
-          scoperules: body.scope_rules, orgname: body.org_name, reptitle: body.report_title, tags: body.tags, packs: body.template_packs, severity: body.severity,
+          scoperules: body.scope_rules, orgname: body.org_name, reptitle: body.report_title, tags: body.tags, packs: body.template_packs, severity: body.severity, plugins: body.enabled_plugins,
           exclude: f.exclude.value, blind: f.blind.checked, asynchttp: f.asynchttp.checked, http2: f.http2.checked, spa: f.spa.checked,
           writeprobes: f.writeprobes.checked, maxsub: f.maxsub.value, maxpages: f.maxpages.value, maxscripts: f.maxscripts.value,
           oasturl: body.oast_url, oastpoll: body.oast_poll_url, oastlisten: body.oast_listen, oastpublic: body.oast_public_url,
@@ -1990,7 +1999,14 @@
         const wsExportBar = activeWorkspace ? el('div', { class: 'actions' },
           linkBtn('Workspace HTML', withToken(`/api/workspaces/${encodeURIComponent(activeWorkspace)}/export?format=html`), { size: 'sm', ico: 'download' }),
           linkBtn('Workspace MD', withToken(`/api/workspaces/${encodeURIComponent(activeWorkspace)}/export?format=md`), { size: 'sm', ico: 'download' }),
-          linkBtn('Workspace JSON', withToken(`/api/workspaces/${encodeURIComponent(activeWorkspace)}/export?format=json`), { size: 'sm', ico: 'download' })) : null;
+          linkBtn('Workspace JSON', withToken(`/api/workspaces/${encodeURIComponent(activeWorkspace)}/export?format=json`), { size: 'sm', ico: 'download' }),
+          btn('Digest Preview', { size: 'sm', ico: 'bell', onclick: async () => {
+            try {
+              const dRes = await api(`/api/workspaces/${encodeURIComponent(activeWorkspace)}/digest`, { method: 'POST', body: { dry_run: true } });
+              const rem = dRes.remediation_summary || {};
+              toast(`Digest ${dRes.workspace}: Risk ${dRes.risk_score}/100 · ${dRes.target_count}T · +${rem.total_new || 0} baru / -${rem.total_fixed || 0} fix`, 'ok');
+            } catch (err) { toast(err.message, 'error'); }
+          } })) : null;
         kids(wsCard,
           el('div', { class: 'card-title' },
             el('h3', {}, activeWorkspace ? `Workspace Aktif: ${activeWorkspace}` : 'Workspaces Multi-Target (SQLite)'),

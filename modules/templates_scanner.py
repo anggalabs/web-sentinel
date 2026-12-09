@@ -26,7 +26,7 @@ from core.concurrency import ScanCancelled, ScanThreadPool
 from core.config import DEFAULT_TIMEOUT, VERSION
 from core.dsl import eval_dsl_expression, validate_dsl_expression
 from core.http_client import PersistentSession, build_curl_reproducer, managed_session, normalize_url
-from core.ui import Colors, print_danger, print_info, print_success, print_table, print_warning
+from core.ui import Colors, LiveProgress, print_danger, print_info, print_success, print_table, print_warning
 from core.yaml_lite import load_yaml_text
 
 VALID_SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}
@@ -90,28 +90,140 @@ TEMPLATE_PACKS = {
 }
 
 
-def resolve_template_packs(packs) -> list:
-    """Normalize and validate template pack identifiers."""
-    if not packs:
-        return []
-    raw = [packs] if isinstance(packs, str) else list(packs)
-    out = []
-    for item in raw:
-        for tok in str(item).split(","):
-            pid = tok.strip().lower()
-            if not pid:
-                continue
-            if pid not in TEMPLATE_PACKS:
-                valid = ", ".join(sorted(TEMPLATE_PACKS.keys()))
-                raise ValueError(f"Template pack tidak dikenal: '{pid}'. Pilihan: {valid}")
-            if pid not in out:
-                out.append(pid)
+def _normalize_pack_entry(raw: dict) -> tuple:
+    """Validate and normalize a custom pack manifest dict into (pack_id, spec)."""
+    if not isinstance(raw, dict):
+        return None, None
+    pid = re.sub(r"[^a-z0-9._-]+", "-", str(raw.get("id") or "").strip().lower()).strip("-")
+    if not pid:
+        return None, None
+    spec = {
+        "name": str(raw.get("name") or pid).strip(),
+        "description": str(raw.get("description") or "Custom template pack.").strip(),
+        "tags": [str(x).strip().lower() for x in (raw.get("tags") or []) if str(x).strip()],
+        "severities": [str(x).strip().upper() for x in (raw.get("severities") or []) if str(x).strip()],
+        "id_tokens": [str(x).strip().lower() for x in (raw.get("id_tokens") or raw.get("ids") or []) if str(x).strip()],
+        "require_v4": bool(raw.get("require_v4", False)),
+        "custom": True,
+    }
+    return pid, spec
+
+
+def _parse_pack_manifest_file(fpath: str) -> dict:
+    """Load one or more pack definitions from a YAML/JSON manifest file."""
+    with open(fpath, "r", encoding="utf-8") as fh:
+        raw_text = fh.read()
+    if fpath.lower().endswith((".yaml", ".yml")):
+        data = load_yaml_text(raw_text)
+    else:
+        data = json.loads(raw_text)
+
+    entries = []
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("packs"), list):
+            entries = data["packs"]
+        elif isinstance(data.get("packs"), dict):
+            for k, v in data["packs"].items():
+                if isinstance(v, dict):
+                    item = dict(v)
+                    item.setdefault("id", k)
+                    entries.append(item)
+        else:
+            entries = [data]
+
+    out = {}
+    for entry in entries:
+        pid, spec = _normalize_pack_entry(entry)
+        if pid:
+            spec["source_file"] = fpath
+            out[pid] = spec
     return out
 
 
-def template_matches_pack(tmpl: dict, pack_id: str) -> bool:
-    """Return True if a normalized template belongs to the specified curated pack."""
-    spec = TEMPLATE_PACKS.get(str(pack_id).lower())
+def load_custom_template_packs(packs_dirs: list = None) -> dict:
+    """Discover custom JSON/YAML template packs from ~/.websentinel/packs and explicit directories."""
+    dirs = []
+    env_dir = os.environ.get("WEBSENTINEL_PACKS_DIR")
+    if env_dir:
+        dirs.append(os.path.expanduser(env_dir))
+    default_dir = os.path.expanduser("~/.websentinel/packs")
+    if default_dir not in dirs:
+        dirs.append(default_dir)
+    for d in (packs_dirs or []):
+        if d:
+            exp = os.path.expanduser(str(d))
+            if exp not in dirs:
+                dirs.append(exp)
+
+    custom = {}
+    for d in dirs:
+        if os.path.isfile(d) and d.lower().endswith(TEMPLATE_EXTENSIONS):
+            try:
+                custom.update(_parse_pack_manifest_file(d))
+            except Exception:
+                pass
+            continue
+        if not os.path.isdir(d):
+            continue
+        for fname in sorted(os.listdir(d)):
+            if not fname.lower().endswith(TEMPLATE_EXTENSIONS):
+                continue
+            fpath = os.path.join(d, fname)
+            try:
+                custom.update(_parse_pack_manifest_file(fpath))
+            except Exception:
+                pass
+    return custom
+
+
+def get_all_template_packs(packs_dirs: list = None) -> dict:
+    """Return merged dict of built-in TEMPLATE_PACKS plus discovered custom packs."""
+    merged = {pid: {**spec, "custom": False} for pid, spec in TEMPLATE_PACKS.items()}
+    merged.update(load_custom_template_packs(packs_dirs=packs_dirs))
+    return merged
+
+
+def resolve_template_packs(packs, packs_dirs: list = None) -> list:
+    """Normalize and validate template pack identifiers (or direct pack manifest paths)."""
+    if not packs:
+        return []
+    raw = [packs] if isinstance(packs, str) else list(packs)
+    extra_paths = list(packs_dirs or [])
+    tokens = []
+    for item in raw:
+        s = str(item).strip()
+        if not s:
+            continue
+        exp = os.path.expanduser(s)
+        if os.path.isfile(exp) and exp.lower().endswith(TEMPLATE_EXTENSIONS):
+            extra_paths.append(exp)
+            loaded = _parse_pack_manifest_file(exp)
+            for pid in loaded:
+                if pid not in tokens:
+                    tokens.append(pid)
+            continue
+        for tok in s.split(","):
+            pid = tok.strip().lower()
+            if pid and pid not in tokens:
+                tokens.append(pid)
+
+    catalog = get_all_template_packs(packs_dirs=extra_paths)
+    out = []
+    for pid in tokens:
+        if pid not in catalog:
+            valid = ", ".join(sorted(catalog.keys()))
+            raise ValueError(f"Template pack tidak dikenal: '{pid}'. Pilihan: {valid}")
+        if pid not in out:
+            out.append(pid)
+    return out
+
+
+def template_matches_pack(tmpl: dict, pack_id: str, packs_catalog: dict = None) -> bool:
+    """Return True if a normalized template belongs to the specified built-in or custom pack."""
+    catalog = packs_catalog if packs_catalog is not None else get_all_template_packs()
+    spec = catalog.get(str(pack_id).lower())
     if not spec:
         return False
     if spec.get("require_v4"):
@@ -137,20 +249,90 @@ def template_matches_pack(tmpl: dict, pack_id: str) -> bool:
     return False
 
 
-def list_template_packs(templates: list = None, extra_dirs: list = None) -> list:
-    """Return curated template packs enriched with live matching rule counts."""
+def list_template_packs(templates: list = None, extra_dirs: list = None, packs_dirs: list = None) -> list:
+    """Return built-in and custom template packs enriched with live matching rule counts."""
     loaded = templates if templates is not None else load_templates(extra_dirs=extra_dirs)
+    catalog_map = get_all_template_packs(packs_dirs=packs_dirs)
     catalog = []
-    for pid, spec in TEMPLATE_PACKS.items():
-        matched = [t for t in loaded if template_matches_pack(t, pid)]
+    for pid, spec in catalog_map.items():
+        matched = [t for t in loaded if template_matches_pack(t, pid, packs_catalog=catalog_map)]
         catalog.append({
             "id": pid,
             "name": spec["name"],
             "description": spec["description"],
             "count": len(matched),
+            "custom": bool(spec.get("custom", False)),
             "sample_ids": [t.get("id", "") for t in matched[:6]],
         })
     return catalog
+
+
+def scaffold_template(
+    template_id: str,
+    dest_dir: str = None,
+    fmt: str = "yaml",
+    severity: str = "HIGH",
+    path: str = "/.well-known/example-config",
+) -> dict:
+    """Generate a validated Engine v4 YAML/JSON template starter file."""
+    clean_id = re.sub(r"[^a-zA-Z0-9_\-]+", "_", str(template_id or "").strip().lower()).strip("_")
+    if not clean_id:
+        raise ValueError("Template ID tidak boleh kosong.")
+    sev = str(severity or "HIGH").strip().upper()
+    if sev not in VALID_SEVERITIES:
+        sev = "HIGH"
+    title = " ".join(part.capitalize() for part in re.split(r"[_\-]+", clean_id) if part) or clean_id
+    dest = os.path.expanduser(dest_dir or "~/.websentinel/templates")
+    os.makedirs(dest, exist_ok=True)
+    ext = "json" if str(fmt).lower() == "json" else "yaml"
+    out_path = os.path.join(dest, f"{clean_id}.{ext}")
+
+    if ext == "json":
+        obj = {
+            "id": clean_id,
+            "name": f"{title} Exposure",
+            "severity": sev,
+            "category": "Misconfiguration",
+            "tags": ["custom", "audit"],
+            "description": f"Checks whether {path} exposes sensitive configuration or diagnostic data.",
+            "request": {"method": "GET", "path": path},
+            "matchers_condition": "and",
+            "matchers": [
+                {"type": "status", "values": [200]},
+                {"type": "dsl", "dsl": ["status_code == 200 && len(body) > 0 && !icontains(body, '<html')"]},
+            ],
+        }
+        content = json.dumps(obj, indent=2) + "\n"
+    else:
+        content = (
+            f"id: {clean_id}\n"
+            f"info:\n"
+            f"  name: {title} Exposure\n"
+            f"  severity: {sev.lower()}\n"
+            f"  category: Misconfiguration\n"
+            f"  tags: custom,audit,dsl\n"
+            f"  description: Checks whether {path} exposes sensitive configuration or diagnostic data.\n"
+            f"http:\n"
+            f"  - method: GET\n"
+            f"    path:\n"
+            f"      - \"{{{{BaseURL}}}}{path}\"\n"
+            f"    matchers-condition: and\n"
+            f"    matchers:\n"
+            f"      - type: status\n"
+            f"        status:\n"
+            f"          - 200\n"
+            f"      - type: dsl\n"
+            f"        dsl:\n"
+            f"          - \"status_code == 200 && len(body) > 0 && !icontains(body, '<html')\"\n"
+        )
+
+    parsed = parse_template_text(content, filename=os.path.basename(out_path))
+    ok, errs = validate_template(parsed)
+    if not ok:
+        raise ValueError(f"Generated template failed validation: {'; '.join(errs)}")
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    return {"id": clean_id, "path": out_path, "format": ext, "valid": True}
 
 
 def _resolve_templates_dir() -> str:
@@ -477,6 +659,7 @@ def load_templates(
     tags: list = None,
     severities: list = None,
     packs: list = None,
+    packs_dirs: list = None,
 ) -> list:
     """Load JSON & YAML templates from bundled + optional extra dirs with pack/tag/severity filtering."""
     dirs = []
@@ -517,9 +700,18 @@ def load_templates(
                 pass
 
     if packs:
-        pack_ids = resolve_template_packs(packs)
+        extra_pack_paths = list(packs_dirs or [])
+        for p in ([packs] if isinstance(packs, str) else list(packs)):
+            exp = os.path.expanduser(str(p).strip())
+            if os.path.isfile(exp) and exp.lower().endswith(TEMPLATE_EXTENSIONS):
+                extra_pack_paths.append(exp)
+        pack_catalog = get_all_template_packs(packs_dirs=extra_pack_paths)
+        pack_ids = resolve_template_packs(packs, packs_dirs=extra_pack_paths)
         if pack_ids:
-            templates = [t for t in templates if any(template_matches_pack(t, pid) for pid in pack_ids)]
+            templates = [
+                t for t in templates
+                if any(template_matches_pack(t, pid, packs_catalog=pack_catalog) for pid in pack_ids)
+            ]
 
     if tags:
         wanted_tags = {t.strip().lower() for t in tags if t and t.strip()}
@@ -949,6 +1141,7 @@ def run_template_scanner(
     tags: list = None,
     severities: list = None,
     packs: list = None,
+    packs_dirs: list = None,
     oast_client=None,
     cancel_event=None,
     use_async: bool = False,
@@ -964,6 +1157,7 @@ def run_template_scanner(
         tags=tags,
         severities=severities,
         packs=packs,
+        packs_dirs=packs_dirs,
     )
     print_info(f"Loaded {len(templates)} security templates (Engine v4 · JSON + YAML).")
     print_info(f"Executing Template Vulnerability Audit on: {Colors.BOLD}{base_url}{Colors.RESET}")
@@ -1065,20 +1259,23 @@ def run_template_scanner(
                         _record_hits([_build_finding(norm, resp, method, path, target_url, headers, body)])
 
         if sync_templates and not (cancel_event is not None and cancel_event.is_set()):
-            with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
-                futures = {
-                    executor.submit(evaluate_template_all, sess, base_url, tmpl, oast_client, cancel_event): tmpl
-                    for tmpl in sync_templates
-                }
-                for future in as_completed(futures):
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    try:
-                        hits = future.result()
-                    except ScanCancelled:
-                        break
-                    if hits:
-                        _record_hits(hits)
+            with LiveProgress("Evaluating templates", len(sync_templates), unit="tpl") as prog:
+                with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
+                    futures = {
+                        executor.submit(evaluate_template_all, sess, base_url, tmpl, oast_client, cancel_event): tmpl
+                        for tmpl in sync_templates
+                    }
+                    for future in as_completed(futures):
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        try:
+                            hits = future.result()
+                        except ScanCancelled:
+                            break
+                        if hits:
+                            prog.finish()
+                            _record_hits(hits)
+                        prog.update(1)
 
     sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
     findings.sort(key=lambda x: sev_order.get(x["severity"], 5))

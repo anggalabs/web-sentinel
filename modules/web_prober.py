@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 from core.concurrency import ScanCancelled, ScanThreadPool
 from core.config import DEFAULT_TIMEOUT
 from core.http_client import PersistentSession, managed_session
-from core.ui import Colors, print_info, print_success, print_table
+from core.ui import Colors, LiveProgress, print_info, print_success, print_table
 from modules.headers_tech import TECH_SIGNATURES
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
@@ -224,19 +224,22 @@ def probe_live_web_hosts(
             cancel_event=cancel_event,
         ) as sess:
             worker_count = max(1, min(int(threads or 10), 20, len(unique_hosts)))
-            with ScanThreadPool(max_workers=worker_count, cancel_event=cancel_event) as pool:
-                futures = {pool.submit(_probe_single_host, sess, h, extra_ports): h for h in unique_hosts}
-                for fut in as_completed(futures):
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    try:
-                        item = fut.result()
-                    except ScanCancelled:
-                        break
-                    except Exception:
-                        continue
-                    if item:
-                        live.append(item)
+            with LiveProgress("Probing live hosts", len(unique_hosts), unit="host") as prog:
+                with ScanThreadPool(max_workers=worker_count, cancel_event=cancel_event) as pool:
+                    futures = {pool.submit(_probe_single_host, sess, h, extra_ports): h for h in unique_hosts}
+                    for fut in as_completed(futures):
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        try:
+                            item = fut.result()
+                        except ScanCancelled:
+                            break
+                        except Exception:
+                            prog.update(1)
+                            continue
+                        if item:
+                            live.append(item)
+                        prog.update(1)
 
     live.sort(key=lambda x: (-x["priority_score"], x["host"]))
 

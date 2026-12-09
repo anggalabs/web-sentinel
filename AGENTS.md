@@ -7,7 +7,7 @@ This file carries persistent architectural context, invariants, and workflow con
 ## 1. Project Overview & Positioning
 
 - **Repository**: `https://github.com/anggalabs/web-sentinel`
-- **PyPI Package**: `web-sentinel` (latest published: **`v5.4.1`**)
+- **PyPI Package**: `web-sentinel` (latest published: **`v5.5.0`**)
 - **Container Image**: `ghcr.io/anggalabs/web-sentinel`
 - **Positioning**: Industry-grade modular Web/API Security Audit & Reconnaissance Platform serving **both Pentesters/Bug Bounty Hunters and AppSec/DevSecOps CI teams**.
 - **User Preferences**:
@@ -28,13 +28,15 @@ This file carries persistent architectural context, invariants, and workflow con
 
 ---
 
-## 3. Codebase Map (v5.4.1)
+## 3. Codebase Map (v5.5.0)
 
 ### Entry Point
-- `sentinel.py` — CLI entry point, grouped `--help` (`build_arg_parser`), `ScanContext`, Modules 1–12 pipeline, grouped interactive menu, `--list-modules`, `-q`/`--quiet`, `--no-color`, `--profile bugbounty`/`--bounty`, `--import-subdomains`/`--import-urls` (`ingest_subdomains`/`ingest_urls`), `--scope-file`, `--wordlist-profile`/`--list-wordlists`, `--config`, `--ignore`, `--export-ignore`/`--from-report`, `--ignore-add`/`--ignore-reason`, `--diff`/`--diff-reports`/`--fail-on-new`, `--summary-md`/`--github-summary`, `--workspace`/`--list-workspaces`/`--workspace-report`, `--export-issues`/`--issues-min-severity`/`--issues-dry-run`/`--issues-from-report`, `--org-name`/`--report-title`, `--resume`, `--plugins-dir`, `--template-pack`/`--list-packs`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--async-http`, `--profile-scan`, `--watch`, `--web`.
+- `sentinel.py` — CLI entry point, grouped `--help` (`build_arg_parser`), `ScanContext`, Modules 1–12 pipeline, grouped interactive menu, `--list-modules`, `-q`/`--quiet`, `--no-color`, `--profile bugbounty`/`--bounty`, `--import-subdomains`/`--import-urls`/`--import-har`/`--import-burp` (`ingest_subdomains`/`ingest_urls`/`ingest_har`/`ingest_burp`), `--scope-file`, `--wordlist-profile`/`--list-wordlists`, `--config`, `--ignore`, `--export-ignore`/`--from-report`, `--ignore-add`/`--ignore-reason`, `--diff`/`--diff-reports`/`--fail-on-new`, `--summary-md`/`--github-summary`, `--workspace`/`--list-workspaces`/`--workspace-report`/`--workspace-trends`/`--workspace-digest`, `--export-issues`/`--issues-min-severity`/`--issues-dry-run`/`--issues-from-report`, `--org-name`/`--report-title`, `--resume`, `--plugins-dir`/`--plugin`/`--list-plugins`/`--validate-plugins`/`--new-plugin`, `--template-pack`/`--packs-dir`/`--list-packs`/`--new-template`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--async-http`, `--profile-scan`, `--watch`, `--web`.
 
 ### Core Engine (`core/`)
-- `core/ui.py` — Pure-stdlib responsive terminal UI design system (`banner`, `print_header`, `print_kv_panel`, `print_audit_summary`, width-aware ANSI-safe `print_table`, semantic `severity_badge`, `configure_ui`, `NO_COLOR`/`--no-color`/`--quiet` support preserving ANSI for Web UI `StdoutRouter`).
+- `core/ui.py` — Pure-stdlib responsive terminal UI design system (`banner`, `print_header`, `print_kv_panel`, `print_audit_summary`, width-aware ANSI-safe `print_table`, `LiveProgress` TTY bar, semantic `severity_badge`, `configure_ui`, `NO_COLOR`/`--no-color`/`--quiet` support preserving ANSI for Web UI `StdoutRouter`).
+- `core/sbom.py` — Pure-stdlib CycloneDX 1.5 SBOM + VEX JSON exporter (`build_cyclonedx_sbom`, `.cdx.json`) mapping JS libs (`pkg:npm`), server banners, tech stack, OpenAPI/GraphQL/WebSocket `services[]`, OSV CVEs & high-signal findings.
+- `core/traffic_import.py` — Pure-stdlib HAR 1.2 JSON & Burp Suite XML traffic importer (`parse_har_data`, `parse_burp_xml_data`, `summarize_traffic_bundle`, `<!ENTITY>` guard) extracting authenticated URLs, forms, JSON API vectors, params & JWTs.
 - `core/config.py` — `VERSION` (keep in sync with `pyproject.toml`), default timeouts/threads, ports, WAF signatures, built-in wordlists & 5 curated tech-adaptive `WORDLIST_PROFILES` (`get_wordlist_profile`, `list_wordlist_profiles`).
 - `core/capabilities.py` — Detects installed optional extras (`yaml`, `http2`, `browser_spa`).
 - `core/http_client.py` — `PersistentSession` (keep-alive pool, bounded `max_bytes` reads, 429/503 `Retry-After` adaptive throttling, thread-safe Cookie Jar, `HttpTelemetry`, optional HTTP/2 via `httpx`, cooperative `cancel_event`) + `build_curl_reproducer()` (redacts `Authorization`/`Cookie`/`X-Api-Key`).
@@ -111,7 +113,7 @@ python sentinel.py --version
 python sentinel.py --validate-templates
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
-*(Baseline `v5.4.1`: **120/120 tests OK**, **63/63 templates valid**, **0 ResourceWarnings**.)*
+*(Baseline `v5.5.0`: **125/125 tests OK**, **63/63 templates valid**, **0 ResourceWarnings**.)*
 
 ### Release Checklist (GitHub + PyPI + GHCR Docker)
 1. Bump version in both `pyproject.toml` and `core/config.py` (`VERSION`).

@@ -155,6 +155,18 @@ class SentinelStore:
                     state_json TEXT NOT NULL,
                     updated_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS workspace_digests (
+                    id TEXT PRIMARY KEY,
+                    workspace TEXT NOT NULL DEFAULT 'default',
+                    interval_minutes INTEGER NOT NULL DEFAULT 1440,
+                    notify_channels_json TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL,
+                    last_sent_at REAL,
+                    next_run_at REAL,
+                    last_summary_json TEXT
+                );
             """)
             # Backward-compatible migrations for pre-v5.4 databases
             self._ensure_column(conn, "scans", "workspace", "TEXT NOT NULL DEFAULT 'default'")
@@ -335,6 +347,108 @@ class SentinelStore:
             "risk_score": compute_risk_score(total_counts),
             "total_findings": len(consolidated),
             "findings": consolidated,
+        }
+
+    def get_workspace_trends(self, name: str, limit: int = 30) -> dict:
+        """Compute multi-target chronological trends and per-target remediation deltas for a workspace."""
+        from core.diff import diff_findings
+
+        ws = normalize_workspace(name)
+        summary = self.get_workspace_summary(ws)
+        if not summary:
+            return None
+
+        points = self.get_trends(workspace=ws, limit=limit)
+        with self._lock, self._connect() as conn:
+            triage_map = {r["fingerprint"]: dict(r) for r in conn.execute("SELECT * FROM triage").fetchall()}
+            suppressed = {"false_positive", "accepted_risk"}
+            scans = conn.execute(
+                "SELECT id, domain, target, risk_score, created_at FROM scans "
+                "WHERE workspace = ? AND status = 'done' ORDER BY created_at DESC",
+                (ws,),
+            ).fetchall()
+
+            per_dom = {}
+            for s in scans:
+                dom = s["domain"] or s["target"]
+                bucket = per_dom.setdefault(dom, [])
+                if len(bucket) < 2:
+                    bucket.append(dict(s))
+
+            def _active_findings(scan_id: str) -> list:
+                rows = conn.execute("SELECT * FROM findings WHERE scan_id = ?", (scan_id,)).fetchall()
+                out = []
+                for fr in rows:
+                    d = dict(fr)
+                    if (triage_map.get(d.get("fingerprint") or "") or {}).get("status", "open") in suppressed:
+                        continue
+                    out.append(d)
+                return out
+
+            targets_delta = []
+            total_new = total_fixed = total_reg = net_risk_delta = 0
+            improving = regressing = stable = 0
+
+            for dom, pair in sorted(per_dom.items()):
+                curr_s = pair[0]
+                curr_f = _active_findings(curr_s["id"])
+                curr_risk = int(curr_s.get("risk_score") or 0)
+                if len(pair) >= 2:
+                    prev_s = pair[1]
+                    prev_f = _active_findings(prev_s["id"])
+                    prev_risk = int(prev_s.get("risk_score") or 0)
+                    delta = diff_findings(prev_f, curr_f)
+                    ds = delta["summary"]
+                    r_delta = curr_risk - prev_risk
+                    has_prev = True
+                else:
+                    prev_risk = curr_risk
+                    ds = {"new": 0, "fixed": 0, "regressed": 0, "unchanged": len(curr_f)}
+                    r_delta = 0
+                    has_prev = False
+
+                total_new += ds["new"]
+                total_fixed += ds["fixed"]
+                total_reg += ds["regressed"]
+                net_risk_delta += r_delta
+                if r_delta < 0 or (ds["fixed"] > 0 and ds["new"] == 0 and ds["regressed"] == 0):
+                    improving += 1
+                elif r_delta > 0 or ds["new"] > 0 or ds["regressed"] > 0:
+                    regressing += 1
+                else:
+                    stable += 1
+
+                targets_delta.append({
+                    "domain": dom,
+                    "current_scan_id": curr_s["id"],
+                    "has_previous": has_prev,
+                    "current_risk_score": curr_risk,
+                    "previous_risk_score": prev_risk,
+                    "risk_delta": r_delta,
+                    "new": ds["new"],
+                    "fixed": ds["fixed"],
+                    "regressed": ds["regressed"],
+                    "unchanged": ds["unchanged"],
+                })
+
+        targets_delta.sort(key=lambda t: (-t["risk_delta"], -t["current_risk_score"], t["domain"]))
+        return {
+            "workspace": ws,
+            "risk_score": summary["risk_score"],
+            "target_count": summary["target_count"],
+            "total_findings": summary["total_findings"],
+            "counts": summary["counts"],
+            "points": points,
+            "targets_delta": targets_delta,
+            "remediation_summary": {
+                "total_new": total_new,
+                "total_fixed": total_fixed,
+                "total_regressed": total_reg,
+                "net_risk_delta": net_risk_delta,
+                "improving_targets": improving,
+                "regressing_targets": regressing,
+                "stable_targets": stable,
+            },
         }
 
     # ------------------------------------------------------------------ scans
@@ -655,6 +769,83 @@ class SentinelStore:
                 (now,),
             ).fetchall()
             return [self._row_to_schedule(r) for r in rows]
+
+    # ------------------------------------------------------------------ workspace digests
+    def _row_to_digest(self, row: sqlite3.Row) -> dict:
+        return {
+            "id": row["id"],
+            "workspace": row["workspace"] or DEFAULT_WORKSPACE,
+            "interval_minutes": row["interval_minutes"],
+            "notify_channels": json.loads(row["notify_channels_json"] or "[]"),
+            "enabled": bool(row["enabled"]),
+            "created_at": row["created_at"],
+            "last_sent_at": row["last_sent_at"],
+            "next_run_at": row["next_run_at"],
+            "last_summary": json.loads(row["last_summary_json"]) if row["last_summary_json"] else None,
+        }
+
+    def create_workspace_digest(
+        self,
+        workspace: str,
+        interval_minutes: int = 1440,
+        notify_channels: list = None,
+        enabled: bool = True,
+    ) -> dict:
+        ws = normalize_workspace(workspace)
+        self.create_workspace(ws)
+        digest_id = uuid.uuid4().hex[:10]
+        interval = max(5, min(int(interval_minutes or 1440), 43200))
+        now = time.time()
+        next_run = now + interval * 60
+        channels = list(notify_channels or [])
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO workspace_digests
+                    (id, workspace, interval_minutes, notify_channels_json, enabled, created_at, next_run_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (digest_id, ws, interval, json.dumps(channels), 1 if enabled else 0, now, next_run),
+            )
+            row = conn.execute("SELECT * FROM workspace_digests WHERE id = ?", (digest_id,)).fetchone()
+            return self._row_to_digest(row)
+
+    def list_workspace_digests(self, workspace: str = None) -> list:
+        with self._lock, self._connect() as conn:
+            if workspace:
+                ws = normalize_workspace(workspace)
+                rows = conn.execute(
+                    "SELECT * FROM workspace_digests WHERE workspace = ? ORDER BY created_at DESC",
+                    (ws,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM workspace_digests ORDER BY created_at DESC").fetchall()
+            return [self._row_to_digest(r) for r in rows]
+
+    def delete_workspace_digest(self, digest_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM workspace_digests WHERE id = ?", (digest_id,))
+            return cur.rowcount > 0
+
+    def due_workspace_digests(self, now: float = None) -> list:
+        now = now if now is not None else time.time()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM workspace_digests WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)",
+                (now,),
+            ).fetchall()
+            return [self._row_to_digest(r) for r in rows]
+
+    def mark_workspace_digest_sent(self, digest_id: str, summary_meta: dict = None):
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT interval_minutes FROM workspace_digests WHERE id = ?", (digest_id,)).fetchone()
+            interval = int(row["interval_minutes"]) if row else 1440
+            next_run = now + max(5, interval) * 60
+            conn.execute(
+                "UPDATE workspace_digests SET last_sent_at = ?, next_run_at = ?, last_summary_json = ? WHERE id = ?",
+                (now, next_run, json.dumps(summary_meta) if summary_meta is not None else None, digest_id),
+            )
 
     # ------------------------------------------------------------------ checkpoints
     def save_checkpoint(

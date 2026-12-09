@@ -35,7 +35,8 @@ from core.config import DEFAULT_TIMEOUT, DEFAULT_THREADS, DEFAULT_DELAY, VERSION
 from core.capabilities import detect_capabilities  # noqa: E402
 from core.concurrency import ScanCancelled, set_thread_sink, get_thread_sink  # noqa: E402
 from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint  # noqa: E402
-from core.plugin_loader import discover_plugins, execute_plugin  # noqa: E402
+from core.plugin_loader import discover_plugins, execute_plugin, scaffold_plugin, validate_plugins  # noqa: E402
+from core.traffic_import import parse_har_data, parse_burp_xml_data, summarize_traffic_bundle  # noqa: E402
 from core.http_client import parse_cli_headers  # noqa: E402
 from core.scope import ScopePolicy, load_scope_file  # noqa: E402
 from core.issues import IssueExporter  # noqa: E402
@@ -51,7 +52,7 @@ from core.diff import (  # noqa: E402
     summarize_diff_risk,
 )
 from core.storage import SentinelStore, compute_risk_score, DEFAULT_WORKSPACE, normalize_workspace  # noqa: E402
-from core.monitor import ScheduleRunner, evaluate_and_alert_diff  # noqa: E402
+from core.monitor import ScheduleRunner, evaluate_and_alert_diff, dispatch_workspace_digest  # noqa: E402
 from core.ui import print_info, print_kv_panel, print_success, print_warning, style, Colors  # noqa: E402
 from modules.templates_scanner import (  # noqa: E402
     validate_template,
@@ -137,7 +138,7 @@ PRESETS = [
 ]
 
 PROFILES = ("appsec", "bugbounty")
-REPORT_FORMATS = ("all", "full", "json", "html", "md", "sarif", "junit", "csv", "none")
+REPORT_FORMATS = ("all", "full", "json", "html", "md", "sarif", "junit", "csv", "sbom", "none")
 FINAL_STATES = ("done", "cancelled", "error")
 
 
@@ -334,6 +335,9 @@ class ScanJob:
                 "has_secondary_auth": bool(self.options.get("auth_profile_secondary")),
                 "has_imported_subdomains": bool(self.options.get("import_subdomains")),
                 "has_imported_urls": bool(self.options.get("import_urls")),
+                "has_imported_har": bool(self.options.get("import_har")),
+                "has_imported_burp": bool(self.options.get("import_burp")),
+                "enabled_plugins": list(self.options.get("enabled_plugins") or []),
                 "tags": list(self.options.get("tags") or []),
                 "template_packs": list(self.options.get("template_packs") or []),
                 "severity": list(self.options.get("severity") or []),
@@ -539,6 +543,10 @@ class JobManager:
                 sentinel.ingest_subdomains(ctx, opts["import_subdomains"], label="Web UI import")
             if opts.get("import_urls"):
                 sentinel.ingest_urls(ctx, opts["import_urls"], label="Web UI import")
+            if opts.get("import_har"):
+                sentinel.ingest_har(ctx, opts["import_har"], label="Web UI HAR import")
+            if opts.get("import_burp"):
+                sentinel.ingest_burp(ctx, opts["import_burp"], label="Web UI Burp XML import")
             sentinel.prepare_auth(ctx)
 
             print_info(f"Web-Sentinel UI: scan dimulai untuk {Colors.BOLD}{url}{Colors.RESET} "
@@ -567,7 +575,7 @@ class JobManager:
                 save_scan_checkpoint(self.store, job.id, job.target, ctx, job.modules, job.completed)
 
             if not job.cancel_event.is_set():
-                for plugin in discover_plugins(self.plugins_dir):
+                for plugin in discover_plugins(self.plugins_dir, enabled_ids=opts.get("enabled_plugins") or None):
                     if job.cancel_event.is_set():
                         break
                     execute_plugin(plugin, ctx)
@@ -841,6 +849,19 @@ def parse_scan_request(payload: dict):
 
     import_subdomains = _parse_import_field(payload.get("import_subdomains"), "Import subdomains")
     import_urls = _parse_import_field(payload.get("import_urls"), "Import URLs")
+    import_har = str(payload.get("import_har") or "").strip() or None
+    if import_har:
+        if "\n" not in import_har and not import_har.startswith("{") and os.path.isfile(os.path.expanduser(import_har)):
+            import_har = os.path.expanduser(import_har)
+        else:
+            parse_har_data(import_har)
+    import_burp = str(payload.get("import_burp") or "").strip() or None
+    if import_burp:
+        if "\n" not in import_burp and not import_burp.startswith("<") and os.path.isfile(os.path.expanduser(import_burp)):
+            import_burp = os.path.expanduser(import_burp)
+        else:
+            parse_burp_xml_data(import_burp)
+    enabled_plugins = _csv_list(payload.get("enabled_plugins"))
 
     if not payload.get("authorized"):
         raise ValueError("Konfirmasi bahwa kamu memiliki izin untuk menguji target ini.")
@@ -880,6 +901,9 @@ def parse_scan_request(payload: dict):
         "oast_public_url": oast_public_url,
         "import_subdomains": import_subdomains,
         "import_urls": import_urls,
+        "import_har": import_har,
+        "import_burp": import_burp,
+        "enabled_plugins": enabled_plugins,
     }
     return target, modules, options
 
@@ -923,10 +947,14 @@ class ReportStore:
         for name in os.listdir(self.output_dir):
             if not SAFE_REPORT_NAME.match(name):
                 continue
-            base, ext = os.path.splitext(name)
+            if name.endswith(".cdx.json"):
+                base, ext_key = name[:-9], "sbom"
+            else:
+                base, ext = os.path.splitext(name)
+                ext_key = ext.lstrip(".")
             path = os.path.join(self.output_dir, name)
             entry = groups.setdefault(base, {"base": base, "files": {}, "mtime": 0})
-            entry["files"][ext.lstrip(".")] = name
+            entry["files"][ext_key] = name
             entry["mtime"] = max(entry["mtime"], os.path.getmtime(path))
 
         items = []
@@ -1352,11 +1380,28 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     return self._error(404, "Riwayat scan tidak ditemukan.")
                 return self._json(200, scan_rec)
 
+            if path == "/api/plugins":
+                report = validate_plugins(self.server.manager.plugins_dir)
+                return self._json(200, report)
+
+            if path == "/api/digests":
+                workspace = qs.get("workspace", [None])[0] or None
+                return self._json(200, {"digests": self.server.store.list_workspace_digests(workspace=workspace)})
+
             if path == "/api/wordlists/profiles":
                 return self._json(200, {"profiles": list_wordlist_profiles()})
 
             if path == "/api/workspaces":
                 return self._json(200, {"workspaces": self.server.store.list_workspaces()})
+
+            m = re.match(r"^/api/workspaces/([A-Za-z0-9._\-]{1,64})/trends$", path)
+            if m:
+                ws_name = normalize_workspace(m.group(1))
+                limit = min(100, max(1, _int(qs.get("limit", ["30"])[0], 30)))
+                tr = self.server.store.get_workspace_trends(ws_name, limit=limit)
+                if not tr:
+                    return self._error(404, "Workspace tidak ditemukan.")
+                return self._json(200, tr)
 
             m = re.match(r"^/api/workspaces/([A-Za-z0-9._\-]{1,64})/export$", path)
             if m:
@@ -1548,6 +1593,57 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 return self._json(201, ws)
 
+            m = re.match(r"^/api/workspaces/([A-Za-z0-9._\-]{1,64})/digest$", path)
+            if m:
+                payload = self._read_json()
+                channels = payload.get("notify_channels") or []
+                if isinstance(channels, str):
+                    channels = [x.strip() for x in channels.split(",") if x.strip()]
+                dry_run = bool(payload.get("dry_run", not bool(channels)))
+                res = dispatch_workspace_digest(
+                    self.server.store,
+                    m.group(1),
+                    notify_channels=channels,
+                    dry_run=dry_run,
+                )
+                return self._json(200, res)
+
+            if path == "/api/digests":
+                payload = self._read_json()
+                ws_name = normalize_workspace(payload.get("workspace") or DEFAULT_WORKSPACE)
+                interval = _int(payload.get("interval_minutes", 1440), 1440)
+                channels = payload.get("notify_channels") or []
+                if isinstance(channels, str):
+                    channels = [x.strip() for x in channels.split(",") if x.strip()]
+                dig = self.server.store.create_workspace_digest(
+                    workspace=ws_name,
+                    interval_minutes=interval,
+                    notify_channels=channels,
+                    enabled=bool(payload.get("enabled", True)),
+                )
+                return self._json(201, dig)
+
+            if path == "/api/plugins/scaffold":
+                payload = self._read_json()
+                pid = str(payload.get("id") or "").strip()
+                kind = str(payload.get("kind") or "passive").strip().lower()
+                name = str(payload.get("name") or "").strip()
+                dest_dir = self.server.manager.plugins_dir or os.path.join(self.server.reports.output_dir, "plugins")
+                res = scaffold_plugin(pid, dest_dir=dest_dir, name=name, kind=kind)
+                return self._json(201, res)
+
+            if path == "/api/import/preview":
+                payload = self._read_json()
+                kind = str(payload.get("type") or "har").strip().lower()
+                content = str(payload.get("content") or "")
+                if kind == "har":
+                    bundle = parse_har_data(content)
+                elif kind == "burp":
+                    bundle = parse_burp_xml_data(content)
+                else:
+                    return self._error(400, "Tipe import tidak didukung (pilih: har atau burp).")
+                return self._json(200, summarize_traffic_bundle(bundle))
+
             if path == "/api/schedules":
                 payload = self._read_json()
                 target, modules, options = parse_scan_request({**payload, "authorized": payload.get("authorized", True)})
@@ -1643,6 +1739,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 deleted = self.server.store.delete_schedule(m.group(1))
                 if not deleted:
                     return self._error(404, "Jadwal tidak ditemukan.")
+                return self._json(200, {"deleted": True, "id": m.group(1)})
+            m = re.match(r"^/api/digests/([a-f0-9]{10})$", path)
+            if m:
+                deleted = self.server.store.delete_workspace_digest(m.group(1))
+                if not deleted:
+                    return self._error(404, "Jadwal digest tidak ditemukan.")
                 return self._json(200, {"deleted": True, "id": m.group(1)})
             return self._error(404, "Tidak ditemukan.")
         except Exception as exc:

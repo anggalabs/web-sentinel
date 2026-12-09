@@ -34,7 +34,14 @@ from core.auth import load_auth_profile, authenticate_session, extract_bearer_or
 from core.oast import OastClient
 from core.profiler import ScanProfiler
 from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint
-from core.plugin_loader import discover_plugins, execute_plugin
+from core.plugin_loader import discover_plugins, execute_plugin, scaffold_plugin, validate_plugins
+from core.traffic_import import (
+    load_burp_xml_file,
+    load_har_file,
+    parse_burp_xml_data,
+    parse_har_data,
+    summarize_traffic_bundle,
+)
 from core.reporter import Reporter, save_workspace_reports
 from core.diff import (
     diff_findings,
@@ -45,7 +52,7 @@ from core.diff import (
 )
 from core.storage import SentinelStore, DEFAULT_WORKSPACE, normalize_workspace, compute_risk_score
 from core.notify import Notifier
-from core.monitor import evaluate_and_alert_diff, watch_loop
+from core.monitor import evaluate_and_alert_diff, watch_loop, dispatch_workspace_digest
 from core.ui import (
     banner,
     configure_ui,
@@ -74,6 +81,7 @@ from modules.templates_scanner import (
     update_templates_from_source,
     list_template_packs,
     resolve_template_packs,
+    scaffold_template,
 )
 from modules.threat_intel import run_threat_intel_hunter
 from modules.crawler import run_web_crawler
@@ -144,6 +152,7 @@ class ScanContext:
     org_name: str = ""
     report_title: str = ""
     templates_dir: str = None
+    packs_dir: str = None
     template_packs: list = field(default_factory=list)
     template_tags: list = field(default_factory=list)
     template_severities: list = field(default_factory=list)
@@ -156,6 +165,7 @@ class ScanContext:
     authz_write_probes: bool = False
     oast_client: object = None
     plugins_dir: str = None
+    enabled_plugins: list = field(default_factory=list)
     cancel_event: threading.Event = None
     telemetry: HttpTelemetry = field(default_factory=HttpTelemetry)
     profiler: ScanProfiler = field(default_factory=ScanProfiler)
@@ -320,8 +330,146 @@ def ingest_urls(ctx: ScanContext, source, label: str = None, must_be_file: bool 
     return added_urls
 
 
+def ingest_traffic_bundle(ctx: ScanContext, bundle: dict, label: str = None) -> dict:
+    """Ingest an in-scope HAR / Burp traffic bundle into ScanContext for DAST, API & AuthZ."""
+    b = bundle or {}
+    seen_subs = set(ctx.discovered_subdomains)
+    seen_hist = set(ctx.historical_urls)
+    seen_ep = set(ctx.discovered_endpoints)
+    seen_params = set(ctx.discovered_params)
+    seen_api_ep = set(ctx.api_endpoints)
+    seen_tokens = {
+        (t.get("token") if isinstance(t, dict) else str(t))
+        for t in ctx.discovered_tokens
+    }
+    seen_vec = {(v.get("method"), v.get("url"), v.get("param"), v.get("kind")) for v in ctx.api_vectors}
+    seen_form = {(f.get("method"), f.get("action"), tuple(sorted(i.get("name", "") for i in (f.get("inputs") or [])))) for f in ctx.discovered_forms}
+
+    added = {"urls": 0, "forms": 0, "api_vectors": 0, "params": 0, "hosts": 0, "tokens": 0}
+
+    def _host_ok(h: str) -> bool:
+        hl = str(h or "").strip().lower()
+        return bool(hl and (hl == ctx.domain or hl.endswith("." + ctx.domain)) and ctx.host_in_scope(hl))
+
+    def _url_ok(u: str) -> bool:
+        h = (urlparse(u).hostname or "").lower()
+        return _host_ok(h) and ctx.in_scope(u)
+
+    for h in b.get("hosts") or []:
+        if _host_ok(h) and h not in seen_subs:
+            seen_subs.add(h)
+            ctx.discovered_subdomains.append(h)
+            added["hosts"] += 1
+
+    for u in b.get("urls") or []:
+        if _url_ok(u) and u not in seen_hist:
+            seen_hist.add(u)
+            ctx.historical_urls.append(u)
+            added["urls"] += 1
+
+    for u in b.get("parameterized_endpoints") or []:
+        if _url_ok(u):
+            if u not in seen_ep:
+                seen_ep.add(u)
+                ctx.discovered_endpoints.append(u)
+            for p in parse_qs(urlparse(u).query, keep_blank_values=True):
+                if p and p not in seen_params:
+                    seen_params.add(p)
+                    ctx.discovered_params.append(p)
+                    added["params"] += 1
+
+    for f in b.get("forms") or []:
+        action = str(f.get("action") or "")
+        if not _url_ok(action):
+            continue
+        fk = (f.get("method"), action, tuple(sorted(i.get("name", "") for i in (f.get("inputs") or []))))
+        if fk not in seen_form:
+            seen_form.add(fk)
+            ctx.discovered_forms.append(f)
+            added["forms"] += 1
+        for inp in f.get("inputs") or []:
+            pname = str(inp.get("name") or "")
+            if pname and pname not in seen_params:
+                seen_params.add(pname)
+                ctx.discovered_params.append(pname)
+                added["params"] += 1
+
+    for vec in b.get("api_vectors") or []:
+        v_url = str(vec.get("url") or "")
+        if not _url_ok(v_url):
+            continue
+        vk = (vec.get("method"), v_url, vec.get("param"), vec.get("kind"))
+        if vk not in seen_vec:
+            seen_vec.add(vk)
+            ctx.api_vectors.append(vec)
+            added["api_vectors"] += 1
+        pname = str(vec.get("param") or "")
+        if pname and pname not in seen_params:
+            seen_params.add(pname)
+            ctx.discovered_params.append(pname)
+            added["params"] += 1
+
+    for ep in b.get("api_endpoints") or []:
+        parts = str(ep).split(" ", 1)
+        ep_url = parts[1] if len(parts) == 2 else ep
+        if _url_ok(ep_url) and ep not in seen_api_ep:
+            seen_api_ep.add(ep)
+            ctx.api_endpoints.append(ep)
+
+    for tok in b.get("tokens") or []:
+        tok_val = tok.get("token") if isinstance(tok, dict) else str(tok)
+        if tok_val and tok_val not in seen_tokens:
+            seen_tokens.add(tok_val)
+            ctx.discovered_tokens.append(tok)
+            added["tokens"] += 1
+
+    if any(added.values()):
+        src_desc = label or b.get("source_type", "traffic")
+        print_info(
+            f"Imported {src_desc}: {added['urls']} URL(s), {added['forms']} form(s), "
+            f"{added['api_vectors']} JSON API vector(s), {added['params']} param(s), {added['tokens']} JWT(s)."
+        )
+    return added
+
+
+def ingest_har(ctx: ScanContext, source, label: str = None, must_be_file: bool = False) -> dict:
+    """Ingest HAR 1.2 traffic from file path or raw JSON text into ScanContext."""
+    if not source:
+        return {}
+    text = str(source).strip()
+    if not text:
+        return {}
+    is_path = "\n" not in text and "\r" not in text and not text.startswith("{")
+    if is_path and os.path.isfile(os.path.expanduser(text)):
+        bundle = load_har_file(text)
+        return ingest_traffic_bundle(ctx, bundle, label=label or text)
+    if must_be_file:
+        bundle = load_har_file(text)
+        return ingest_traffic_bundle(ctx, bundle, label=label or text)
+    bundle = parse_har_data(text)
+    return ingest_traffic_bundle(ctx, bundle, label=label or "HAR input")
+
+
+def ingest_burp(ctx: ScanContext, source, label: str = None, must_be_file: bool = False) -> dict:
+    """Ingest Burp Suite XML traffic from file path or raw XML text into ScanContext."""
+    if not source:
+        return {}
+    text = str(source).strip()
+    if not text:
+        return {}
+    is_path = "\n" not in text and "\r" not in text and not text.startswith("<")
+    if is_path and os.path.isfile(os.path.expanduser(text)):
+        bundle = load_burp_xml_file(text)
+        return ingest_traffic_bundle(ctx, bundle, label=label or text)
+    if must_be_file:
+        bundle = load_burp_xml_file(text)
+        return ingest_traffic_bundle(ctx, bundle, label=label or text)
+    bundle = parse_burp_xml_data(text)
+    return ingest_traffic_bundle(ctx, bundle, label=label or "Burp XML input")
+
+
 def _load_imported_inputs(ctx: ScanContext, args):
-    """Ingest external subdomain/URL lists (e.g. from subfinder, katana, gau, httpx)."""
+    """Ingest external subdomain/URL/HAR/Burp lists into ScanContext."""
     sub_file = getattr(args, "import_subdomains", None)
     if sub_file:
         ingest_subdomains(ctx, sub_file, label=sub_file, must_be_file=True)
@@ -329,6 +477,14 @@ def _load_imported_inputs(ctx: ScanContext, args):
     urls_file = getattr(args, "import_urls", None)
     if urls_file:
         ingest_urls(ctx, urls_file, label=urls_file, must_be_file=True)
+
+    har_file = getattr(args, "import_har", None)
+    if har_file:
+        ingest_har(ctx, har_file, label=har_file, must_be_file=True)
+
+    burp_file = getattr(args, "import_burp", None)
+    if burp_file:
+        ingest_burp(ctx, burp_file, label=burp_file, must_be_file=True)
 
 
 def build_context(
@@ -394,7 +550,11 @@ def build_context(
         org_name=org_name,
         report_title=report_title,
         templates_dir=getattr(args, "templates_dir", None),
-        template_packs=resolve_template_packs(_split_csv(getattr(args, "template_pack", None))),
+        packs_dir=getattr(args, "packs_dir", None),
+        template_packs=resolve_template_packs(
+            _split_csv(getattr(args, "template_pack", None)),
+            packs_dirs=[getattr(args, "packs_dir", None)] if getattr(args, "packs_dir", None) else None,
+        ),
         template_tags=_split_csv(getattr(args, "tags", None)),
         template_severities=_split_csv(getattr(args, "severity", None)),
         http2=bool(getattr(args, "http2", False)),
@@ -406,6 +566,7 @@ def build_context(
         authz_write_probes=bool(getattr(args, "authz_write_probes", False)),
         oast_client=oast_client,
         plugins_dir=getattr(args, "plugins_dir", None),
+        enabled_plugins=_split_csv(getattr(args, "plugin", None)),
     )
     _load_imported_inputs(ctx, args)
     return ctx
@@ -589,6 +750,7 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
         if show_header:
             print_header("MODUL 7 · Template Vulnerability Audit (Engine v4)", step=step, total=total)
         extra_dirs = [ctx.templates_dir] if ctx.templates_dir else None
+        p_dirs = [ctx.packs_dir] if ctx.packs_dir else None
         with ctx.build_session(follow_redirects=False) as sess:
             res = run_template_scanner(
                 ctx.url,
@@ -597,6 +759,7 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
                 timeout=ctx.timeout,
                 extra_templates_dirs=extra_dirs,
                 packs=ctx.template_packs or None,
+                packs_dirs=p_dirs,
                 tags=ctx.template_tags or None,
                 severities=ctx.template_severities or None,
                 oast_client=ctx.oast_client,
@@ -734,6 +897,7 @@ def deep_scan_subdomains(ctx: ScanContext):
                     tpl = run_template_scanner(
                         sub_url, threads=ctx.threads, session=sess, timeout=ctx.timeout,
                         packs=ctx.template_packs or None,
+                        packs_dirs=[ctx.packs_dir] if ctx.packs_dir else None,
                         oast_client=ctx.oast_client, cancel_event=ctx.cancel_event,
                         use_async=ctx.async_http,
                     )
@@ -789,6 +953,8 @@ def export_reports(ctx: ScanContext) -> list:
         saved.append(ctx.reporter.save_junit(output_dir=ctx.output_dir))
     if fmt in ("full", "csv"):
         saved.append(ctx.reporter.save_csv(output_dir=ctx.output_dir))
+    if fmt in ("full", "sbom", "cyclonedx"):
+        saved.append(ctx.reporter.save_sbom(output_dir=ctx.output_dir))
     return saved
 
 
@@ -814,9 +980,9 @@ def _apply_config_profile(args):
         "proxy": None, "cookie": None, "threads": DEFAULT_THREADS, "timeout": DEFAULT_TIMEOUT,
         "delay": DEFAULT_DELAY, "output": "reports", "format": "all", "fail_on": "none",
         "max_sub_scan": 5, "max_pages": 30, "max_scripts": 40, "profile": "appsec", "workspace": DEFAULT_WORKSPACE,
-        "templates_dir": None, "tags": None, "severity": None,
+        "templates_dir": None, "packs_dir": None, "tags": None, "severity": None,
         "ignore": None, "diff": None, "summary_md": None, "db": None, "auth_profile": None, "auth_profile_secondary": None,
-        "plugins_dir": None, "import_subdomains": None, "import_urls": None,
+        "plugins_dir": None, "import_subdomains": None, "import_urls": None, "import_har": None, "import_burp": None,
         "oast_url": None, "oast_poll_url": None, "oast_listen": None, "oast_public_url": None,
     }
     for key, default_val in defaults.items():
@@ -1004,7 +1170,10 @@ def _build_oast_client(args):
 def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = False, resume_ckpt: dict = None) -> bool:
     notifier = Notifier(channels=args.notify, proxy=args.proxy)
     triage_map = store.get_triage_map() if store else {}
-    plugins = discover_plugins(getattr(args, "plugins_dir", None))
+    plugins = discover_plugins(
+        getattr(args, "plugins_dir", None),
+        enabled_ids=_split_csv(getattr(args, "plugin", None)) or None,
+    )
     worst_fail = False
     oast_client = _build_oast_client(args)
 
@@ -1232,6 +1401,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_target.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="Path glob/prefix excluded from crawl & DAST (repeatable)")
     g_target.add_argument("--import-subdomains", metavar="FILE", help="Import external subdomains (subfinder/amass output)")
     g_target.add_argument("--import-urls", metavar="FILE", help="Import external URLs (katana/gau/waymore) for DAST/AuthZ")
+    g_target.add_argument("--import-har", metavar="FILE", help="Import Chrome/Firefox HAR 1.2 traffic for authenticated DAST/API/JWT")
+    g_target.add_argument("--import-burp", metavar="FILE", help="Import Burp Suite XML items export for authenticated DAST/API/JWT")
     g_target.add_argument("--config", metavar="FILE", help="Load JSON scan configuration profile")
     g_target.add_argument("--resume", metavar="SCAN_ID", help="Resume an interrupted scan from SQLite checkpoint")
 
@@ -1248,8 +1419,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_mod.add_argument("--max-scripts", type=int, default=40, metavar="N", help="Crawler JS bundle inspection cap (default: 40)")
 
     g_tpl = parser.add_argument_group("Templates, Fuzzing & Plugins")
-    g_tpl.add_argument("--template-pack", action="append", default=[], metavar="PACK", help="Curated template pack (e.g. quick-wins, api-graphql, v4-dsl)")
-    g_tpl.add_argument("--list-packs", action="store_true", help="List curated template packs with rule counts and exit")
+    g_tpl.add_argument("--template-pack", action="append", default=[], metavar="PACK", help="Curated or custom template pack (name or manifest YAML/JSON)")
+    g_tpl.add_argument("--packs-dir", metavar="DIR", help="Directory containing custom template pack manifests (YAML/JSON)")
+    g_tpl.add_argument("--list-packs", action="store_true", help="List built-in and custom template packs with rule counts and exit")
+    g_tpl.add_argument("--new-template", metavar="ID", help="Scaffold a validated Engine v4 YAML template starter and exit")
     g_tpl.add_argument("--tags", metavar="TAGS", help="Filter templates by comma-separated tags (e.g. api,cloud)")
     g_tpl.add_argument("--severity", metavar="SEVS", help="Filter templates/baseline by severity (e.g. critical,high)")
     g_tpl.add_argument("--templates-dir", metavar="DIR", help="Extra directory of custom JSON/YAML templates")
@@ -1259,6 +1432,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_tpl.add_argument("--wordlist-profile", choices=sorted(WORDLIST_PROFILES.keys()), metavar="NAME", help="Built-in tech-adaptive wordlist: quick|api|cloud|backup|full")
     g_tpl.add_argument("--list-wordlists", action="store_true", help="List built-in wordlist profiles and exit")
     g_tpl.add_argument("--plugins-dir", metavar="DIR", help="Directory containing custom AuditPlugin (.py) modules")
+    g_tpl.add_argument("--plugin", action="append", default=[], metavar="ID", help="Run only specific plugin ID(s) from discovered plugins (repeatable)")
+    g_tpl.add_argument("--list-plugins", action="store_true", help="List discovered plugins with validation health status and exit")
+    g_tpl.add_argument("--validate-plugins", action="store_true", help="Validate all plugins in --plugins-dir/entry points and exit")
+    g_tpl.add_argument("--new-plugin", metavar="ID", help="Scaffold a runnable AuditPlugin (.py) starter file and exit")
 
     g_auth = parser.add_argument_group("Authentication & OAST")
     g_auth.add_argument("--auth-profile", metavar="FILE", help="Primary JSON auth profile (form/json_login, bearer, basic)")
@@ -1282,7 +1459,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     g_rep = parser.add_argument_group("Reporting & Branding")
     g_rep.add_argument("-o", "--output", default="reports", metavar="DIR", help="Output directory for reports (default: reports)")
-    g_rep.add_argument("--format", choices=["all", "full", "md", "json", "html", "sarif", "junit", "csv"], default="all", metavar="FMT", help="Export format: all|full|md|json|html|sarif|junit|csv (default: all)")
+    g_rep.add_argument("--format", choices=["all", "full", "md", "json", "html", "sarif", "junit", "csv", "sbom"], default="all", metavar="FMT", help="Export format: all|full|md|json|html|sarif|junit|csv|sbom")
     g_rep.add_argument("--org-name", default="", metavar="NAME", help="Client/organization name for HTML/MD/Diff/Workspace branding")
     g_rep.add_argument("--report-title", default="", metavar="TITLE", help="Custom report title for executive deliverables")
     g_rep.add_argument("--summary-md", metavar="FILE", help="Write concise GFM CI/PR summary Markdown to file")
@@ -1307,6 +1484,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_ws.add_argument("--workspace", default=DEFAULT_WORKSPACE, metavar="NAME", help="Multi-target workspace name in SQLite (default: default)")
     g_ws.add_argument("--list-workspaces", action="store_true", help="List SQLite workspaces with risk rollups and exit")
     g_ws.add_argument("--workspace-report", metavar="NAME", help="Export consolidated HTML/MD/JSON workspace report and exit")
+    g_ws.add_argument("--workspace-trends", metavar="NAME", help="Show multi-target remediation deltas & risk trends for workspace")
+    g_ws.add_argument("--workspace-digest", metavar="NAME", help="Preview or send consolidated workspace digest via --notify")
     g_ws.add_argument("--db", metavar="FILE", help="SQLite history/triage/checkpoint DB path (default: <output>/websentinel.db)")
     g_ws.add_argument("--watch", type=int, default=0, metavar="MIN", help="Continuous watch mode: re-scan every N minutes & alert on delta")
     g_ws.add_argument("--notify", action="append", default=[], choices=["telegram", "discord", "slack", "webhook", "all"], metavar="CHAN", help="Send scan/diff alert to: telegram|discord|slack|webhook|all")
@@ -1483,13 +1662,114 @@ def main():
             print_danger(f"Failed to export workspace report: {exc}")
             sys.exit(1)
 
+    if args.new_template:
+        try:
+            res = scaffold_template(args.new_template, dest_dir=args.templates_dir)
+            print_success(f"Scaffolded validated Engine v4 template '{res['id']}' -> {res['path']}")
+            return
+        except Exception as exc:
+            print_danger(f"Failed to scaffold template: {exc}")
+            sys.exit(1)
+
+    if args.new_plugin:
+        try:
+            res = scaffold_plugin(args.new_plugin, dest_dir=args.plugins_dir)
+            print_success(f"Scaffolded AuditPlugin '{res['id']}' ({res['class_name']}) -> {res['path']}")
+            return
+        except Exception as exc:
+            print_danger(f"Failed to scaffold plugin: {exc}")
+            sys.exit(1)
+
+    if args.list_plugins or args.validate_plugins:
+        report = validate_plugins(args.plugins_dir)
+        rows = [
+            [p["id"], p["name"], p["kind"], "OK", p["source"]]
+            for p in report["valid"]
+        ]
+        for err in report["errors"]:
+            rows.append([err["id"], "-", "-", "FAIL", f"{err['source']}: {'; '.join(err['errors'])}"])
+        if rows:
+            print_table(
+                ["Plugin ID", "Name", "Kind", "Status", "Source / Error"],
+                rows,
+                title=f"Web-Sentinel Plugins ({len(report['valid'])} valid, {len(report['errors'])} error)",
+            )
+        else:
+            print_info("No plugins discovered (use --plugins-dir <dir> or --new-plugin <id>).")
+        if args.validate_plugins and not report["ok"]:
+            sys.exit(1)
+        return
+
+    if args.workspace_trends:
+        db_path_ws = args.db or os.path.join(args.output, "websentinel.db")
+        ws_store = SentinelStore(db_path_ws)
+        trends = ws_store.get_workspace_trends(args.workspace_trends)
+        if not trends:
+            print_danger(f"Workspace '{args.workspace_trends}' not found in {db_path_ws}.")
+            sys.exit(1)
+        rem = trends["remediation_summary"]
+        sign = "+" if rem["net_risk_delta"] > 0 else ""
+        print_kv_panel(
+            f"Workspace Trends · {trends['workspace']}",
+            [
+                ("Workspace Risk", f"{trends['risk_score']}/100 ({trends['target_count']} target(s), {trends['total_findings']} findings)"),
+                ("Remediation Delta", f"+{rem['total_new']} new · {rem['total_regressed']} regressed · -{rem['total_fixed']} fixed (net risk {sign}{rem['net_risk_delta']})"),
+                ("Target Posture", f"{rem['improving_targets']} improving · {rem['regressing_targets']} regressing · {rem['stable_targets']} stable"),
+            ],
+        )
+        rows = [
+            [
+                t["domain"],
+                str(t["previous_risk_score"]),
+                str(t["current_risk_score"]),
+                (f"+{t['risk_delta']}" if t["risk_delta"] > 0 else str(t["risk_delta"])),
+                f"+{t['new']}",
+                f"-{t['fixed']}",
+                str(t["regressed"]),
+            ]
+            for t in trends["targets_delta"]
+        ]
+        if rows:
+            print_table(["Domain", "Prev Risk", "Curr Risk", "Delta", "New", "Fixed", "Regressed"], rows)
+        return
+
+    if args.workspace_digest:
+        try:
+            db_path_ws = args.db or os.path.join(args.output, "websentinel.db")
+            ws_store = SentinelStore(db_path_ws)
+            channels = list(args.notify or [])
+            res = dispatch_workspace_digest(
+                ws_store,
+                args.workspace_digest,
+                notify_channels=channels,
+                proxy=args.proxy,
+                dry_run=(not channels),
+            )
+            mode = "live" if channels else "preview"
+            rem = res.get("remediation_summary") or {}
+            print_success(
+                f"Workspace digest ({res['workspace']}, {mode}): Risk {res['risk_score']}/100, "
+                f"{res['target_count']} target(s), {res['total_findings']} finding(s), "
+                f"+{rem.get('total_new', 0)} new / -{rem.get('total_fixed', 0)} fixed"
+            )
+            return
+        except Exception as exc:
+            print_danger(f"Failed to generate workspace digest: {exc}")
+            sys.exit(1)
+
     if args.list_packs:
-        packs = list_template_packs(extra_dirs=[args.templates_dir] if args.templates_dir else None)
-        rows = [[p["id"], str(p["count"]), p["name"], p["description"]] for p in packs]
+        packs = list_template_packs(
+            extra_dirs=[args.templates_dir] if args.templates_dir else None,
+            packs_dirs=[args.packs_dir] if args.packs_dir else None,
+        )
+        rows = [
+            [p["id"], str(p["count"]), ("Custom" if p.get("custom") else "Built-in"), p["name"], p["description"]]
+            for p in packs
+        ]
         print_table(
-            ["Pack ID", "Rules", "Name", "Description"],
+            ["Pack ID", "Rules", "Source", "Name", "Description"],
             rows,
-            title=f"Curated Template Packs ({len(packs)})",
+            title=f"Template Packs ({len(packs)})",
         )
         return
 

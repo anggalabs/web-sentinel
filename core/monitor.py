@@ -48,13 +48,46 @@ def evaluate_and_alert_diff(
     return delta
 
 
-class ScheduleRunner:
-    """Background daemon thread that checks SQLite schedules and submits due jobs to JobManager."""
+def dispatch_workspace_digest(
+    store: SentinelStore,
+    workspace: str,
+    notify_channels: list = None,
+    proxy: str = None,
+    dry_run: bool = False,
+) -> dict:
+    """Build consolidated workspace summary + trends and optionally dispatch digest alerts."""
+    ws_summary = store.get_workspace_summary(workspace)
+    if not ws_summary:
+        raise ValueError(f"Workspace '{workspace}' tidak ditemukan.")
+    ws_trends = store.get_workspace_trends(workspace)
+    sent = {}
+    channels = list(notify_channels or [])
+    if not dry_run and channels:
+        notifier = Notifier(channels=channels, proxy=proxy)
+        if notifier.enabled():
+            sent = notifier.send_workspace_digest(ws_summary, ws_trends=ws_trends)
+    return {
+        "workspace": ws_summary["name"],
+        "risk_score": ws_summary["risk_score"],
+        "target_count": ws_summary["target_count"],
+        "total_findings": ws_summary["total_findings"],
+        "counts": ws_summary["counts"],
+        "remediation_summary": (ws_trends or {}).get("remediation_summary") or {},
+        "top_targets": (ws_summary.get("targets") or [])[:5],
+        "dry_run": bool(dry_run),
+        "channels_requested": channels,
+        "sent": sent,
+    }
 
-    def __init__(self, store: SentinelStore, submit_callback, poll_interval: float = 15.0):
+
+class ScheduleRunner:
+    """Background daemon thread that checks SQLite schedules & workspace digests."""
+
+    def __init__(self, store: SentinelStore, submit_callback, poll_interval: float = 15.0, proxy: str = None):
         self.store = store
         self.submit_callback = submit_callback
         self.poll_interval = max(1.0, float(poll_interval))
+        self.proxy = proxy
         self._stop_event = threading.Event()
         self._thread = None
 
@@ -69,7 +102,7 @@ class ScheduleRunner:
         self._stop_event.set()
 
     def tick(self) -> int:
-        """Check for due schedules once and submit them. Returns count submitted."""
+        """Check for due scan schedules & workspace digests once. Returns total items processed."""
         due = self.store.due_schedules()
         submitted = 0
         for sched in due:
@@ -80,6 +113,28 @@ class ScheduleRunner:
                     submitted += 1
             except Exception as exc:
                 print_warning(f"Scheduler gagal menjalankan jadwal {sched.get('id')}: {exc}")
+
+        for dig in self.store.due_workspace_digests():
+            try:
+                res = dispatch_workspace_digest(
+                    self.store,
+                    dig["workspace"],
+                    notify_channels=dig.get("notify_channels") or [],
+                    proxy=self.proxy,
+                    dry_run=False,
+                )
+                self.store.mark_workspace_digest_sent(
+                    dig["id"],
+                    {
+                        "risk_score": res["risk_score"],
+                        "target_count": res["target_count"],
+                        "total_findings": res["total_findings"],
+                        "sent": res["sent"],
+                    },
+                )
+                submitted += 1
+            except Exception as exc:
+                print_warning(f"Workspace digest gagal ({dig.get('workspace')}): {exc}")
         return submitted
 
     def _loop(self):

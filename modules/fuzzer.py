@@ -13,7 +13,7 @@ from concurrent.futures import as_completed
 
 from core.concurrency import ScanThreadPool, check_cancelled
 from core.http_client import PersistentSession, managed_session, normalize_url
-from core.ui import print_info, print_success, print_warning, print_table
+from core.ui import LiveProgress, print_info, print_success, print_warning, print_table
 from core.config import BUILTIN_SENSITIVE_PATHS, DEFAULT_TIMEOUT, load_wordlist_file, get_wordlist_profile
 
 _NON_HTML_EXT_OR_FILES = (
@@ -256,17 +256,20 @@ def run_directory_fuzzer(
                     _emit_hit(res)
         else:
             print_info(f"Fuzzing {len(optimized_paths)} paths with Keep-Alive connection pool ({threads} threads)...")
-            with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
-                futures = {
-                    executor.submit(check_path_persistent, sess, url, p, calibration): p
-                    for p in optimized_paths
-                }
-                for future in as_completed(futures):
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    res = future.result()
-                    if res:
-                        _emit_hit(res)
+            with LiveProgress("Fuzzing paths", len(optimized_paths), unit="req") as prog:
+                with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
+                    futures = {
+                        executor.submit(check_path_persistent, sess, url, p, calibration): p
+                        for p in optimized_paths
+                    }
+                    for future in as_completed(futures):
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        res = future.result()
+                        if res:
+                            prog.finish()
+                            _emit_hit(res)
+                        prog.update(1)
 
     found_entries.sort(key=lambda x: x[1])
 
