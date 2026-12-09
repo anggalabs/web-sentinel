@@ -3,14 +3,32 @@
 All notable changes to Web-Sentinel are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [5.3.0] - 2026-12-09 — Template Engine v4, Async HTTP Worker, Executive Diff & DevSecOps CI Upgrade
 
 ### Added
+- **CI/CD Step Summary & Upgraded GitHub Action (`core/reporter.py`, `sentinel.py`, `action.yml`)**:
+  - Added `Reporter.render_ci_summary()` / `save_ci_summary()` plus CLI `--summary-md <file>` and `--github-summary` (auto-writing GFM Risk Score, severity table & baseline delta into `$GITHUB_STEP_SUMMARY`).
+  - Upgraded `action.yml` with safe `env:` parameter passing, inputs `profile`, `template-packs`, `async-http`, `profile-scan`, `diff-baseline`, `fail-on-new`, `step-summary`, automatic Delta SARIF upload when diffing, and outputs (`sarif-file`, `diff-summary-file`, `exit-code`).
+- **SQLite History Scan-to-Scan Diff & Engine v4 Card Polish (`webui/server.py`, `webui/static/app.js`)**:
+  - Added `GET /api/history/<scan_id>`, `GET /api/history/diff`, and `GET /api/history/diff/export?format=html|md|sarif` (with triage suppression, `REPORT_CSP`, and attachment downloads) so scans stored in SQLite can be compared even without JSON report files on disk.
+  - Added interactive SQLite History Comparison card & `async_http`/`template_packs` schedule inputs in `#/monitor`, plus Engine v4 `dsl` matchers, `payloads` matrix badges, and `pack:*` chips on Template Catalog cards.
+- **Async Directory Fuzzer & Web Crawler (`modules/fuzzer.py`, `modules/crawler.py`, `sentinel.py`)**: Extended `--async-http` pure-stdlib `asyncio` batch worker to Module 4 (BFS page waves + external JS/SourceMap inspection) and Module 5 (directory/sensitive-file fuzzing while preserving Soft-404 calibration, SPA fallback filtering, and `.git/HEAD`/`.env` verification).
+- **Executive Diff Exporters & PR CI Gating (`core/diff.py`, `sentinel.py`, `webui/server.py`, `webui/static/app.js`)**:
+  - Added `--diff <baseline.json>`, offline `--diff-reports <old.json> <new.json>`, and `--fail-on-new` (fail CI only on new/regressed findings >= `--fail-on`).
+  - Added self-contained printable **Executive HTML Diff / Retest Report** (with Risk Score delta & strict HTML escaping), **PR-ready Markdown Diff**, and **Delta SARIF 2.1.0** (exporting only new/regressed findings with `deltaStatus`).
+  - Added `GET /api/reports/<name>/diff/export?other=<other>&format=html|md|sarif` (with sandbox CSP + attachment headers) and one-click HTML/MD/Delta SARIF diff download buttons + Risk Delta chip in Web Dashboard.
+- **Curated Template Packs (`modules/templates_scanner.py`, `sentinel.py`, `webui/`)**: Added 8 built-in packs (`quick-wins`, `cloud-devops`, `api-graphql`, `java-spring`, `php-cms`, `python-web`, `secrets-vcs`, `v4-dsl`), CLI `--template-pack` / `--list-packs`, `GET /api/templates/packs`, and one-click pack filter chips in Web Dashboard.
+- **Template Engine v4 (`core/dsl.py`, `modules/templates_scanner.py`, `templates/`)**:
+  - Added safe pure-Python AST-based **`dsl` matchers** (zero `eval()`, strict AST node & function arity whitelist supporting `&&`, `||`, `!`, `contains`, `icontains`, `contains_any`, `contains_all`, `regex`, `header_value`, `has_header`, `json_field`, `len`, hashing/encoding helpers, and runtime DoS guards).
+  - Added declarative **`payloads` matrix** engine (`batteringram`, `pitchfork`, `clusterbomb`, bounded combinations, `stop_at_first_match`, and `matched_payloads` finding metadata) plus strict schema/DSL validation in `validate_template()`.
+  - Added 3 defensive Engine v4 YAML templates (`spring_actuator_sensitive_matrix.yaml`, `debug_pprof_exposure.yaml`, `exposed_config_matrix_dsl.yaml`), bringing bundled rules to **63** (35 JSON + 28 YAML).
+- **Pure-Stdlib Async HTTP Batch Worker (`core/async_http.py`, `--async-http`)**: Added zero-dependency `asyncio` concurrent HTTP/1.1 worker (`run_async_batch`, `run_async_probe_groups`) supporting bounded concurrency, chunked/gzip decoding, redirects, truncation safety, cooperative cancellation, and shared `HttpTelemetry`, integrated into `modules/web_prober.py`, `modules/templates_scanner.py`, CLI, and Web Dashboard.
+- **Scan Performance Profiler (`core/profiler.py`, `--profile-scan`)**: Tracks per-module wall/CPU time, request/byte/error/429 deltas, throughput (`req/s`), transport mode (`async-h1` / `stdlib-h1` / `httpx-h2`), and bottleneck hints — exported in JSON, Markdown, HTML reports, CLI summary table, and Web Dashboard results viewer.
 - **CLI Baseline & Suppression Management (`core/config_profile.py`, `sentinel.py`)**: Added `--export-ignore` (exporting `.websentinel-ignore.json` from SQLite triage or `--from-report <report.json>` with optional `--severity` filter) and `--ignore-add` / `--ignore-reason` for direct fingerprint baseline maintenance without manual JSON editing.
-- **Web Dashboard v5.2 Feature Parity (`webui/server.py`, `webui/static/app.js`)**:
-  - Exposed `--profile bugbounty` / `appsec`, `Bug Bounty` module preset, crawler caps (`max_pages`, `max_scripts`), declarative `auth_profile` & `auth_profile_secondary` (strictly redacted from summaries and never saved to `localStorage`), `--authz-write-probes`, OAST settings (`oast_url`, `oast_poll_url`, `oast_listen`, `oast_public_url` with guaranteed cleanup in `finally:`), and external subdomain/URL imports.
+- **Web Dashboard v5.2/Stage 2 Feature Parity (`webui/server.py`, `webui/static/app.js`)**:
+  - Exposed `--profile bugbounty` / `appsec`, `Bug Bounty` module preset, crawler caps (`max_pages`, `max_scripts`), declarative `auth_profile` & `auth_profile_secondary` (strictly redacted from summaries and never saved to `localStorage`), `--authz-write-probes`, OAST settings (`oast_url`, `oast_poll_url`, `oast_listen`, `oast_public_url` with guaranteed cleanup in `finally:`), `--async-http` toggle, and external subdomain/URL imports.
   - Added `GET /api/triage/export-ignore` endpoint (with `?dl=1` attachment mode) and one-click `.websentinel-ignore.json` export buttons in both the Findings triage toolbar and Monitoring view.
-  - Added `'Live Web Prober'` module renderer (priority-ranked HTTP/HTTPS service table), updated Module 12 UI to show `JWT Active Probes`, `BOLA/IDOR Probes`, and replay `Method`, and synchronized stale module descriptions (`Template Scanner v3 (60 Rules)`).
+  - Added `'Live Web Prober'` module renderer (priority-ranked HTTP/HTTPS service table), collapsible **Scan Performance Profile** viewer, Engine v4 Template Playground (`payloads` + `dsl` sample), updated Module 12 UI (`JWT Active Probes`, `BOLA/IDOR Probes`, replay `Method`), and synchronized module metadata (`Template Scanner v4 (63 Rules)`).
 
 ## [5.2.0] - 2026-12-08 — Bug Bounty Engine Upgrade
 
@@ -103,6 +121,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 ### Added
 - Unified Keep-Alive HTTP client, Soft-404 calibration, correlated crawler → DAST → CVE pipeline, HTML report, and the offline test suite.
 
+[5.3.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v5.3.0
 [5.2.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v5.2.0
 [5.1.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v5.1.0
 [5.0.0]: https://github.com/anggalabs/web-sentinel/releases/tag/v5.0.0

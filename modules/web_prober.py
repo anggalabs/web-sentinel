@@ -102,22 +102,50 @@ def score_web_host(
     return score, tags
 
 
-def _probe_single_host(session: PersistentSession, host_or_url: str, extra_ports: tuple = ()) -> dict:
-    """Probe a single subdomain (HTTPS first, HTTP fallback, plus optional extra ports)."""
+def _build_candidates(host_or_url: str, extra_ports: tuple = ()) -> Tuple[str, List[str]]:
     raw = str(host_or_url or "").strip()
     if not raw:
-        return None
-
+        return "", []
     if raw.startswith(("http://", "https://")):
-        candidates = [raw]
         parsed = urlparse(raw)
         host = parsed.netloc or parsed.hostname or raw
-    else:
-        host = raw
-        candidates = [f"https://{host}", f"http://{host}"]
-        for p in extra_ports:
-            scheme = "https" if int(p) in (443, 8443) else "http"
-            candidates.append(f"{scheme}://{host}:{int(p)}")
+        return host, [raw]
+    host = raw
+    candidates = [f"https://{host}", f"http://{host}"]
+    for p in extra_ports:
+        scheme = "https" if int(p) in (443, 8443) else "http"
+        candidates.append(f"{scheme}://{host}:{int(p)}")
+    return host, candidates
+
+
+def _build_service_record(host: str, url: str, resp: dict) -> dict:
+    status = resp.get("status", 0)
+    hdrs = resp.get("headers_lower") or {}
+    body = resp.get("body", "")
+    title = extract_html_title(body)
+    server = hdrs.get("server") or hdrs.get("x-powered-by") or "-"
+    redirect_to = hdrs.get("location", "")
+    tech = _detect_fast_tech(hdrs, body)
+    score, tags = score_web_host(host, status, title=title, tech=tech, redirect_to=redirect_to)
+    return {
+        "host": host,
+        "url": url,
+        "status": status,
+        "title": title or "-",
+        "content_length": len(resp.get("bytes") or b""),
+        "server": server,
+        "tech": tech,
+        "redirect_to": redirect_to,
+        "priority_score": score,
+        "tags": tags,
+    }
+
+
+def _probe_single_host(session: PersistentSession, host_or_url: str, extra_ports: tuple = ()) -> dict:
+    """Probe a single subdomain (HTTPS first, HTTP fallback, plus optional extra ports)."""
+    host, candidates = _build_candidates(host_or_url, extra_ports=extra_ports)
+    if not host or not candidates:
+        return None
 
     for url in candidates:
         try:
@@ -125,25 +153,7 @@ def _probe_single_host(session: PersistentSession, host_or_url: str, extra_ports
             status = resp.get("status", 0)
             if not status:
                 continue
-            hdrs = resp.get("headers_lower") or {}
-            body = resp.get("body", "")
-            title = extract_html_title(body)
-            server = hdrs.get("server") or hdrs.get("x-powered-by") or "-"
-            redirect_to = hdrs.get("location", "")
-            tech = _detect_fast_tech(hdrs, body)
-            score, tags = score_web_host(host, status, title=title, tech=tech, redirect_to=redirect_to)
-            return {
-                "host": host,
-                "url": url,
-                "status": status,
-                "title": title or "-",
-                "content_length": len(resp.get("bytes") or b""),
-                "server": server,
-                "tech": tech,
-                "redirect_to": redirect_to,
-                "priority_score": score,
-                "tags": tags,
-            }
+            return _build_service_record(host, url, resp)
         except ScanCancelled:
             raise
         except Exception:
@@ -160,38 +170,73 @@ def probe_live_web_hosts(
     session: PersistentSession = None,
     max_hosts: int = 80,
     cancel_event=None,
+    use_async: bool = False,
+    telemetry=None,
+    delay: float = 0.0,
+    default_headers: dict = None,
 ) -> dict:
     """Concurrently probe active subdomains for live HTTP/HTTPS services and rank by priority."""
     unique_hosts = [h for h in dict.fromkeys(hosts or []) if h][:max_hosts]
     if not unique_hosts:
-        return {"hosts_probed": 0, "live_count": 0, "live_services": [], "prioritized_urls": []}
+        return {"hosts_probed": 0, "live_count": 0, "live_services": [], "prioritized_urls": [], "mode": "none"}
 
-    print_info(f"Probing {len(unique_hosts)} active host(s) for live HTTP/HTTPS services...")
+    probe_timeout = min(float(timeout or DEFAULT_TIMEOUT), 4.5)
+    can_async = bool(use_async) and not proxy and (session is None or not session.proxy_url)
+    mode = "async-h1" if can_async else "threaded-h1"
+    print_info(f"Probing {len(unique_hosts)} active host(s) for live HTTP/HTTPS services ({mode})...")
     live = []
 
-    with managed_session(
-        session,
-        timeout=min(float(timeout or DEFAULT_TIMEOUT), 4.5),
-        proxy_url=proxy,
-        follow_redirects=False,
-        max_retries=0,
-        use_cookie_jar=False,
-        cancel_event=cancel_event,
-    ) as sess:
-        worker_count = max(1, min(int(threads or 10), 20, len(unique_hosts)))
-        with ScanThreadPool(max_workers=worker_count, cancel_event=cancel_event) as pool:
-            futures = {pool.submit(_probe_single_host, sess, h, extra_ports): h for h in unique_hosts}
-            for fut in as_completed(futures):
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                try:
-                    item = fut.result()
-                except ScanCancelled:
-                    break
-                except Exception:
-                    continue
-                if item:
-                    live.append(item)
+    if can_async:
+        from core.async_http import run_async_probe_groups
+
+        groups = []
+        for h in unique_hosts:
+            host, candidates = _build_candidates(h, extra_ports=extra_ports)
+            if host and candidates:
+                groups.append((host, candidates))
+        eff_tel = telemetry if telemetry is not None else (session.telemetry if session is not None else None)
+        eff_hdrs = default_headers if default_headers is not None else (session.default_headers if session is not None else None)
+        eff_delay = delay if delay else (session.delay if session is not None else 0.0)
+        concurrency = max(16, min(int(threads or 15) * 3, 100, max(1, len(groups))))
+        hits = run_async_probe_groups(
+            groups,
+            concurrency=concurrency,
+            timeout=probe_timeout,
+            delay=eff_delay,
+            max_bytes=131072,
+            default_headers=eff_hdrs,
+            telemetry=eff_tel,
+            cancel_event=cancel_event,
+        )
+        for host, url, resp in hits:
+            live.append(_build_service_record(host, url, resp))
+    else:
+        with managed_session(
+            session,
+            timeout=probe_timeout,
+            proxy_url=proxy,
+            default_headers=default_headers,
+            delay=delay,
+            follow_redirects=False,
+            max_retries=0,
+            use_cookie_jar=False,
+            telemetry=telemetry,
+            cancel_event=cancel_event,
+        ) as sess:
+            worker_count = max(1, min(int(threads or 10), 20, len(unique_hosts)))
+            with ScanThreadPool(max_workers=worker_count, cancel_event=cancel_event) as pool:
+                futures = {pool.submit(_probe_single_host, sess, h, extra_ports): h for h in unique_hosts}
+                for fut in as_completed(futures):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    try:
+                        item = fut.result()
+                    except ScanCancelled:
+                        break
+                    except Exception:
+                        continue
+                    if item:
+                        live.append(item)
 
     live.sort(key=lambda x: (-x["priority_score"], x["host"]))
 
@@ -215,4 +260,5 @@ def probe_live_web_hosts(
         "live_count": len(live),
         "live_services": live,
         "prioritized_urls": [s["url"] for s in live],
+        "mode": mode,
     }

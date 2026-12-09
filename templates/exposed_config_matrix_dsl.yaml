@@ -1,0 +1,31 @@
+id: exposed_config_matrix_dsl
+info:
+  name: Application Configuration File Exposure (ASP.NET / Spring)
+  severity: high
+  category: Information Disclosure
+  tags: config,exposure,dotnet,spring,dsl
+  description: Publicly readable application configuration files (appsettings.json, application.yml, application.properties) frequently disclose database connection strings, service endpoints, and runtime settings.
+  classification:
+    cwe-id: CWE-538
+http:
+  - method: GET
+    attack: pitchfork
+    payloads:
+      cfg_path:
+        - /appsettings.json
+        - /appsettings.Development.json
+        - /application.yml
+        - /application.properties
+      marker:
+        - ConnectionStrings
+        - ConnectionStrings
+        - "spring:"
+        - spring.datasource
+    path:
+      - "{{BaseURL}}{{cfg_path}}"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && content_length > 20'
+          - 'contains(body, marker) && !icontains(header_value("content-type"), "text/html")'

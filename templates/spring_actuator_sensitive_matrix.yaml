@@ -1,0 +1,26 @@
+id: spring_actuator_sensitive_matrix
+info:
+  name: Spring Boot Actuator Diagnostic Endpoints Exposure
+  severity: high
+  category: Misconfiguration
+  tags: java,spring,actuator,exposure,dsl
+  description: Exposed Spring Boot Actuator diagnostic endpoints (metrics, configprops, loggers, threaddump) disclose internal runtime configuration, JVM state, and application properties.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    attack: batteringram
+    payloads:
+      endpoint:
+        - /actuator/metrics
+        - /actuator/configprops
+        - /actuator/loggers
+        - /actuator/threaddump
+    path:
+      - "{{BaseURL}}{{endpoint}}"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && icontains(header_value("content-type"), "json")'
+          - 'contains_any(body, "\"contexts\"", "\"levels\"", "\"threads\"", "\"names\"") && !icontains(body, "<html")'

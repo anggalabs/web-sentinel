@@ -122,32 +122,40 @@ def _is_spa_html_fallback(resp: dict, norm_path: str) -> bool:
     return False
 
 
+def _classify_fuzz_response(resp: dict, norm_path: str, full_url: str, calibration: dict = None):
+    """Apply Soft-404, SPA fallback, and content verification rules to a single HTTP response."""
+    if not resp or not resp.get("status"):
+        return None
+    if calibration and _is_soft_404(resp, norm_path, calibration):
+        return None
+    if _is_spa_html_fallback(resp, norm_path):
+        return None
+
+    status = resp["status"]
+    size = len(resp.get("bytes") or b"")
+    body_head = resp.get("body", "")[:2048]
+    low_path = norm_path.lower()
+
+    if status == 200:
+        if low_path == "/.git/head" and "ref: refs/" in body_head:
+            return (norm_path, status, f"{size} B (Verified Git HEAD)", full_url)
+        if "/.env" in low_path and _ENV_LINE_RE.search(body_head):
+            return (norm_path, status, f"{size} B (Verified KEY=VAL)", full_url)
+
+    if status in (200, 301, 302, 307, 308):
+        return (norm_path, status, f"{size} B", full_url)
+    if status in (401, 403):
+        return (norm_path, status, "Restricted", full_url)
+    return None
+
+
 def check_path_persistent(session: PersistentSession, base_url: str, path: str, calibration: dict = None):
     """Test a single sensitive path using persistent keep-alive session and Soft-404/SPA filters."""
     norm_path = path if path.startswith("/") else "/" + path
     full_url = urljoin(base_url, norm_path)
     try:
         resp = session.request("GET", full_url, follow_redirects=False)
-        if calibration and _is_soft_404(resp, norm_path, calibration):
-            return None
-        if _is_spa_html_fallback(resp, norm_path):
-            return None
-
-        status = resp["status"]
-        size = len(resp["bytes"])
-        body_head = resp.get("body", "")[:2048]
-        low_path = norm_path.lower()
-
-        if status == 200:
-            if low_path == "/.git/head" and "ref: refs/" in body_head:
-                return (norm_path, status, f"{size} B (Verified Git HEAD)", full_url)
-            if "/.env" in low_path and _ENV_LINE_RE.search(body_head):
-                return (norm_path, status, f"{size} B (Verified KEY=VAL)", full_url)
-
-        if status in (200, 301, 302, 307, 308):
-            return (norm_path, status, f"{size} B", full_url)
-        if status in (401, 403):
-            return (norm_path, status, "Restricted", full_url)
+        return _classify_fuzz_response(resp, norm_path, full_url, calibration=calibration)
     except Exception:
         pass
     return None
@@ -162,10 +170,11 @@ def run_directory_fuzzer(
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
     cancel_event=None,
+    use_async: bool = False,
 ):
     """
     Main runner for optimized sensitive file & directory fuzzer.
-    Supports baseline Soft-404 calibration, custom wordlists, and proxy routing.
+    Supports baseline Soft-404 calibration, custom wordlists, stdlib async batch mode, and proxy routing.
     """
     url = normalize_url(url)
     if not url.endswith("/"):
@@ -186,33 +195,71 @@ def run_directory_fuzzer(
     if len(optimized_paths) < len(base_paths):
         print_info(f"Smart Heuristics active: Filtered {len(base_paths) - len(optimized_paths)} irrelevant paths.")
 
+    def _emit_hit(res):
+        path, status, size, full_url = res
+        found_entries.append(res)
+        if status == 200:
+            print_success(f"[{status}] {path} ({size}) -> {full_url}")
+        elif status in (301, 302, 307, 308):
+            print_info(f"[{status}] {path} (Redirect) -> {full_url}")
+        elif status in (401, 403):
+            print_warning(f"[{status}] {path} (Protected / Auth Required)")
+
     found_entries = []
-    with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=False) as sess:
+    mode = "threaded-h1"
+    with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=False,
+                         cancel_event=cancel_event) as sess:
         print_info("Calibrating baseline response for Soft-404 / catch-all detection...")
         calibration = calibrate_soft_404(sess, url)
         if calibration["200_hashes"] or calibration["redirect_locations"]:
             print_warning("Soft-404 / catch-all redirect baseline detected — noisy matches will be filtered.")
 
-        print_info(f"Fuzzing {len(optimized_paths)} paths with Keep-Alive connection pool ({threads} threads)...")
+        can_async = (
+            bool(use_async)
+            and not sess.proxy_url
+            and not sess.http2_requested
+            and sess.reauth_callback is None
+        )
+        if can_async:
+            from core.async_http import run_async_batch
 
-        with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
-            futures = {
-                executor.submit(check_path_persistent, sess, url, p, calibration): p
+            mode = "async-h1"
+            concurrency = max(16, min(int(threads or 20) * 3, 80))
+            print_info(f"Fuzzing {len(optimized_paths)} paths with stdlib Async HTTP worker (concurrency={concurrency})...")
+            norm_items = [
+                (p if p.startswith("/") else "/" + p, urljoin(url, p if p.startswith("/") else "/" + p))
                 for p in optimized_paths
-            }
-            for future in as_completed(futures):
+            ]
+            specs = [{"method": "GET", "url": full_url, "follow_redirects": False} for _, full_url in norm_items]
+            responses = run_async_batch(
+                specs,
+                concurrency=concurrency,
+                timeout=sess.timeout,
+                delay=sess.delay,
+                default_headers=sess.default_headers,
+                user_agent=sess.user_agent,
+                telemetry=sess.telemetry,
+                cancel_event=cancel_event,
+            )
+            for (norm_path, full_url), resp in zip(norm_items, responses):
                 if cancel_event is not None and cancel_event.is_set():
                     break
-                res = future.result()
+                res = _classify_fuzz_response(resp, norm_path, full_url, calibration=calibration)
                 if res:
-                    path, status, size, full_url = res
-                    found_entries.append(res)
-                    if status == 200:
-                        print_success(f"[{status}] {path} ({size}) -> {full_url}")
-                    elif status in (301, 302, 307, 308):
-                        print_info(f"[{status}] {path} (Redirect) -> {full_url}")
-                    elif status in (401, 403):
-                        print_warning(f"[{status}] {path} (Protected / Auth Required)")
+                    _emit_hit(res)
+        else:
+            print_info(f"Fuzzing {len(optimized_paths)} paths with Keep-Alive connection pool ({threads} threads)...")
+            with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
+                futures = {
+                    executor.submit(check_path_persistent, sess, url, p, calibration): p
+                    for p in optimized_paths
+                }
+                for future in as_completed(futures):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    res = future.result()
+                    if res:
+                        _emit_hit(res)
 
     found_entries.sort(key=lambda x: x[1])
 
@@ -223,6 +270,7 @@ def run_directory_fuzzer(
     return {
         "scanned_paths": len(optimized_paths),
         "found_count": len(found_entries),
+        "mode": mode,
         "findings": [f"[{code}] {p} ({u})" for p, code, size, u in found_entries],
         "entries": [
             {"path": p, "status": code, "size": size, "url": u}

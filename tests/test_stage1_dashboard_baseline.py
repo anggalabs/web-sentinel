@@ -299,8 +299,8 @@ class WebDashboardStage1Tests(unittest.TestCase):
         self.assertIn("12", bounty["modules"])
 
         mod7 = next(m for m in meta["modules"] if m["id"] == "7")
-        self.assertIn("v3", mod7["name"])
-        self.assertIn("60", mod7["name"])
+        self.assertIn("v4", mod7["name"])
+        self.assertIn("63", mod7["name"])
 
     def test_parse_scan_request_v52_options_and_secret_redaction(self):
         secret_val = "demo-" + "secret-" + "9911"

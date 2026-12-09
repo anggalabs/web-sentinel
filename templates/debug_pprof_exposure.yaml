@@ -1,0 +1,25 @@
+id: debug_pprof_exposure
+info:
+  name: Go net/http/pprof Diagnostic Profiler Exposure
+  severity: medium
+  category: Information Disclosure
+  tags: golang,debug,pprof,exposure,dsl
+  description: Publicly accessible Go pprof endpoints expose live goroutine traces, memory allocation profiles, and process command-line arguments.
+  classification:
+    cwe-id: CWE-215
+http:
+  - method: GET
+    attack: batteringram
+    payloads:
+      profile_path:
+        - /debug/pprof/
+        - /debug/pprof/cmdline
+        - /debug/pprof/heap?debug=1
+    path:
+      - "{{BaseURL}}{{profile_path}}"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && content_length > 40'
+          - '(contains(body, "/debug/pprof/") && contains(body, "goroutine")) || contains(body, "heap profile:")'

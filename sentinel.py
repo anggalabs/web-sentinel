@@ -31,9 +31,17 @@ from core.config_profile import (
 )
 from core.auth import load_auth_profile, authenticate_session, extract_bearer_or_jwt_tokens, refresh_session_profile
 from core.oast import OastClient
+from core.profiler import ScanProfiler
 from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint
 from core.plugin_loader import discover_plugins, execute_plugin
 from core.reporter import Reporter
+from core.diff import (
+    diff_findings,
+    diff_fail_on_triggered,
+    load_report_findings,
+    save_diff_reports,
+    summarize_diff_risk,
+)
 from core.storage import SentinelStore
 from core.notify import Notifier
 from core.monitor import evaluate_and_alert_diff, watch_loop
@@ -45,6 +53,7 @@ from core.ui import (
     print_success,
     print_warning,
     print_danger,
+    print_table,
     Colors,
 )
 from modules.subdomains import run_subdomain_scanner
@@ -53,7 +62,12 @@ from modules.headers_tech import analyze_headers_and_tech
 from modules.fuzzer import run_directory_fuzzer
 from modules.misconfigs import run_misconfig_auditor
 from modules.templates_scanner import (
-    run_template_scanner, load_templates, validate_template, update_templates_from_source,
+    run_template_scanner,
+    load_templates,
+    validate_template,
+    update_templates_from_source,
+    list_template_packs,
+    resolve_template_packs,
 )
 from modules.threat_intel import run_threat_intel_hunter
 from modules.crawler import run_web_crawler
@@ -66,6 +80,20 @@ from modules.spa_crawler import run_spa_crawler
 from modules.web_prober import probe_live_web_hosts
 
 ALL_MODULE_IDS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12")
+MODULE_LABELS = {
+    "1": "Subdomain Enumeration",
+    "2": "Port Scanner",
+    "3": "Security Headers & Tech",
+    "4": "Web Crawler & API Discovery",
+    "5": "Directory Fuzzer",
+    "6": "Misconfiguration Audit",
+    "7": "Template Vulnerability Audit",
+    "8": "Threat Intelligence & CVE Hunter",
+    "9": "DAST Injection Audit",
+    "10": "TLS/SSL Audit",
+    "11": "DNS & Email Security",
+    "12": "Authentication & Access Control",
+}
 
 
 @dataclass
@@ -90,9 +118,12 @@ class ScanContext:
     max_scripts: int = 40
     profile: str = "appsec"
     templates_dir: str = None
+    template_packs: list = field(default_factory=list)
     template_tags: list = field(default_factory=list)
     template_severities: list = field(default_factory=list)
     http2: bool = False
+    async_http: bool = False
+    profile_scan: bool = False
     enable_spa: bool = False
     auth_profile: dict = field(default_factory=dict)
     secondary_auth_profile: dict = field(default_factory=dict)
@@ -101,6 +132,7 @@ class ScanContext:
     plugins_dir: str = None
     cancel_event: threading.Event = None
     telemetry: HttpTelemetry = field(default_factory=HttpTelemetry)
+    profiler: ScanProfiler = field(default_factory=ScanProfiler)
     detected_tech: list = field(default_factory=list)
     detected_packages: dict = field(default_factory=dict)
     banner_versions: dict = field(default_factory=dict)
@@ -306,9 +338,12 @@ def build_context(
         max_scripts=getattr(args, "max_scripts", 40),
         profile=profile,
         templates_dir=getattr(args, "templates_dir", None),
+        template_packs=resolve_template_packs(_split_csv(getattr(args, "template_pack", None))),
         template_tags=_split_csv(getattr(args, "tags", None)),
         template_severities=_split_csv(getattr(args, "severity", None)),
         http2=bool(getattr(args, "http2", False)),
+        async_http=bool(getattr(args, "async_http", False)),
+        profile_scan=bool(getattr(args, "profile_scan", False)),
         enable_spa=bool(getattr(args, "spa", False)),
         auth_profile=auth_prof,
         secondary_auth_profile=sec_prof,
@@ -320,10 +355,28 @@ def build_context(
     return ctx
 
 
+def _effective_transport(ctx: ScanContext, mod_id: str) -> str:
+    if ctx.http2 and not ctx.async_http:
+        return "httpx-h2"
+    if ctx.async_http and not ctx.proxy and not ctx.http2 and mod_id in ("1", "4", "5", "7", "subscan"):
+        return "async-h1"
+    return "stdlib-h1"
+
+
 def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
     """Execute a single module by ID (1-12) and feed correlated results into ScanContext."""
     check_cancelled(ctx.cancel_event)
+    mod_label = MODULE_LABELS.get(str(mod_id), f"Module {mod_id}")
+    transport = _effective_transport(ctx, str(mod_id))
 
+    with ctx.profiler.measure(str(mod_id), mod_label, telemetry=ctx.telemetry, transport=transport):
+        _execute_module_body(mod_id, ctx, show_header=show_header)
+
+    ctx.reporter.set_telemetry(ctx.telemetry.snapshot())
+    ctx.reporter.set_profile(ctx.profiler.summary())
+
+
+def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True):
     if mod_id == "1":
         if show_header:
             print_header("MODUL 1: SUBDOMAIN ENUMERATION")
@@ -349,6 +402,10 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
                 timeout=ctx.timeout,
                 proxy=ctx.proxy,
                 cancel_event=ctx.cancel_event,
+                use_async=ctx.async_http,
+                telemetry=ctx.telemetry,
+                delay=ctx.delay,
+                default_headers=ctx.default_headers,
             )
             ctx.live_web_services = probe_res.get("live_services", [])
             ctx.reporter.add_result("Live Web Prober", probe_res)
@@ -387,6 +444,7 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
                 exclude=ctx.exclude or None,
                 threads=ctx.threads,
                 cancel_event=ctx.cancel_event,
+                use_async=ctx.async_http,
             )
             api_res = run_api_discovery(
                 ctx.url,
@@ -458,6 +516,7 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
                 session=sess,
                 timeout=ctx.timeout,
                 cancel_event=ctx.cancel_event,
+                use_async=ctx.async_http,
             )
         ctx.reporter.add_result("Directory Fuzzer", res)
 
@@ -470,7 +529,7 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
 
     elif mod_id == "7":
         if show_header:
-            print_header("MODUL 7: TEMPLATE VULNERABILITY AUDIT (ENGINE V3 JSON+YAML)")
+            print_header("MODUL 7: TEMPLATE VULNERABILITY AUDIT (ENGINE V4 JSON+YAML)")
         extra_dirs = [ctx.templates_dir] if ctx.templates_dir else None
         with ctx.build_session(follow_redirects=False) as sess:
             res = run_template_scanner(
@@ -479,10 +538,12 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
                 session=sess,
                 timeout=ctx.timeout,
                 extra_templates_dirs=extra_dirs,
+                packs=ctx.template_packs or None,
                 tags=ctx.template_tags or None,
                 severities=ctx.template_severities or None,
                 oast_client=ctx.oast_client,
                 cancel_event=ctx.cancel_event,
+                use_async=ctx.async_http,
             )
         ctx.reporter.add_result("Template Vulnerability Audit", res)
 
@@ -563,8 +624,6 @@ def execute_module(mod_id: str, ctx: ScanContext, show_header: bool = True):
             )
         ctx.reporter.add_result("Authentication & Access Control", res)
 
-    ctx.reporter.set_telemetry(ctx.telemetry.snapshot())
-
 
 def deep_scan_subdomains(ctx: ScanContext):
     """Run a bounded Template (+ optional Headers) audit against priority-ranked live subdomains."""
@@ -572,82 +631,92 @@ def deep_scan_subdomains(ctx: ScanContext):
     if limit == 0 or not ctx.discovered_subdomains:
         return
 
-    if not ctx.live_web_services:
-        probe_res = probe_live_web_hosts(
-            [h for h in ctx.discovered_subdomains if h and h != ctx.domain],
-            threads=ctx.threads,
-            timeout=ctx.timeout,
-            proxy=ctx.proxy,
-            cancel_event=ctx.cancel_event,
-        )
-        ctx.live_web_services = probe_res.get("live_services", [])
-        if probe_res.get("live_services"):
-            ctx.reporter.add_result("Live Web Prober", probe_res)
+    transport = _effective_transport(ctx, "subscan")
+    with ctx.profiler.measure("subscan", "Subdomain Deep Scan", telemetry=ctx.telemetry, transport=transport):
+        if not ctx.live_web_services:
+            probe_res = probe_live_web_hosts(
+                [h for h in ctx.discovered_subdomains if h and h != ctx.domain],
+                threads=ctx.threads,
+                timeout=ctx.timeout,
+                proxy=ctx.proxy,
+                cancel_event=ctx.cancel_event,
+                use_async=ctx.async_http,
+                telemetry=ctx.telemetry,
+                delay=ctx.delay,
+                default_headers=ctx.default_headers,
+            )
+            ctx.live_web_services = probe_res.get("live_services", [])
+            if probe_res.get("live_services"):
+                ctx.reporter.add_result("Live Web Prober", probe_res)
 
-    prioritized_urls = [
-        svc["url"] for svc in ctx.live_web_services
-        if svc.get("host") and svc.get("host") != ctx.domain
-    ]
-    hosts = prioritized_urls if prioritized_urls else [
-        h for h in ctx.discovered_subdomains if h and h != ctx.domain
-    ]
-    if not hosts:
-        return
-    hosts = hosts[:limit]
-    mode_label = "Template" if ctx.profile == "bugbounty" else "Template + Headers"
-    print_header(f"SUBDOMAIN DEEP SCAN ({len(hosts)} prioritized host, {mode_label})")
+        prioritized_urls = [
+            svc["url"] for svc in ctx.live_web_services
+            if svc.get("host") and svc.get("host") != ctx.domain
+        ]
+        hosts = prioritized_urls if prioritized_urls else [
+            h for h in ctx.discovered_subdomains if h and h != ctx.domain
+        ]
+        if not hosts:
+            return
+        hosts = hosts[:limit]
+        mode_label = "Template" if ctx.profile == "bugbounty" else "Template + Headers"
+        print_header(f"SUBDOMAIN DEEP SCAN ({len(hosts)} prioritized host, {mode_label})")
 
-    all_findings = []
-    scanned = []
-    for host in hosts:
-        if ctx.cancel_event is not None and ctx.cancel_event.is_set():
-            break
-        sub_url = normalize_url(host)
-        host_label = urlparse(sub_url).netloc or host
-        print_info(f"Scanning subdomain: {Colors.BOLD}{host_label}{Colors.RESET}")
-        scanned.append(host_label)
-        try:
-            with ctx.build_session(follow_redirects=False) as sess:
-                tpl = run_template_scanner(
-                    sub_url, threads=ctx.threads, session=sess, timeout=ctx.timeout,
-                    oast_client=ctx.oast_client, cancel_event=ctx.cancel_event,
-                )
-            for f in tpl.get("findings", []):
-                all_findings.append({**f, "host": host_label, "url": f.get("url", sub_url)})
-        except ScanCancelled:
-            break
-        except Exception as e:
-            print_warning(f"Template scan gagal untuk {host_label}: {e}")
-        if ctx.profile == "bugbounty":
-            continue
-        try:
-            with ctx.build_session(follow_redirects=True) as sess:
-                hdr = analyze_headers_and_tech(sub_url, session=sess, timeout=ctx.timeout)
-            if hdr.get("missing_headers_count", 0) > 0:
-                missing = [k for k, v in hdr.get("headers_audit", {}).items() if v == "MISSING"]
-                all_findings.append({
-                    "name": f"Missing {len(missing)} Security Headers", "severity": "LOW",
-                    "category": "Security Headers", "host": host_label,
-                    "url": hdr.get("final_url", sub_url), "description": ", ".join(missing),
-                })
-        except ScanCancelled:
-            break
-        except Exception as e:
-            print_warning(f"Header scan gagal untuk {host_label}: {e}")
+        all_findings = []
+        scanned = []
+        for host in hosts:
+            if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                break
+            sub_url = normalize_url(host)
+            host_label = urlparse(sub_url).netloc or host
+            print_info(f"Scanning subdomain: {Colors.BOLD}{host_label}{Colors.RESET}")
+            scanned.append(host_label)
+            try:
+                with ctx.build_session(follow_redirects=False) as sess:
+                    tpl = run_template_scanner(
+                        sub_url, threads=ctx.threads, session=sess, timeout=ctx.timeout,
+                        packs=ctx.template_packs or None,
+                        oast_client=ctx.oast_client, cancel_event=ctx.cancel_event,
+                        use_async=ctx.async_http,
+                    )
+                for f in tpl.get("findings", []):
+                    all_findings.append({**f, "host": host_label, "url": f.get("url", sub_url)})
+            except ScanCancelled:
+                break
+            except Exception as e:
+                print_warning(f"Template scan gagal untuk {host_label}: {e}")
+            if ctx.profile == "bugbounty":
+                continue
+            try:
+                with ctx.build_session(follow_redirects=True) as sess:
+                    hdr = analyze_headers_and_tech(sub_url, session=sess, timeout=ctx.timeout)
+                if hdr.get("missing_headers_count", 0) > 0:
+                    missing = [k for k, v in hdr.get("headers_audit", {}).items() if v == "MISSING"]
+                    all_findings.append({
+                        "name": f"Missing {len(missing)} Security Headers", "severity": "LOW",
+                        "category": "Security Headers", "host": host_label,
+                        "url": hdr.get("final_url", sub_url), "description": ", ".join(missing),
+                    })
+            except ScanCancelled:
+                break
+            except Exception as e:
+                print_warning(f"Header scan gagal untuk {host_label}: {e}")
 
-    ctx.reporter.add_result("Subdomain Deep Scan", {
-        "hosts_scanned": scanned,
-        "total_hosts": len(scanned),
-        "total_findings": len(all_findings),
-        "findings": all_findings,
-    })
+        ctx.reporter.add_result("Subdomain Deep Scan", {
+            "hosts_scanned": scanned,
+            "total_hosts": len(scanned),
+            "total_findings": len(all_findings),
+            "findings": all_findings,
+        })
     ctx.reporter.set_telemetry(ctx.telemetry.snapshot())
+    ctx.reporter.set_profile(ctx.profiler.summary())
     print_success(f"Subdomain deep scan selesai: {len(all_findings)} temuan dari {len(scanned)} host.")
 
 
 def export_reports(ctx: ScanContext) -> list:
     """Save configured report formats and return created file paths."""
     ctx.reporter.set_telemetry(ctx.telemetry.snapshot())
+    ctx.reporter.set_profile(ctx.profiler.summary())
     fmt = (ctx.report_format or "all").lower()
     saved = []
     if fmt in ("all", "full", "md", "markdown"):
@@ -687,20 +756,24 @@ def _apply_config_profile(args):
         "delay": DEFAULT_DELAY, "output": "reports", "format": "all", "fail_on": "none",
         "max_sub_scan": 5, "max_pages": 30, "max_scripts": 40, "profile": "appsec",
         "templates_dir": None, "tags": None, "severity": None,
-        "ignore": None, "db": None, "auth_profile": None, "auth_profile_secondary": None,
+        "ignore": None, "diff": None, "summary_md": None, "db": None, "auth_profile": None, "auth_profile_secondary": None,
         "plugins_dir": None, "import_subdomains": None, "import_urls": None,
         "oast_url": None, "oast_poll_url": None, "oast_listen": None, "oast_public_url": None,
     }
     for key, default_val in defaults.items():
         if key in profile and getattr(args, key, default_val) == default_val:
             setattr(args, key, profile[key])
-    for flag in ("all", "no_blind", "http2", "spa", "bounty", "authz_write_probes"):
+    for flag in ("all", "no_blind", "http2", "async_http", "profile_scan", "spa", "bounty", "authz_write_probes", "fail_on_new", "github_summary"):
         if profile.get(flag) and not getattr(args, flag, False):
             setattr(args, flag, True)
     if profile.get("headers"):
         args.header = list(profile["headers"]) + list(args.header or [])
     if profile.get("exclude"):
         args.exclude = list(profile["exclude"]) + list(args.exclude or [])
+    if profile.get("template_pack"):
+        tp = profile["template_pack"]
+        tp_list = [tp] if isinstance(tp, str) else list(tp)
+        args.template_pack = tp_list + list(getattr(args, "template_pack", []) or [])
     if profile.get("notify") and not args.notify:
         args.notify = list(profile["notify"])
     return args
@@ -746,7 +819,7 @@ def interactive_menu(args, ignore_rules=None, triage_map=None):
         print(f" {Colors.BOLD}[4]{Colors.RESET} Web Spider, Secrets, CSRF, OpenAPI/GraphQL & Param Mining")
         print(f" {Colors.BOLD}[5]{Colors.RESET} Sensitive Files & Directory Fuzzer (Soft-404 Calibrated)")
         print(f" {Colors.BOLD}[6]{Colors.RESET} Web Misconfiguration Audit (CORS, Clickjacking, HTTP Methods)")
-        print(f" {Colors.BOLD}[7]{Colors.RESET} {Colors.RED}{Colors.BOLD}Template Scanner v3 (60+ JSON/YAML Rules + Extractors){Colors.RESET}")
+        print(f" {Colors.BOLD}[7]{Colors.RESET} {Colors.RED}{Colors.BOLD}Template Scanner v4 (63+ JSON/YAML · Payloads Matrix & DSL){Colors.RESET}")
         print(f" {Colors.BOLD}[8]{Colors.RESET} {Colors.MAGENTA}Threat Intelligence & CVE Hunter (Shodan + OSV.dev + Banners){Colors.RESET}")
         print(f" {Colors.BOLD}[9]{Colors.RESET} {Colors.RED}Active DAST Audit (GET/POST/JSON APIs, SQLi, XSS, LFI, SSTI){Colors.RESET}")
         print(f" {Colors.BOLD}[10]{Colors.RESET} {Colors.CYAN}TLS/SSL & Certificate Security Audit{Colors.RESET}")
@@ -860,6 +933,9 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
             findings = ctx.reporter.extract_security_findings()
             counts = ctx.reporter.summarize_severities(findings)
             tel = ctx.telemetry.snapshot()
+            tel["profiling"] = ctx.profiler.summary()
+            if ctx.profile_scan:
+                ctx.profiler.print_summary()
             print_success(
                 f"Audit selesai untuk {ctx.domain} "
                 f"({tel['requests']} req, avg {tel['avg_latency_ms']}ms). Laporan: {', '.join(saved)}"
@@ -891,7 +967,54 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
             elif notifier.enabled():
                 notifier.send_scan_summary(ctx.domain, counts, findings, report_links=links)
 
-            if fail_on_triggered(ctx, args.fail_on):
+            diff_delta = None
+            diff_risk = None
+            diff_baseline_name = None
+            baseline_path = getattr(args, "diff", None)
+            if baseline_path:
+                prev_meta, prev_findings = load_report_findings(baseline_path)
+                diff_baseline_name = prev_meta["name"]
+                curr_meta = {
+                    "name": os.path.basename(next((p for p in saved if p.endswith(".json")), ctx.domain)),
+                    "target": ctx.domain,
+                    "scan_time": ctx.reporter.timestamp,
+                }
+                diff_delta = diff_findings(prev_findings, findings)
+                diff_risk = summarize_diff_risk(prev_findings, findings)
+                diff_saved = save_diff_reports(
+                    diff_delta,
+                    curr_meta,
+                    prev_meta,
+                    output_dir=ctx.output_dir,
+                    formats=("html", "md", "sarif"),
+                    risk=diff_risk,
+                )
+                ds = diff_delta["summary"]
+                sign = "+" if diff_risk["risk_delta"] > 0 else ""
+                print_info(
+                    f"Diff vs {prev_meta['name']}: +{ds['new']} new, {ds['regressed']} regressed, "
+                    f"-{ds['fixed']} fixed, {ds['unchanged']} unchanged "
+                    f"(Risk {diff_risk['previous_risk_score']} -> {diff_risk['current_risk_score']}, {sign}{diff_risk['risk_delta']}). "
+                    f"Output: {', '.join(diff_saved)}"
+                )
+
+            summary_path = getattr(args, "summary_md", None)
+            if not summary_path and getattr(args, "github_summary", False):
+                summary_path = os.environ.get("GITHUB_STEP_SUMMARY") or None
+            if summary_path:
+                ctx.reporter.save_ci_summary(
+                    summary_path,
+                    delta=diff_delta,
+                    risk=diff_risk,
+                    baseline_name=diff_baseline_name,
+                    append=(idx > 1 or bool(getattr(args, "github_summary", False))),
+                )
+                print_info(f"CI Markdown summary ditulis ke: {summary_path}")
+
+            if getattr(args, "fail_on_new", False) and diff_delta is not None:
+                if diff_fail_on_triggered(diff_delta, args.fail_on):
+                    worst_fail = True
+            elif fail_on_triggered(ctx, args.fail_on):
                 worst_fail = True
     finally:
         if oast_client is not None:
@@ -925,9 +1048,18 @@ def main():
     parser.add_argument("--update-templates", metavar="URL", help="Unduh & validasi paket template JSON/YAML dari URL ke ~/.websentinel/templates")
     parser.add_argument("--plugins-dir", help="Direktori berisi plugin AuditPlugin (.py) kustom")
     parser.add_argument("--tags", help="Filter template berdasarkan tag (pisahkan koma, mis. api,cloud)")
+    parser.add_argument("--template-pack", action="append", default=[], help="Gunakan paket template kurasi (mis. quick-wins,cloud-devops,api-graphql,v4-dsl)")
+    parser.add_argument("--list-packs", action="store_true", help="Tampilkan daftar template pack kurasi beserta jumlah rule lalu keluar")
     parser.add_argument("--severity", help="Filter template berdasarkan severity (mis. critical,high)")
     parser.add_argument("--validate-templates", action="store_true", help="Validasi seluruh file template JSON/YAML lalu keluar")
+    parser.add_argument("--diff", metavar="BASELINE_JSON", help="Bandingkan hasil scan dengan report JSON baseline & ekspor Executive HTML/MD/Delta SARIF diff")
+    parser.add_argument("--diff-reports", nargs=2, metavar=("OLD_JSON", "NEW_JSON"), help="Bandingkan dua report JSON tersimpan secara offline (HTML/MD/Delta SARIF) lalu keluar")
+    parser.add_argument("--fail-on-new", action="store_true", help="Saat memakai --diff / --diff-reports, gagal (exit 2) HANYA jika temuan baru/regresi memenuhi --fail-on")
+    parser.add_argument("--summary-md", metavar="FILE", help="Tulis ringkasan Markdown ringkas untuk CI/PR (atau file step summary)")
+    parser.add_argument("--github-summary", action="store_true", help="Tulis ringkasan Markdown ke $GITHUB_STEP_SUMMARY secara otomatis di GitHub Actions")
     parser.add_argument("--http2", action="store_true", help="Aktifkan HTTP/2 multiplexing (memerlukan extra web-sentinel[http2])")
+    parser.add_argument("--async-http", action="store_true", help="Aktifkan worker async HTTP stdlib (asyncio) untuk probing & template batch berskala besar")
+    parser.add_argument("--profile-scan", action="store_true", help="Tampilkan ringkasan performa & bottleneck per-modul setelah scan selesai")
     parser.add_argument("--spa", action="store_true", help="Aktifkan headless SPA crawler (memerlukan extra web-sentinel[browser])")
     parser.add_argument("--auth-profile", help="File JSON profil autentikasi utama (form_login/json_login/bearer/basic)")
     parser.add_argument("--auth-profile-secondary", help="File JSON profil autentikasi sekunder untuk differential access-control & BOLA (Modul 12)")
@@ -1023,6 +1155,44 @@ def main():
             return
         except Exception as exc:
             print_danger(f"Update template gagal: {exc}")
+            sys.exit(1)
+
+    if args.list_packs:
+        packs = list_template_packs(extra_dirs=[args.templates_dir] if args.templates_dir else None)
+        print_info(f"Curated Template Packs ({len(packs)} packs):")
+        rows = [[p["id"], str(p["count"]), p["name"], p["description"]] for p in packs]
+        print_table(["Pack ID", "Rules", "Name", "Description"], rows)
+        return
+
+    if args.diff_reports:
+        try:
+            old_path, new_path = args.diff_reports
+            prev_meta, prev_findings = load_report_findings(old_path)
+            curr_meta, curr_findings = load_report_findings(new_path)
+            delta = diff_findings(prev_findings, curr_findings)
+            risk = summarize_diff_risk(prev_findings, curr_findings)
+            saved = save_diff_reports(
+                delta,
+                curr_meta,
+                prev_meta,
+                output_dir=args.output,
+                formats=("html", "md", "sarif", "json"),
+                risk=risk,
+            )
+            ds = delta["summary"]
+            sign = "+" if risk["risk_delta"] > 0 else ""
+            print_success(
+                f"Diff selesai ({prev_meta['name']} -> {curr_meta['name']}): "
+                f"+{ds['new']} new, {ds['regressed']} regressed, -{ds['fixed']} fixed, {ds['unchanged']} unchanged "
+                f"(Risk {risk['previous_risk_score']} -> {risk['current_risk_score']}, {sign}{risk['risk_delta']})"
+            )
+            print_info(f"Laporan diff tersimpan: {', '.join(saved)}")
+            if args.fail_on and args.fail_on.lower() != "none" and diff_fail_on_triggered(delta, args.fail_on):
+                print_danger(f"Ambang diff --fail-on '{args.fail_on}' terpenuhi. Keluar dengan kode 2.")
+                sys.exit(2)
+            return
+        except Exception as exc:
+            print_danger(f"Gagal membandingkan laporan: {exc}")
             sys.exit(1)
 
     if args.validate_templates:

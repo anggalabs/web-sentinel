@@ -22,6 +22,7 @@ import queue
 import threading
 import traceback
 import webbrowser
+from datetime import datetime
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
@@ -40,10 +41,25 @@ from core.auth import load_auth_profile  # noqa: E402
 from core.oast import OastClient  # noqa: E402
 from core.config_profile import export_ignore_from_triage  # noqa: E402
 from core.reporter import Reporter  # noqa: E402
+from core.diff import (  # noqa: E402
+    diff_findings,
+    render_diff_html,
+    render_diff_markdown,
+    render_diff_sarif,
+    summarize_diff_risk,
+)
 from core.storage import SentinelStore, compute_risk_score  # noqa: E402
 from core.monitor import ScheduleRunner, evaluate_and_alert_diff  # noqa: E402
 from core.ui import print_info, print_success, print_warning, Colors  # noqa: E402
-from modules.templates_scanner import validate_template, parse_template_text, TEMPLATE_EXTENSIONS  # noqa: E402
+from modules.templates_scanner import (  # noqa: E402
+    validate_template,
+    parse_template_text,
+    list_template_packs,
+    resolve_template_packs,
+    template_matches_pack,
+    TEMPLATE_PACKS,
+    TEMPLATE_EXTENSIONS,
+)
 
 UI_VERSION = VERSION
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -88,8 +104,8 @@ MODULES = [
      "kind": "active", "desc": "File sensitif & direktori dengan kalibrasi soft-404 & deteksi SPA fallback."},
     {"id": "6", "key": "Misconfiguration Audit", "name": "Misconfiguration Audit", "short": "Misconfig",
      "kind": "active", "desc": "CORS, clickjacking & HTTP methods berisiko (OPTIONS/TRACE)."},
-    {"id": "7", "key": "Template Vulnerability Audit", "name": "Template Scanner v3 (60 Rules)", "short": "Templates",
-     "kind": "active", "desc": "Engine v3 (JSON+YAML): multi-step, extractor, tags, size/duration/OAST matcher & custom rules."},
+    {"id": "7", "key": "Template Vulnerability Audit", "name": "Template Scanner v4 (63 Rules)", "short": "Templates",
+     "kind": "active", "desc": "Engine v4 (JSON+YAML): payloads matrix, safe DSL matcher, multi-step, extractor, size/duration/OAST & custom rules."},
     {"id": "8", "key": "Threat Intelligence & CVE Hunter", "name": "Threat Intel & CVE Hunter", "short": "Threat Intel",
      "kind": "passive", "desc": "Shodan InternetDB + OSV.dev (JS library & server banner CVSS).", "depends": ["3"]},
     {"id": "9", "key": "DAST Injection Audit", "name": "Active DAST Injection", "short": "DAST",
@@ -111,7 +127,7 @@ PRESETS = [
     {"id": "web", "name": "Audit Web", "modules": ["3", "4", "5", "6", "7", "10"], "profile": "appsec",
      "desc": "Audit aplikasi web lengkap tanpa injeksi payload aktif."},
     {"id": "api", "name": "API & Auth", "modules": ["3", "4", "7", "9", "12"], "profile": "appsec",
-     "desc": "OpenAPI/GraphQL, template v3, DAST JSON & Access-Control / JWT audit."},
+     "desc": "OpenAPI/GraphQL, template v4, DAST JSON & Access-Control / JWT audit."},
     {"id": "bounty", "name": "Bug Bounty", "modules": ["1", "4", "5", "6", "7", "9", "11", "12"], "profile": "bugbounty",
      "desc": "High-signal Bug Bounty: recon prioritas, takeover, JS secrets, DAST, BOLA/JWT tanpa noise N/A."},
     {"id": "full", "name": "Full Pipeline", "modules": list(MODULE_IDS), "profile": "appsec",
@@ -249,11 +265,18 @@ class ScanJob:
 
     def snapshot_results(self, reporter: Reporter, telemetry: dict = None):
         modules = json.loads(json.dumps(reporter.report_data.get("modules", {}), default=str))
+        profiling = json.loads(json.dumps(reporter.report_data.get("profiling", {}), default=str))
         findings = reporter.extract_security_findings()
         counts = reporter.summarize_severities(findings)
         compliance = reporter.compliance_summary(findings)
         with self._cond:
-            self.results = {"modules": modules, "findings": findings, "counts": counts, "compliance": compliance}
+            self.results = {
+                "modules": modules,
+                "findings": findings,
+                "counts": counts,
+                "compliance": compliance,
+                "profiling": profiling,
+            }
             if telemetry is not None:
                 self.telemetry = dict(telemetry)
             self.results_version += 1
@@ -296,6 +319,7 @@ class ScanJob:
                 "max_pages": self.options.get("max_pages", 30),
                 "max_scripts": self.options.get("max_scripts", 40),
                 "http2": bool(self.options.get("http2")),
+                "async_http": bool(self.options.get("async_http")),
                 "spa": bool(self.options.get("spa")),
                 "authz_write_probes": bool(self.options.get("authz_write_probes")),
                 "oast_enabled": bool(self.options.get("oast_url") or self.options.get("oast_listen")),
@@ -304,6 +328,7 @@ class ScanJob:
                 "has_imported_subdomains": bool(self.options.get("import_subdomains")),
                 "has_imported_urls": bool(self.options.get("import_urls")),
                 "tags": list(self.options.get("tags") or []),
+                "template_packs": list(self.options.get("template_packs") or []),
                 "severity": list(self.options.get("severity") or []),
                 "auth_headers": len(self.options.get("headers") or []) + (1 if self.options.get("cookie") else 0),
             },
@@ -465,9 +490,11 @@ class JobManager:
                 max_scripts=opts.get("max_scripts", 40),
                 profile=profile,
                 templates_dir=self.custom_templates_dir,
+                template_packs=list(opts.get("template_packs") or []),
                 template_tags=list(opts.get("tags") or []),
                 template_severities=list(opts.get("severity") or []),
                 http2=bool(opts.get("http2")),
+                async_http=bool(opts.get("async_http")),
                 enable_spa=bool(opts.get("spa")),
                 auth_profile=dict(opts.get("auth_profile") or {}),
                 secondary_auth_profile=dict(opts.get("auth_profile_secondary") or {}),
@@ -558,6 +585,8 @@ class JobManager:
             job.finished = time.time()
             if ctx is not None:
                 tel = ctx.telemetry.snapshot()
+                tel["profiling"] = ctx.profiler.summary()
+                ctx.reporter.set_profile(tel["profiling"])
                 job.snapshot_results(ctx.reporter, tel)
                 if self.store is not None:
                     try:
@@ -735,6 +764,7 @@ def parse_scan_request(payload: dict):
         return [x.strip() for x in str(val or "").split(",") if x.strip()]
 
     tags = _csv_list(payload.get("tags"))
+    template_packs = resolve_template_packs(_csv_list(payload.get("template_packs")))
     severity = _csv_list(payload.get("severity"))
 
     no_blind = bool(payload.get("no_blind"))
@@ -787,8 +817,10 @@ def parse_scan_request(payload: dict):
         "max_pages": max_pages,
         "max_scripts": max_scripts,
         "tags": tags,
+        "template_packs": template_packs,
         "severity": severity,
         "http2": bool(payload.get("http2")),
+        "async_http": bool(payload.get("async_http")),
         "spa": bool(payload.get("spa")),
         "auth_profile": auth_profile,
         "auth_profile_secondary": auth_profile_secondary,
@@ -913,21 +945,89 @@ class ReportStore:
                 "findings": findings,
                 "counts": counts,
                 "compliance": reporter.compliance_summary(findings),
+                "profiling": data.get("profiling") or {},
             },
         }
 
     def diff(self, name: str, other: str):
-        from core.diff import diff_findings
         base_data, base_findings = self._findings_for(name, include_suppressed=False)
         other_data, other_findings = self._findings_for(other, include_suppressed=False)
         if base_data is None or other_data is None:
             return None
         delta = diff_findings(other_findings, base_findings)
+        risk = summarize_diff_risk(other_findings, base_findings)
         return {
             "current": {"name": name, "target": base_data.get("target"), "scan_time": base_data.get("scan_time")},
             "previous": {"name": other, "target": other_data.get("target"), "scan_time": other_data.get("scan_time")},
+            "risk": risk,
             "diff": delta,
         }
+
+
+def _format_scan_ts(ts) -> str:
+    if not ts:
+        return "-"
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return str(ts)
+
+
+def _diff_history_scans(store: SentinelStore, current_id: str, previous_id: str):
+    """Compare two scans stored in SQLite (filtering false_positive/accepted_risk triage)."""
+    curr = store.get_scan(current_id)
+    prev = store.get_scan(previous_id)
+    if not curr or not prev:
+        return None
+    triage = store.get_triage_map()
+    suppressed_states = {"false_positive", "accepted_risk"}
+
+    def _active(items):
+        out = []
+        for f in items or []:
+            fp = f.get("fingerprint") or ""
+            st = (triage.get(fp) or {}).get("status", "open")
+            if st not in suppressed_states:
+                out.append(f)
+        return out
+
+    prev_f = _active(prev.get("findings"))
+    curr_f = _active(curr.get("findings"))
+    delta = diff_findings(prev_f, curr_f)
+    risk = summarize_diff_risk(prev_f, curr_f)
+    return {
+        "current": {
+            "id": curr["id"],
+            "name": f"scan_{curr['id']}",
+            "target": curr.get("domain") or curr.get("target"),
+            "scan_time": _format_scan_ts(curr.get("created")),
+        },
+        "previous": {
+            "id": prev["id"],
+            "name": f"scan_{prev['id']}",
+            "target": prev.get("domain") or prev.get("target"),
+            "scan_time": _format_scan_ts(prev.get("created")),
+        },
+        "risk": risk,
+        "diff": delta,
+    }
+
+
+def _render_diff_export_bytes(result: dict, fmt: str) -> tuple:
+    """Render diff export payload as (bytes, content_type, extension, safe_slug)."""
+    base_slug = re.sub(r"[^A-Za-z0-9._\-]", "_", os.path.splitext(str(result["current"]["name"]))[0])
+    if fmt == "html":
+        body = render_diff_html(
+            result["diff"], result["current"], result["previous"], risk=result.get("risk")
+        ).encode("utf-8")
+        return body, "text/html; charset=utf-8", "html", base_slug
+    if fmt == "md":
+        body = render_diff_markdown(
+            result["diff"], result["current"], result["previous"], risk=result.get("risk")
+        ).encode("utf-8")
+        return body, "text/markdown; charset=utf-8", "md", base_slug
+    body = json.dumps(render_diff_sarif(result["diff"], result["current"]), indent=2).encode("utf-8")
+    return body, "application/json; charset=utf-8", "sarif", base_slug
 
 
 def load_template_catalog(custom_dir: str = None) -> list:
@@ -953,6 +1053,7 @@ def load_template_catalog(custom_dir: str = None) -> list:
             tmpl["file"] = fname
             tmpl["format"] = "yaml" if fname.endswith((".yaml", ".yml")) else "json"
             tmpl["custom"] = is_custom
+            tmpl["packs"] = [pid for pid in TEMPLATE_PACKS if template_matches_pack(tmpl, pid)]
             items.append(tmpl)
     items.sort(key=lambda t: (order.get(str(t.get("severity", "")).upper(), 5), str(t.get("name", ""))))
     return items
@@ -1127,6 +1228,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "plugins": [p.meta() for p in discover_plugins(self.server.manager.plugins_dir)],
                     "modules": MODULES,
                     "presets": PRESETS,
+                    "template_packs": list_template_packs(
+                        extra_dirs=[self.server.custom_templates_dir] if self.server.custom_templates_dir else None
+                    ),
                     "profiles": list(PROFILES),
                     "formats": list(REPORT_FORMATS),
                     "defaults": {
@@ -1161,6 +1265,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 rv = _int(qs.get("rv", ["-1"])[0], -1)
                 return self._json(200, job.detail(since=since, results_version=rv))
 
+            if path == "/api/history/diff/export":
+                curr_id = (qs.get("current", [""])[0] or "").strip()
+                prev_id = (qs.get("previous", [""])[0] or "").strip()
+                fmt = (qs.get("format", ["html"])[0] or "html").strip().lower()
+                if not curr_id or not prev_id:
+                    return self._error(400, "Parameter 'current' dan 'previous' wajib diisi.")
+                if fmt not in ("html", "md", "sarif"):
+                    return self._error(400, "Format diff tidak didukung (pilih: html, md, sarif).")
+                result = _diff_history_scans(self.server.store, curr_id, prev_id)
+                if not result:
+                    return self._error(404, "Salah satu scan SQLite tidak ditemukan.")
+                body, ctype, ext, base_slug = _render_diff_export_bytes(result, fmt)
+                extra = {
+                    "Content-Security-Policy": REPORT_CSP,
+                    "Content-Disposition": f'attachment; filename="diff_{base_slug}.{ext}"',
+                }
+                return self._send_bytes(200, body, ctype, extra)
+
+            if path == "/api/history/diff":
+                curr_id = (qs.get("current", [""])[0] or "").strip()
+                prev_id = (qs.get("previous", [""])[0] or "").strip()
+                if not curr_id or not prev_id:
+                    return self._error(400, "Parameter 'current' dan 'previous' wajib diisi.")
+                result = _diff_history_scans(self.server.store, curr_id, prev_id)
+                if not result:
+                    return self._error(404, "Salah satu scan SQLite tidak ditemukan.")
+                return self._json(200, result)
+
+            m = re.match(r"^/api/history/([A-Za-z0-9_\-]{4,64})$", path)
+            if m:
+                scan_rec = self.server.store.get_scan(m.group(1))
+                if not scan_rec:
+                    return self._error(404, "Riwayat scan tidak ditemukan.")
+                return self._json(200, scan_rec)
+
             if path == "/api/history":
                 domain = qs.get("domain", [None])[0]
                 limit = min(200, max(1, _int(qs.get("limit", ["50"])[0], 50)))
@@ -1190,6 +1329,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "reports": self.server.reports.list(),
                     "dir": self.server.reports.output_dir,
                 })
+            m = re.match(r"^/api/reports/([^/]+)/diff/export$", path)
+            if m:
+                other = qs.get("other", [""])[0]
+                fmt = (qs.get("format", ["html"])[0] or "html").strip().lower()
+                if not other:
+                    return self._error(400, "Parameter 'other' (laporan pembanding) wajib diisi.")
+                if fmt not in ("html", "md", "sarif"):
+                    return self._error(400, "Format diff tidak didukung (pilih: html, md, sarif).")
+                result = self.server.reports.diff(unquote(m.group(1)), unquote(other))
+                if not result:
+                    return self._error(404, "Salah satu laporan tidak ditemukan atau bukan .json.")
+                body, ctype, ext, base_slug = _render_diff_export_bytes(result, fmt)
+                extra = {
+                    "Content-Security-Policy": REPORT_CSP,
+                    "Content-Disposition": f'attachment; filename="diff_{base_slug}.{ext}"',
+                }
+                return self._send_bytes(200, body, ctype, extra)
             m = re.match(r"^/api/reports/([^/]+)/diff$", path)
             if m:
                 other = qs.get("other", [""])[0]
@@ -1208,6 +1364,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             m = re.match(r"^/reports/([^/]+)$", path)
             if m:
                 return self._report_file(unquote(m.group(1)), download="dl" in qs)
+            if path == "/api/templates/packs":
+                return self._json(200, {
+                    "packs": list_template_packs(
+                        extra_dirs=[self.server.custom_templates_dir] if self.server.custom_templates_dir else None
+                    )
+                })
             if path == "/api/templates":
                 return self._json(200, {"templates": load_template_catalog(self.server.custom_templates_dir)})
             return self._error(404, "Tidak ditemukan.")

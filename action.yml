@@ -1,5 +1,5 @@
 name: "Web-Sentinel Security Audit"
-description: "Run automated web/API reconnaissance, template scanning, TLS/DNS hygiene, and DAST with SARIF/JUnit reporting."
+description: "Run automated web/API reconnaissance, Template Engine v4 scanning, TLS/DNS hygiene, DAST, and PR baseline diffing with SARIF/JUnit/Step Summary reporting."
 author: "anggalabs"
 branding:
   icon: "shield"
@@ -13,6 +13,22 @@ inputs:
     description: "Comma-separated module IDs (1-12) or 'all' (default: 3,4,6,7,10,11)"
     required: false
     default: "3,4,6,7,10,11"
+  profile:
+    description: "Audit reporting profile: appsec or bugbounty (default: appsec)"
+    required: false
+    default: "appsec"
+  template-packs:
+    description: "Comma-separated curated Template Engine v4 packs (e.g. quick-wins,api-graphql,v4-dsl)"
+    required: false
+    default: ""
+  async-http:
+    description: "Enable pure-stdlib asyncio concurrent HTTP worker (true/false, default: true)"
+    required: false
+    default: "true"
+  profile-scan:
+    description: "Print per-module performance & bottleneck profile (true/false, default: false)"
+    required: false
+    default: "false"
   format:
     description: "Report format: all, full, sarif, junit, csv, html, json, md"
     required: false
@@ -21,6 +37,18 @@ inputs:
     description: "Fail workflow when findings meet/exceed severity: none, low, medium, high, critical"
     required: false
     default: "high"
+  diff-baseline:
+    description: "Path to baseline Web-Sentinel JSON report to generate Executive HTML/MD/Delta SARIF diff"
+    required: false
+    default: ""
+  fail-on-new:
+    description: "When diff-baseline is set, fail ONLY if new or regressed findings meet fail-on (true/false)"
+    required: false
+    default: "false"
+  step-summary:
+    description: "Write Web-Sentinel Markdown audit & diff summary to GitHub Actions Step Summary (true/false)"
+    required: false
+    default: "true"
   output-dir:
     description: "Directory where generated reports are saved"
     required: false
@@ -38,11 +66,11 @@ inputs:
     required: false
     default: ""
   extra-args:
-    description: "Additional CLI arguments passed verbatim to sentinel.py"
+    description: "Additional CLI arguments passed to sentinel.py"
     required: false
     default: ""
   upload-sarif:
-    description: "Upload generated SARIF report to GitHub Code Scanning (true/false)"
+    description: "Upload generated SARIF (or Delta SARIF when diff-baseline is set) to GitHub Code Scanning (true/false)"
     required: false
     default: "false"
 
@@ -50,6 +78,15 @@ outputs:
   reports-dir:
     description: "Directory containing generated scan reports"
     value: ${{ inputs.output-dir }}
+  sarif-file:
+    description: "Path to the primary SARIF (or Delta SARIF) file generated"
+    value: ${{ steps.scan.outputs.sarif_file }}
+  diff-summary-file:
+    description: "Path to generated Markdown diff report (when diff-baseline is provided)"
+    value: ${{ steps.scan.outputs.diff_md_file }}
+  exit-code:
+    description: "Web-Sentinel exit code (0 = pass, 2 = fail-on threshold triggered)"
+    value: ${{ steps.scan.outputs.exit_code }}
 
 runs:
   using: "composite"
@@ -60,39 +97,88 @@ runs:
         python-version: "3.12"
 
     - name: Run Web-Sentinel Audit
+      id: scan
       shell: bash
+      env:
+        WS_TARGET: ${{ inputs.target }}
+        WS_MODULES: ${{ inputs.modules }}
+        WS_PROFILE: ${{ inputs.profile }}
+        WS_PACKS: ${{ inputs.template-packs }}
+        WS_ASYNC_HTTP: ${{ inputs.async-http }}
+        WS_PROFILE_SCAN: ${{ inputs.profile-scan }}
+        WS_FORMAT: ${{ inputs.format }}
+        WS_FAIL_ON: ${{ inputs.fail-on }}
+        WS_DIFF_BASELINE: ${{ inputs.diff-baseline }}
+        WS_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
+        WS_STEP_SUMMARY: ${{ inputs.step-summary }}
+        WS_OUTPUT_DIR: ${{ inputs.output-dir }}
+        WS_EXCLUDE: ${{ inputs.exclude }}
+        WS_IGNORE_FILE: ${{ inputs.ignore-file }}
+        WS_CONFIG_FILE: ${{ inputs.config-file }}
+        WS_EXTRA_ARGS: ${{ inputs.extra-args }}
       run: |
         set +e
-        ARGS=(-t "${{ inputs.target }}" -o "${{ inputs.output-dir }}" --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}")
-        if [ "${{ inputs.modules }}" = "all" ]; then
+        ARGS=(-t "$WS_TARGET" -o "$WS_OUTPUT_DIR" --format "$WS_FORMAT" --fail-on "$WS_FAIL_ON" --profile "$WS_PROFILE")
+        if [ "$WS_MODULES" = "all" ]; then
           ARGS+=(--all)
         else
-          ARGS+=(-m "${{ inputs.modules }}")
+          ARGS+=(-m "$WS_MODULES")
         fi
-        if [ -n "${{ inputs.ignore-file }}" ]; then
-          ARGS+=(--ignore "${{ inputs.ignore-file }}")
+        if [ "$WS_ASYNC_HTTP" = "true" ]; then
+          ARGS+=(--async-http)
         fi
-        if [ -n "${{ inputs.config-file }}" ]; then
-          ARGS+=(--config "${{ inputs.config-file }}")
+        if [ "$WS_PROFILE_SCAN" = "true" ]; then
+          ARGS+=(--profile-scan)
         fi
-        if [ -n "${{ inputs.exclude }}" ]; then
-          IFS=',' read -ra EXCL <<< "${{ inputs.exclude }}"
+        if [ -n "$WS_PACKS" ]; then
+          ARGS+=(--template-pack "$WS_PACKS")
+        fi
+        if [ -n "$WS_IGNORE_FILE" ]; then
+          ARGS+=(--ignore "$WS_IGNORE_FILE")
+        fi
+        if [ -n "$WS_CONFIG_FILE" ]; then
+          ARGS+=(--config "$WS_CONFIG_FILE")
+        fi
+        if [ -n "$WS_DIFF_BASELINE" ]; then
+          ARGS+=(--diff "$WS_DIFF_BASELINE")
+          if [ "$WS_FAIL_ON_NEW" = "true" ]; then
+            ARGS+=(--fail-on-new)
+          fi
+        fi
+        if [ "$WS_STEP_SUMMARY" = "true" ]; then
+          ARGS+=(--github-summary)
+        fi
+        if [ -n "$WS_EXCLUDE" ]; then
+          IFS=',' read -ra EXCL <<< "$WS_EXCLUDE"
           for pat in "${EXCL[@]}"; do
-            ARGS+=(--exclude "$pat")
+            [ -n "$pat" ] && ARGS+=(--exclude "$pat")
           done
         fi
         # shellcheck disable=SC2206
-        EXTRA=(${{ inputs.extra-args }})
+        EXTRA=($WS_EXTRA_ARGS)
         python3 "${{ github.action_path }}/sentinel.py" "${ARGS[@]}" "${EXTRA[@]}"
         EXIT_CODE=$?
+
+        SARIF_FILE=""
+        if [ -n "$WS_DIFF_BASELINE" ]; then
+          SARIF_FILE=$(ls -t "$WS_OUTPUT_DIR"/diff_*.sarif 2>/dev/null | head -n 1 || true)
+        fi
+        if [ -z "$SARIF_FILE" ]; then
+          SARIF_FILE=$(ls -t "$WS_OUTPUT_DIR"/report_*.sarif 2>/dev/null | head -n 1 || true)
+        fi
+        DIFF_MD=$(ls -t "$WS_OUTPUT_DIR"/diff_*.md 2>/dev/null | head -n 1 || true)
+
         echo "SCAN_EXIT_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
+        echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+        echo "sarif_file=$SARIF_FILE" >> "$GITHUB_OUTPUT"
+        echo "diff_md_file=$DIFF_MD" >> "$GITHUB_OUTPUT"
         exit 0
 
     - name: Upload SARIF to GitHub Code Scanning
-      if: ${{ inputs.upload-sarif == 'true' }}
+      if: ${{ inputs.upload-sarif == 'true' && steps.scan.outputs.sarif_file != '' }}
       uses: github/codeql-action/upload-sarif@v3
       with:
-        sarif_file: ${{ inputs.output-dir }}
+        sarif_file: ${{ steps.scan.outputs.sarif_file }}
 
     - name: Enforce fail-on exit code
       shell: bash

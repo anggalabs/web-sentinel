@@ -1,34 +1,156 @@
 """
-Template-Based Vulnerability Scanner Engine v3 (JSON + Nuclei-Compatible YAML).
+Template-Based Vulnerability Scanner Engine v4 (JSON + Nuclei-Compatible YAML).
 
-v3 Capabilities:
+v4 Capabilities:
 - Loads native JSON and YAML/YML detection rules (via PyYAML if installed, else stdlib yaml_lite)
-- Normalizes Nuclei-style YAML schemas (id, info.{name,severity,tags,classification}, http[].{method,path,matchers})
-- Matchers: status, word, header/location, regex, size (min/max/values), duration (ms), negative
+- Normalizes Nuclei-style YAML schemas (id, info.{name,severity,tags,classification}, http[].{method,path,payloads,attack,matchers})
+- Matchers: status, word, header/location, regex, size (min/max/values), duration (ms), oast, dsl (safe AST evaluator), negative
+- Payloads Matrix: batteringram, pitchfork, and clusterbomb variable substitution with bounded combinations & stop_at_first_match
 - Extractors: regex capture groups for reports & step-to-step variable chaining
-- Multi-step chained requests (`requests: [...]`), dynamic variables ({{BaseURL}}, {{RootURL}}, {{Hostname}}, {{Host}})
+- Multi-step chained requests (`requests: [...]`), dynamic variables ({{BaseURL}}, {{RootURL}}, {{Hostname}}, {{Host}}, {{oast-url}})
 - Generates redacted Proof-of-Concept `poc_curl` reproducers on every hit
-- Community template updater (`--update-templates`) with strict schema validation before installation
+- Community template updater (`--update-templates`) with strict schema & DSL validation before installation
 """
 
+import io
+import itertools
+import json
 import os
 import re
 import sys
-import json
 import zipfile
-import io
-from urllib.parse import urljoin, urlparse
 from concurrent.futures import as_completed
+from urllib.parse import urljoin, urlparse
 
+from core.concurrency import ScanCancelled, ScanThreadPool
 from core.config import DEFAULT_TIMEOUT, VERSION
-from core.concurrency import ScanThreadPool, ScanCancelled
-from core.http_client import PersistentSession, managed_session, normalize_url, build_curl_reproducer
+from core.dsl import eval_dsl_expression, validate_dsl_expression
+from core.http_client import PersistentSession, build_curl_reproducer, managed_session, normalize_url
+from core.ui import Colors, print_danger, print_info, print_success, print_table, print_warning
 from core.yaml_lite import load_yaml_text
-from core.ui import print_info, print_warning, print_danger, print_success, print_table, Colors
 
 VALID_SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}
-VALID_MATCHER_TYPES = {"status", "word", "header", "regex", "size", "duration", "oast"}
+VALID_MATCHER_TYPES = {"status", "word", "header", "regex", "size", "duration", "oast", "dsl"}
+VALID_ATTACK_MODES = {"batteringram", "pitchfork", "clusterbomb"}
+DEFAULT_MAX_PAYLOAD_COMBINATIONS = 64
+HARD_MAX_PAYLOAD_COMBINATIONS = 256
 TEMPLATE_EXTENSIONS = (".json", ".yaml", ".yml")
+_PAYLOAD_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-]*$")
+
+TEMPLATE_PACKS = {
+    "quick-wins": {
+        "name": "Quick Wins (High-Signal)",
+        "description": "Critical & High impact exposures ideal for fast Bug Bounty & CI sweeps.",
+        "severities": ["CRITICAL", "HIGH"],
+        "tags": ["credentials", "debug", "actuator"],
+        "id_tokens": ["env_file", "git_", "aws_credentials", "ssh_private", "backup_sql", "wp_config", "kubeconfig", "terraform_state", "werkzeug", "django_debug", "laravel_debug", "docker_registry", "elasticsearch", "firebase", "s3_bucket"],
+    },
+    "cloud-devops": {
+        "name": "Cloud, Containers & DevOps",
+        "description": "Cloud storage, Kubernetes, Docker, CI/CD, Terraform, Consul, Jenkins & observability.",
+        "tags": ["cloud", "devops", "docker", "kubernetes", "cicd", "terraform", "helm", "consul", "s3", "monitoring"],
+        "id_tokens": ["docker", "kube", "helm", "terraform", "consul", "jenkins", "gitlab_ci", "github_actions", "travis_ci", "ansible", "grafana", "kibana", "prometheus", "firebase", "s3_bucket", "aws_credentials"],
+    },
+    "api-graphql": {
+        "name": "API, OpenAPI & GraphQL",
+        "description": "Swagger/OpenAPI specs, GraphQL introspection, GraphiQL, FastAPI & API docs.",
+        "tags": ["api", "graphql", "swagger", "openapi", "docs"],
+        "id_tokens": ["swagger", "openapi", "graphql", "graphiql", "fastapi", "actuator_mappings"],
+    },
+    "java-spring": {
+        "name": "Java & Spring Boot",
+        "description": "Spring Boot Actuator endpoints (heapdump, env, beans, mappings, matrix) & Tomcat.",
+        "tags": ["java", "spring", "actuator", "tomcat"],
+        "id_tokens": ["spring_actuator", "actuator_", "tomcat", "exposed_config_matrix"],
+    },
+    "php-cms": {
+        "name": "PHP, Laravel, Symfony & WordPress",
+        "description": "WordPress, Laravel, Symfony, phpinfo, phpMyAdmin, Adminer & Composer exposures.",
+        "tags": ["php", "laravel", "symfony", "wordpress", "composer"],
+        "id_tokens": ["wp_", "wordpress", "laravel", "symfony", "phpinfo", "phpmyadmin", "adminer", "composer"],
+    },
+    "python-web": {
+        "name": "Python Web & Frameworks",
+        "description": "Django DEBUG pages, Flask/Werkzeug debugger, FastAPI docs & PyPI credentials.",
+        "tags": ["python", "django", "flask", "werkzeug", "fastapi"],
+        "id_tokens": ["django", "werkzeug", "fastapi", "pypirc"],
+    },
+    "secrets-vcs": {
+        "name": "Secrets, Credentials & Source Control",
+        "description": "Leaked .env, .git, .svn, AWS/SSH/npm/PyPI keys, kubeconfig, SQL backups & app configs.",
+        "tags": ["credentials", "vcs", "config"],
+        "id_tokens": ["env_file", "git_", "svn_", "aws_credentials", "ssh_private", "npmrc", "pypirc", "kubeconfig", "backup_sql", "wp_config", "exposed_config_matrix", "terraform_state"],
+    },
+    "v4-dsl": {
+        "name": "Engine v4 (Matrix & DSL Rules)",
+        "description": "Rules powered by Template Engine v4 payloads matrices and safe AST DSL matchers.",
+        "tags": ["dsl"],
+        "require_v4": True,
+    },
+}
+
+
+def resolve_template_packs(packs) -> list:
+    """Normalize and validate template pack identifiers."""
+    if not packs:
+        return []
+    raw = [packs] if isinstance(packs, str) else list(packs)
+    out = []
+    for item in raw:
+        for tok in str(item).split(","):
+            pid = tok.strip().lower()
+            if not pid:
+                continue
+            if pid not in TEMPLATE_PACKS:
+                valid = ", ".join(sorted(TEMPLATE_PACKS.keys()))
+                raise ValueError(f"Template pack tidak dikenal: '{pid}'. Pilihan: {valid}")
+            if pid not in out:
+                out.append(pid)
+    return out
+
+
+def template_matches_pack(tmpl: dict, pack_id: str) -> bool:
+    """Return True if a normalized template belongs to the specified curated pack."""
+    spec = TEMPLATE_PACKS.get(str(pack_id).lower())
+    if not spec:
+        return False
+    if spec.get("require_v4"):
+        has_payloads = bool(tmpl.get("payloads"))
+        has_dsl = any(str(m.get("type", "")).lower() == "dsl" for m in (tmpl.get("matchers") or []))
+        if has_payloads or has_dsl:
+            return True
+    sev = str(tmpl.get("severity", "")).upper()
+    t_tags = {str(x).lower() for x in (tmpl.get("tags") or [])}
+    tid = str(tmpl.get("id", "")).lower()
+
+    if spec.get("severities") and sev in spec["severities"] and not spec.get("require_v4"):
+        if not spec.get("tags") and not spec.get("id_tokens"):
+            return True
+    if spec.get("tags") and (t_tags & set(spec["tags"])):
+        if spec.get("severities"):
+            if sev in spec["severities"]:
+                return True
+        else:
+            return True
+    if spec.get("id_tokens") and any(tok in tid for tok in spec["id_tokens"]):
+        return True
+    return False
+
+
+def list_template_packs(templates: list = None, extra_dirs: list = None) -> list:
+    """Return curated template packs enriched with live matching rule counts."""
+    loaded = templates if templates is not None else load_templates(extra_dirs=extra_dirs)
+    catalog = []
+    for pid, spec in TEMPLATE_PACKS.items():
+        matched = [t for t in loaded if template_matches_pack(t, pid)]
+        catalog.append({
+            "id": pid,
+            "name": spec["name"],
+            "description": spec["description"],
+            "count": len(matched),
+            "sample_ids": [t.get("id", "") for t in matched[:6]],
+        })
+    return catalog
 
 
 def _resolve_templates_dir() -> str:
@@ -48,6 +170,26 @@ def _resolve_templates_dir() -> str:
     return candidates[0]
 
 
+def _normalize_matcher(m: dict) -> dict:
+    nm = dict(m)
+    if "status" in nm and "values" not in nm:
+        nm["values"] = nm.pop("status")
+    if "case-insensitive" in nm and "case_insensitive" not in nm:
+        nm["case_insensitive"] = nm.pop("case-insensitive")
+    if "dsl" in nm and isinstance(nm["dsl"], str):
+        nm["dsl"] = [nm["dsl"]]
+    return nm
+
+
+def _normalize_step_path(raw_path: str) -> str:
+    clean_p = str(raw_path).replace("{{BaseURL}}", "").replace("{{RootURL}}", "")
+    if not clean_p:
+        return "/"
+    if clean_p.startswith(("http://", "https://", "/", "{{")):
+        return clean_p
+    return "/" + clean_p
+
+
 def normalize_template(raw: dict) -> dict:
     """Normalize either a native Web-Sentinel template or a Nuclei-style YAML template."""
     if not isinstance(raw, dict):
@@ -60,6 +202,12 @@ def normalize_template(raw: dict) -> dict:
             out["severity"] = str(out["severity"]).upper()
         if isinstance(out.get("tags"), str):
             out["tags"] = [t.strip() for t in out["tags"].split(",") if t.strip()]
+        if "attack" in out and out["attack"] is not None:
+            out["attack"] = str(out["attack"]).strip().lower()
+        if "stop-at-first-match" in out and "stop_at_first_match" not in out:
+            out["stop_at_first_match"] = bool(out.pop("stop-at-first-match"))
+        if isinstance(out.get("matchers"), list):
+            out["matchers"] = [_normalize_matcher(m) if isinstance(m, dict) else m for m in out["matchers"]]
         return out
 
     # Nuclei-compatible schema translation
@@ -86,9 +234,14 @@ def normalize_template(raw: dict) -> dict:
         http_blocks = [http_blocks]
 
     steps = []
-    matchers = list(raw.get("matchers") or [])
+    matchers = [_normalize_matcher(m) if isinstance(m, dict) else m for m in (raw.get("matchers") or [])]
     extractors = list(raw.get("extractors") or [])
     m_cond = raw.get("matchers_condition") or raw.get("matchers-condition") or "and"
+    attack = raw.get("attack")
+    payloads = raw.get("payloads")
+    stop_first = raw.get("stop_at_first_match")
+    if stop_first is None and "stop-at-first-match" in raw:
+        stop_first = raw.get("stop-at-first-match")
 
     for blk in http_blocks:
         if not isinstance(blk, dict):
@@ -106,10 +259,18 @@ def normalize_template(raw: dict) -> dict:
         body = blk.get("body")
         follow = bool(blk.get("redirects") or blk.get("follow_redirects"))
 
+        if blk.get("attack") and not attack:
+            attack = blk["attack"]
+        if blk.get("payloads") is not None and payloads is None:
+            payloads = blk["payloads"]
+        if stop_first is None:
+            if "stop_at_first_match" in blk:
+                stop_first = blk["stop_at_first_match"]
+            elif "stop-at-first-match" in blk:
+                stop_first = blk["stop-at-first-match"]
+
         for p in path_list:
-            clean_p = str(p).replace("{{BaseURL}}", "").replace("{{RootURL}}", "")
-            if not clean_p.startswith(("http://", "https://", "/")):
-                clean_p = "/" + clean_p
+            clean_p = _normalize_step_path(p)
             step = {"method": method, "path": clean_p, "follow_redirects": follow}
             if headers:
                 step["headers"] = headers
@@ -123,12 +284,7 @@ def normalize_template(raw: dict) -> dict:
             for m in blk["matchers"]:
                 if not isinstance(m, dict):
                     continue
-                nm = dict(m)
-                if "status" in nm and "values" not in nm:
-                    nm["values"] = nm.pop("status")
-                if "case-insensitive" in nm and "case_insensitive" not in nm:
-                    nm["case_insensitive"] = nm.pop("case-insensitive")
-                matchers.append(nm)
+                matchers.append(_normalize_matcher(m))
         if blk.get("matchers-condition"):
             m_cond = blk["matchers-condition"]
         if blk.get("extractors") and not extractors:
@@ -147,6 +303,12 @@ def normalize_template(raw: dict) -> dict:
         "matchers": matchers,
         "extractors": extractors,
     }
+    if attack is not None:
+        out["attack"] = str(attack).strip().lower()
+    if payloads is not None:
+        out["payloads"] = payloads
+    if stop_first is not None:
+        out["stop_at_first_match"] = bool(stop_first)
     if len(steps) == 1:
         out["request"] = steps[0]
     elif len(steps) > 1:
@@ -166,8 +328,66 @@ def parse_template_text(text: str, filename: str = "") -> dict:
     return normalize_template(raw)
 
 
+def _estimate_payload_combinations(payloads: dict, attack: str = None) -> int:
+    if not isinstance(payloads, dict) or not payloads:
+        return 1
+    lists = [v for v in payloads.values() if isinstance(v, list)]
+    if not lists or any(len(v) == 0 for v in lists):
+        return 0
+    mode = (attack or ("batteringram" if len(lists) == 1 else "pitchfork")).lower()
+    if mode == "batteringram":
+        return len(lists[0])
+    if mode == "pitchfork":
+        return min(len(v) for v in lists)
+    if mode == "clusterbomb":
+        total = 1
+        for v in lists:
+            total *= len(v)
+        return total
+    return 0
+
+
+def expand_payload_matrix(
+    payloads: dict = None,
+    attack: str = None,
+    max_combinations: int = DEFAULT_MAX_PAYLOAD_COMBINATIONS,
+) -> list:
+    """Expand template `payloads` into a list of variable dicts according to `attack` mode.
+
+    Modes:
+    - `batteringram`: iterates values from the primary list and binds each value to every key.
+    - `pitchfork`: zips payload lists in lockstep (stops at shortest list).
+    - `clusterbomb`: Cartesian product across all payload lists (bounded by `max_combinations`).
+    """
+    if not payloads or not isinstance(payloads, dict):
+        return [{}]
+
+    keys = list(payloads.keys())
+    lists = [list(payloads[k]) for k in keys if isinstance(payloads[k], list) and payloads[k]]
+    if len(lists) != len(keys):
+        return [{}]
+
+    cap = max(1, min(int(max_combinations or DEFAULT_MAX_PAYLOAD_COMBINATIONS), HARD_MAX_PAYLOAD_COMBINATIONS))
+    mode = (attack or ("batteringram" if len(keys) == 1 else "pitchfork")).strip().lower()
+    combos = []
+
+    if mode == "batteringram":
+        for val in lists[0][:cap]:
+            combos.append({k: val for k in keys})
+    elif mode == "pitchfork":
+        for row in itertools.islice(zip(*lists), cap):
+            combos.append({k: v for k, v in zip(keys, row)})
+    elif mode == "clusterbomb":
+        for row in itertools.islice(itertools.product(*lists), cap):
+            combos.append({k: v for k, v in zip(keys, row)})
+    else:
+        return [{}]
+
+    return combos or [{}]
+
+
 def validate_template(tmpl: dict) -> tuple:
-    """Validate a JSON or YAML detection template schema. Returns (is_valid: bool, errors: list)."""
+    """Validate a JSON or YAML detection template schema (Engine v4). Returns (is_valid: bool, errors: list)."""
     if not isinstance(tmpl, dict):
         return False, ["Template harus berupa objek JSON/YAML."]
     norm = normalize_template(tmpl)
@@ -194,6 +414,31 @@ def validate_template(tmpl: dict) -> tuple:
         if not step.get("path"):
             errors.append(f"Step request #{idx + 1} wajib memiliki 'path'.")
 
+    # Validate Engine v4 payloads matrix & attack mode
+    attack = norm.get("attack")
+    if attack is not None and str(attack).lower() not in VALID_ATTACK_MODES:
+        errors.append(
+            f"Mode attack tidak valid '{attack}' (pilih: {', '.join(sorted(VALID_ATTACK_MODES))})."
+        )
+
+    if "payloads" in norm and norm["payloads"] is not None:
+        payloads = norm["payloads"]
+        if not isinstance(payloads, dict) or not payloads:
+            errors.append("Field 'payloads' harus berupa mapping non-kosong (nama_var -> list nilai).")
+        else:
+            for pkey, pvals in payloads.items():
+                if not isinstance(pkey, str) or not _PAYLOAD_KEY_RE.match(pkey):
+                    errors.append(f"Nama variabel payload tidak valid: '{pkey}'.")
+                if not isinstance(pvals, list) or not pvals:
+                    errors.append(f"Payload '{pkey}' harus berupa list non-kosong.")
+                elif any(isinstance(v, (dict, list)) for v in pvals):
+                    errors.append(f"Nilai di dalam payload '{pkey}' harus berupa skalar (string/angka/bool).")
+            est = _estimate_payload_combinations(payloads, attack=attack)
+            if est > HARD_MAX_PAYLOAD_COMBINATIONS:
+                errors.append(
+                    f"Kombinasi matrix payloads terlalu besar ({est} > batas {HARD_MAX_PAYLOAD_COMBINATIONS})."
+                )
+
     matchers = norm.get("matchers")
     if not isinstance(matchers, list) or not matchers:
         errors.append("Template wajib memiliki minimal satu matcher pada 'matchers'.")
@@ -211,6 +456,17 @@ def validate_template(tmpl: dict) -> tuple:
                         re.compile(pat)
                     except re.error as exc:
                         errors.append(f"Regex matcher #{idx + 1} tidak valid ({pat}): {exc}")
+            if mtype == "dsl":
+                dsl_list = m.get("dsl")
+                if isinstance(dsl_list, str):
+                    dsl_list = [dsl_list]
+                if not isinstance(dsl_list, list) or not dsl_list:
+                    errors.append(f"DSL matcher #{idx + 1} wajib memiliki list ekspresi pada field 'dsl'.")
+                else:
+                    for expr in dsl_list:
+                        ok_dsl, err_dsl = validate_dsl_expression(expr)
+                        if not ok_dsl:
+                            errors.append(f"DSL matcher #{idx + 1} tidak valid: {err_dsl}")
 
     return len(errors) == 0, errors
 
@@ -220,8 +476,9 @@ def load_templates(
     extra_dirs: list = None,
     tags: list = None,
     severities: list = None,
+    packs: list = None,
 ) -> list:
-    """Load JSON & YAML templates from bundled + optional extra dirs with tag/severity filtering."""
+    """Load JSON & YAML templates from bundled + optional extra dirs with pack/tag/severity filtering."""
     dirs = []
     if templates_dir:
         dirs.append(os.path.expanduser(templates_dir))
@@ -258,6 +515,11 @@ def load_templates(
                 templates.append(tmpl)
             except Exception:
                 pass
+
+    if packs:
+        pack_ids = resolve_template_packs(packs)
+        if pack_ids:
+            templates = [t for t in templates if any(template_matches_pack(t, pid) for pid in pack_ids)]
 
     if tags:
         wanted_tags = {t.strip().lower() for t in tags if t and t.strip()}
@@ -335,7 +597,7 @@ def _render_vars(value, variables: dict):
     if isinstance(value, str):
         out = value
         for k, v in variables.items():
-            out = out.replace("{{" + k + "}}", str(v))
+            out = out.replace("{{" + str(k) + "}}", str(v))
         return out
     if isinstance(value, dict):
         return {k: _render_vars(v, variables) for k, v in value.items()}
@@ -365,9 +627,16 @@ def _match_condition(checks: list, condition: str) -> bool:
     return all(checks) if condition.lower() == "and" else any(checks)
 
 
-def _eval_single_matcher(resp: dict, matcher: dict, oast_client=None, oast_token: str = None) -> bool:
+def _eval_single_matcher(
+    resp: dict,
+    matcher: dict,
+    oast_client=None,
+    oast_token: str = None,
+    variables: dict = None,
+) -> bool:
     mtype = matcher.get("type", "").lower()
-    cond = matcher.get("condition", "or").lower()
+    default_cond = "and" if mtype == "dsl" else "or"
+    cond = matcher.get("condition", default_cond).lower()
     matched = False
 
     if mtype == "oast":
@@ -421,6 +690,18 @@ def _eval_single_matcher(resp: dict, matcher: dict, oast_client=None, oast_token
         if "max_ms" in matcher:
             checks.append(ms <= float(matcher["max_ms"]))
         matched = all(checks) if checks else False
+
+    elif mtype == "dsl":
+        exprs = matcher.get("dsl") or []
+        if isinstance(exprs, str):
+            exprs = [exprs]
+        checks = []
+        for expr in exprs:
+            try:
+                checks.append(eval_dsl_expression(expr, resp=resp, variables=variables))
+            except Exception:
+                checks.append(False)
+        matched = _match_condition(checks, cond)
 
     if matcher.get("negative"):
         return not matched
@@ -480,104 +761,181 @@ def _template_uses_oast(tmpl: dict) -> bool:
     return any(str(m.get("type", "")).lower() == "oast" for m in (tmpl.get("matchers") or []))
 
 
-def evaluate_template(session: PersistentSession, base_url: str, template: dict, oast_client=None):
-    """Execute single or multi-step JSON/YAML template request(s) and evaluate matchers."""
+def _build_finding(
+    tmpl: dict,
+    last_resp: dict,
+    last_method: str,
+    last_path: str,
+    last_url: str,
+    last_headers,
+    last_body,
+    payload_combo: dict = None,
+) -> dict:
+    finding = {
+        "id": tmpl.get("id"),
+        "name": tmpl.get("name"),
+        "severity": tmpl.get("severity", "MEDIUM"),
+        "category": tmpl.get("category", "General"),
+        "tags": list(tmpl.get("tags") or []),
+        "path": last_path,
+        "url": last_url,
+        "status": last_resp["status"],
+        "description": tmpl.get("description", ""),
+        "confidence": "confirmed",
+        "poc_curl": build_curl_reproducer(last_method, last_url, headers=last_headers, body=last_body),
+    }
+    if tmpl.get("cwe"):
+        finding["cwe"] = tmpl["cwe"]
+    if tmpl.get("references"):
+        finding["references"] = tmpl["references"]
+    if payload_combo:
+        finding["matched_payloads"] = dict(payload_combo)
+    extracted = _run_extractors(last_resp, tmpl.get("extractors", []))
+    if extracted:
+        finding["extracted"] = extracted
+    return finding
+
+
+def evaluate_template_all(
+    session: PersistentSession,
+    base_url: str,
+    template: dict,
+    oast_client=None,
+    cancel_event=None,
+    stop_at_first_match: bool = None,
+) -> list:
+    """Execute single/multi-step + payloads-matrix JSON/YAML template and return matching findings."""
     tmpl = normalize_template(template)
+    matchers = tmpl.get("matchers", [])
+    if not matchers:
+        return []
+
+    uses_oast = _template_uses_oast(tmpl)
+    if uses_oast and (oast_client is None or not oast_client.enabled):
+        return []
+
     parsed = urlparse(base_url)
     root_url = f"{parsed.scheme}://{parsed.netloc}"
-    variables = {
+    base_vars = {
         "BaseURL": base_url.rstrip("/"),
         "RootURL": root_url,
         "Hostname": parsed.hostname or "",
         "Host": parsed.netloc or parsed.hostname or "",
     }
 
-    oast_token = None
-    if _template_uses_oast(tmpl):
-        if oast_client is None or not oast_client.enabled:
-            return None
-        oast_token, cb_url = oast_client.register_probe(
-            f"Template: {tmpl.get('name', tmpl.get('id', 'oast'))}",
-            base_url,
-        )
-        variables["oast-url"] = cb_url
-        variables["interactsh-url"] = cb_url
-
     steps = tmpl.get("requests")
     if not isinstance(steps, list) or not steps:
         steps = [tmpl.get("request", {})]
 
-    last_resp = None
-    last_method = "GET"
-    last_path = "/"
-    last_url = base_url
-    last_headers = None
-    last_body = None
-
-    for step in steps:
-        method = _render_vars(step.get("method", "GET"), variables)
-        path = _render_vars(step.get("path", "/"), variables)
-        target_url = path if path.startswith(("http://", "https://")) else urljoin(base_url, path)
-        headers = _render_vars(step.get("headers"), variables)
-        body = _render_vars(step.get("body"), variables)
-        follow = step.get("follow_redirects", False)
-
-        try:
-            resp = session.request(
-                method,
-                target_url,
-                headers=headers,
-                body=body,
-                follow_redirects=follow,
-            )
-        except ScanCancelled:
-            raise
-        except Exception:
-            return None
-
-        last_resp = resp
-        last_method = method
-        last_path = path
-        last_url = target_url
-        last_headers = headers
-        last_body = body
-        if step.get("extract_vars"):
-            _extract_step_vars(resp, step["extract_vars"], variables)
-
-    if last_resp is None:
-        return None
-
-    matchers = tmpl.get("matchers", [])
-    if not matchers:
-        return None
+    combos = expand_payload_matrix(
+        tmpl.get("payloads"),
+        attack=tmpl.get("attack"),
+        max_combinations=tmpl.get("max_payload_combinations", DEFAULT_MAX_PAYLOAD_COMBINATIONS),
+    )
+    if stop_at_first_match is None:
+        stop_first = tmpl.get("stop_at_first_match", True)
+    else:
+        stop_first = bool(stop_at_first_match)
 
     cond = tmpl.get("matchers_condition", "and").lower()
-    results = [_eval_single_matcher(last_resp, m, oast_client=oast_client, oast_token=oast_token) for m in matchers]
-    is_hit = all(results) if cond == "and" else any(results)
+    findings = []
 
-    if is_hit:
-        finding = {
-            "id": tmpl.get("id"),
-            "name": tmpl.get("name"),
-            "severity": tmpl.get("severity", "MEDIUM"),
-            "category": tmpl.get("category", "General"),
-            "tags": list(tmpl.get("tags") or []),
-            "path": last_path,
-            "url": last_url,
-            "status": last_resp["status"],
-            "description": tmpl.get("description", ""),
-            "confidence": "confirmed",
-            "poc_curl": build_curl_reproducer(last_method, last_url, headers=last_headers, body=last_body),
-        }
-        if tmpl.get("cwe"):
-            finding["cwe"] = tmpl["cwe"]
-        if tmpl.get("references"):
-            finding["references"] = tmpl["references"]
-        extracted = _run_extractors(last_resp, tmpl.get("extractors", []))
-        if extracted:
-            finding["extracted"] = extracted
-        return finding
-    return None
+    for combo in combos:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+
+        variables = dict(base_vars)
+        if combo:
+            variables.update(combo)
+
+        oast_token = None
+        if uses_oast:
+            oast_token, cb_url = oast_client.register_probe(
+                f"Template: {tmpl.get('name', tmpl.get('id', 'oast'))}",
+                base_url,
+            )
+            variables["oast-url"] = cb_url
+            variables["interactsh-url"] = cb_url
+
+        last_resp = None
+        last_method = "GET"
+        last_path = "/"
+        last_url = base_url
+        last_headers = None
+        last_body = None
+        failed_step = False
+
+        for step in steps:
+            method = _render_vars(step.get("method", "GET"), variables)
+            raw_path = _render_vars(step.get("path", "/"), variables)
+            path = raw_path if str(raw_path).startswith(("http://", "https://", "/")) else ("/" + str(raw_path))
+            target_url = path if path.startswith(("http://", "https://")) else urljoin(base_url, path)
+            headers = _render_vars(step.get("headers"), variables)
+            body = _render_vars(step.get("body"), variables)
+            follow = step.get("follow_redirects", False)
+
+            try:
+                resp = session.request(
+                    method,
+                    target_url,
+                    headers=headers,
+                    body=body,
+                    follow_redirects=follow,
+                )
+            except ScanCancelled:
+                raise
+            except Exception:
+                failed_step = True
+                break
+
+            last_resp = resp
+            last_method = method
+            last_path = path
+            last_url = target_url
+            last_headers = headers
+            last_body = body
+            if step.get("extract_vars"):
+                _extract_step_vars(resp, step["extract_vars"], variables)
+
+        if failed_step or last_resp is None:
+            continue
+
+        results = [
+            _eval_single_matcher(
+                last_resp, m, oast_client=oast_client, oast_token=oast_token, variables=variables
+            )
+            for m in matchers
+        ]
+        is_hit = all(results) if cond == "and" else any(results)
+        if is_hit:
+            findings.append(
+                _build_finding(
+                    tmpl,
+                    last_resp,
+                    last_method,
+                    last_path,
+                    last_url,
+                    last_headers,
+                    last_body,
+                    payload_combo=combo if combo else None,
+                )
+            )
+            if stop_first:
+                break
+
+    return findings
+
+
+def evaluate_template(session: PersistentSession, base_url: str, template: dict, oast_client=None):
+    """Execute single/multi-step/matrix JSON/YAML template and return the first matching finding or None."""
+    hits = evaluate_template_all(
+        session,
+        base_url,
+        template,
+        oast_client=oast_client,
+        stop_at_first_match=True,
+    )
+    return hits[0] if hits else None
 
 
 def run_template_scanner(
@@ -590,10 +948,12 @@ def run_template_scanner(
     extra_templates_dirs: list = None,
     tags: list = None,
     severities: list = None,
+    packs: list = None,
     oast_client=None,
     cancel_event=None,
+    use_async: bool = False,
 ):
-    """Main runner for Template Vulnerability Scanner v3 (JSON + YAML)."""
+    """Main runner for Template Vulnerability Scanner v4 (JSON + YAML · Payloads Matrix + DSL)."""
     base_url = normalize_url(base_url)
     if not base_url.endswith("/"):
         base_url += "/"
@@ -603,36 +963,122 @@ def run_template_scanner(
         extra_dirs=extra_templates_dirs,
         tags=tags,
         severities=severities,
+        packs=packs,
     )
-    print_info(f"Loaded {len(templates)} security templates (JSON + YAML).")
+    print_info(f"Loaded {len(templates)} security templates (Engine v4 · JSON + YAML).")
     print_info(f"Executing Template Vulnerability Audit on: {Colors.BOLD}{base_url}{Colors.RESET}")
 
     findings = []
 
+    def _record_hits(hits: list):
+        for res in hits or []:
+            findings.append(res)
+            sev = res["severity"]
+            ext_info = f" ({', '.join(res['extracted'][:2])})" if res.get("extracted") else ""
+            if sev == "CRITICAL":
+                print_danger(f"[{sev}] {res['name']} -> {res['url']}{ext_info}")
+            elif sev == "HIGH":
+                print_warning(f"[{sev}] {res['name']} -> {res['url']}{ext_info}")
+            else:
+                print_info(f"[{sev}] {res['name']} -> {res['url']}{ext_info}")
+
     with managed_session(session, timeout=timeout, proxy_url=proxy, follow_redirects=False,
                          cancel_event=cancel_event) as sess:
-        with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
-            futures = {
-                executor.submit(evaluate_template, sess, base_url, tmpl, oast_client): tmpl
-                for tmpl in templates
-            }
-            for future in as_completed(futures):
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                try:
-                    res = future.result()
-                except ScanCancelled:
-                    break
-                if res:
-                    findings.append(res)
-                    sev = res["severity"]
-                    ext_info = f" ({', '.join(res['extracted'][:2])})" if res.get("extracted") else ""
-                    if sev == "CRITICAL":
-                        print_danger(f"[{sev}] {res['name']} -> {res['url']}{ext_info}")
-                    elif sev == "HIGH":
-                        print_warning(f"[{sev}] {res['name']} -> {res['url']}{ext_info}")
-                    else:
-                        print_info(f"[{sev}] {res['name']} -> {res['url']}{ext_info}")
+        # Optional stdlib async batch fast-path for single-step, non-OAST, non-proxy templates
+        async_candidates = []
+        sync_templates = []
+        can_async = (
+            bool(use_async)
+            and not sess.proxy_url
+            and not sess.http2_requested
+            and sess.reauth_callback is None
+        )
+        if can_async:
+            for tmpl in templates:
+                norm = normalize_template(tmpl)
+                steps = norm.get("requests")
+                is_single = not isinstance(steps, list) or len(steps) <= 1
+                if is_single and not norm.get("payloads") and not _template_uses_oast(norm):
+                    async_candidates.append(norm)
+                else:
+                    sync_templates.append(tmpl)
+        else:
+            sync_templates = list(templates)
+
+        if async_candidates and not (cancel_event is not None and cancel_event.is_set()):
+            try:
+                from core.async_http import run_async_batch
+            except Exception:
+                sync_templates = list(templates)
+                async_candidates = []
+            else:
+                parsed = urlparse(base_url)
+                root_url = f"{parsed.scheme}://{parsed.netloc}"
+                base_vars = {
+                    "BaseURL": base_url.rstrip("/"),
+                    "RootURL": root_url,
+                    "Hostname": parsed.hostname or "",
+                    "Host": parsed.netloc or parsed.hostname or "",
+                }
+                specs = []
+                spec_meta = []
+                for norm in async_candidates:
+                    step = (norm.get("requests") or [norm.get("request", {})])[0]
+                    method = _render_vars(step.get("method", "GET"), base_vars)
+                    raw_path = _render_vars(step.get("path", "/"), base_vars)
+                    path = raw_path if str(raw_path).startswith(("http://", "https://", "/")) else ("/" + str(raw_path))
+                    target_url = path if path.startswith(("http://", "https://")) else urljoin(base_url, path)
+                    headers = _render_vars(step.get("headers"), base_vars)
+                    body = _render_vars(step.get("body"), base_vars)
+                    follow = bool(step.get("follow_redirects", False))
+                    specs.append({
+                        "method": method,
+                        "url": target_url,
+                        "headers": headers,
+                        "body": body,
+                        "follow_redirects": follow,
+                    })
+                    spec_meta.append((norm, method, path, target_url, headers, body))
+
+                responses = run_async_batch(
+                    specs,
+                    concurrency=max(16, min(int(threads or 15) * 3, 64)),
+                    timeout=sess.timeout,
+                    delay=sess.delay,
+                    default_headers=sess.default_headers,
+                    user_agent=sess.user_agent,
+                    telemetry=sess.telemetry,
+                    cancel_event=cancel_event,
+                )
+                for resp, (norm, method, path, target_url, headers, body) in zip(responses, spec_meta):
+                    if not resp or not resp.get("status"):
+                        continue
+                    matchers = norm.get("matchers", [])
+                    if not matchers:
+                        continue
+                    cond = norm.get("matchers_condition", "and").lower()
+                    results = [
+                        _eval_single_matcher(resp, m, variables=base_vars)
+                        for m in matchers
+                    ]
+                    if all(results) if cond == "and" else any(results):
+                        _record_hits([_build_finding(norm, resp, method, path, target_url, headers, body)])
+
+        if sync_templates and not (cancel_event is not None and cancel_event.is_set()):
+            with ScanThreadPool(max_workers=threads, cancel_event=cancel_event) as executor:
+                futures = {
+                    executor.submit(evaluate_template_all, sess, base_url, tmpl, oast_client, cancel_event): tmpl
+                    for tmpl in sync_templates
+                }
+                for future in as_completed(futures):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    try:
+                        hits = future.result()
+                    except ScanCancelled:
+                        break
+                    if hits:
+                        _record_hits(hits)
 
     sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
     findings.sort(key=lambda x: sev_order.get(x["severity"], 5))
@@ -654,4 +1100,6 @@ def run_template_scanner(
         "templates_tested": len(templates),
         "vulnerabilities_found": len(findings),
         "findings": findings,
+        "engine_version": "v4",
+        "async_used": bool(use_async and can_async and async_candidates),
     }

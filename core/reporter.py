@@ -101,6 +101,7 @@ class Reporter:
             "target": target,
             "scan_time": self.timestamp,
             "telemetry": {},
+            "profiling": {},
             "modules": {},
         }
 
@@ -109,6 +110,9 @@ class Reporter:
 
     def set_telemetry(self, telemetry: dict):
         self.report_data["telemetry"] = strip_ansi(telemetry or {})
+
+    def set_profile(self, profile: dict):
+        self.report_data["profiling"] = strip_ansi(profile or {})
 
     def _build_filepath(self, output_dir: str, ext: str, filename_prefix: str = None) -> str:
         os.makedirs(output_dir, exist_ok=True)
@@ -446,6 +450,27 @@ class Reporter:
 
         md_lines.extend(["---", ""])
 
+        prof = self.report_data.get("profiling") or {}
+        if prof.get("stages"):
+            md_lines.append("## Scan Performance Profile")
+            md_lines.append(
+                f"- **Total Wall Time:** `{prof.get('total_wall_s', 0)}s` "
+                f"(CPU `{prof.get('total_cpu_s', 0)}s`) | "
+                f"**Requests:** `{prof.get('total_requests', 0)}` (`{prof.get('overall_rps', 0)} req/s`)"
+            )
+            md_lines.append("")
+            md_lines.append("| Stage / Module | Wall Time | % | Requests | Req/s | Err / 429 | Transport |")
+            md_lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+            for st in prof["stages"]:
+                md_lines.append(
+                    f"| {st.get('label', '-')} | {st.get('wall_s', 0)}s | {st.get('pct_wall', 0)}% "
+                    f"| {st.get('requests', 0)} | {st.get('rps', 0)} "
+                    f"| {st.get('errors', 0)}/{st.get('throttled', 0)} | `{st.get('transport', 'stdlib-h1')}` |"
+                )
+            for rec in prof.get("recommendations") or []:
+                md_lines.append(f"- **Hint:** {rec}")
+            md_lines.append("")
+
         for mod_name, mod_data in self.report_data["modules"].items():
             md_lines.append(f"## {mod_name.upper()}")
             if isinstance(mod_data, dict):
@@ -500,6 +525,33 @@ class Reporter:
             compliance_html = (
                 "<section class='module-card'><strong>Compliance Scorecard</strong>"
                 f"<div style='margin-top:8px'>{comp_items}{asvs_items}</div></section>"
+            )
+
+        prof = self.report_data.get("profiling") or {}
+        prof_html = ""
+        if prof.get("stages"):
+            p_rows = "".join(
+                "<tr>"
+                f"<td>{esc(st.get('label', '-'))}</td>"
+                f"<td>{esc(st.get('wall_s', 0))}s ({esc(st.get('pct_wall', 0))}%)</td>"
+                f"<td>{esc(st.get('requests', 0))}</td>"
+                f"<td>{esc(st.get('rps', 0))}</td>"
+                f"<td>{esc(st.get('errors', 0))} / {esc(st.get('throttled', 0))}</td>"
+                f"<td><code>{esc(st.get('transport', 'stdlib-h1'))}</code></td>"
+                "</tr>"
+                for st in prof["stages"]
+            )
+            hints_html = "".join(
+                f"<div class='remed'><strong>Hint:</strong> {esc(rec)}</div>"
+                for rec in (prof.get("recommendations") or [])
+            )
+            prof_html = (
+                "<details class='module-card'>"
+                f"<summary>Scan Performance Profile ({esc(prof.get('total_wall_s', 0))}s · "
+                f"{esc(prof.get('total_requests', 0))} req · {esc(prof.get('overall_rps', 0))} req/s)</summary>"
+                "<table style='margin-top:10px'><thead><tr><th>Stage / Module</th><th>Wall Time</th>"
+                "<th>Requests</th><th>Req/s</th><th>Err / 429</th><th>Transport</th></tr></thead>"
+                f"<tbody>{p_rows}</tbody></table>{hints_html}</details>"
             )
 
         sev_rows = []
@@ -613,6 +665,7 @@ class Reporter:
     <div class="card"><div class="num" style="color:#94a3b8">{counts['INFO']}</div><div class="lbl">INFO</div></div>
   </section>
   {compliance_html}
+  {prof_html}
   <h2>Aggregated Security Findings</h2>
   {findings_html}
   <h2>Module Details</h2>
@@ -742,3 +795,93 @@ class Reporter:
             for f in findings:
                 writer.writerow([csv_safe(f.get(c, "")) for c in cols])
         return filepath
+
+    def render_ci_summary(self, delta: dict = None, risk: dict = None, baseline_name: str = None) -> str:
+        """Render a compact GitHub-Flavored Markdown summary ideal for CI Step Summaries & PR comments."""
+        findings = self.extract_security_findings()
+        counts = self.summarize_severities(findings)
+        risk_score = compute_risk_score(counts)
+        tel = self.report_data.get("telemetry") or {}
+        prof = self.report_data.get("profiling") or {}
+
+        lines = [
+            f"## Web-Sentinel Security Audit — `{self.target}`",
+            "",
+            f"- **Scan Time:** `{self.timestamp}` | **Profile:** `{self.profile}` | **Risk Score:** **{risk_score}/100**",
+        ]
+        if tel.get("requests"):
+            wall_s = prof.get("total_wall_s")
+            wall_str = f" in `{wall_s}s`" if wall_s is not None else ""
+            lines.append(
+                f"- **HTTP Telemetry:** `{tel['requests']}` requests{wall_str} "
+                f"(avg `{tel.get('avg_latency_ms', 0)} ms`, `{tel.get('rps', 0)} req/s`, "
+                f"`{tel.get('errors', 0)}` errors, `{tel.get('throttled', 0)}` 429s)"
+            )
+        lines.extend([
+            "",
+            "| CRITICAL | HIGH | MEDIUM | LOW | INFO | Total |",
+            "| :---: | :---: | :---: | :---: | :---: | :---: |",
+            f"| **{counts['CRITICAL']}** | **{counts['HIGH']}** | {counts['MEDIUM']} | {counts['LOW']} | {counts['INFO']} | **{len(findings)}** |",
+            "",
+        ])
+
+        if delta is not None:
+            ds = delta.get("summary") or {}
+            lines.append(f"### Baseline Diff{f' vs `{baseline_name}`' if baseline_name else ''}")
+            if risk:
+                d_val = int(risk.get("risk_delta", 0))
+                sign = "+" if d_val > 0 else ""
+                lines.append(
+                    f"- **Risk Delta:** `{risk.get('previous_risk_score', 0)}` → "
+                    f"`{risk.get('current_risk_score', 0)}` (**{sign}{d_val}**)"
+                )
+            lines.extend([
+                f"- **New:** `+{ds.get('new', 0)}` | **Regressed:** `{ds.get('regressed', 0)}` | "
+                f"**Fixed:** `-{ds.get('fixed', 0)}` | **Unchanged:** `{ds.get('unchanged', 0)}`",
+                "",
+            ])
+            actionable = (
+                [("NEW", f) for f in (delta.get("new") or [])]
+                + [("REGRESSED", f) for f in (delta.get("regressed") or [])]
+            )
+            if actionable:
+                lines.append("| Delta | Severity | Module | Finding | Location |")
+                lines.append("| :---: | :---: | :--- | :--- | :--- |")
+                for tag, f in actionable[:20]:
+                    lines.append(
+                        f"| `{tag}` | **{f.get('severity', 'INFO')}** | {f.get('module', '-')} "
+                        f"| {f.get('title', '-')} | `{f.get('location', '-')}` |"
+                    )
+                lines.append("")
+        elif findings:
+            lines.append("### Top Findings")
+            lines.append("| Severity | Module | Finding | Ref | Location |")
+            lines.append("| :---: | :--- | :--- | :--- | :--- |")
+            for f in findings[:15]:
+                ref = " / ".join(x for x in (f.get("owasp"), f.get("cwe")) if x) or "-"
+                lines.append(
+                    f"| **{f['severity']}** | {f['module']} | {f['title']} | {ref} | `{f['location']}` |"
+                )
+            lines.append("")
+        else:
+            lines.append("_No active security findings flagged across executed modules._\n")
+
+        return "\n".join(lines) + "\n"
+
+    def save_ci_summary(
+        self,
+        filepath: str,
+        delta: dict = None,
+        risk: dict = None,
+        baseline_name: str = None,
+        append: bool = False,
+    ) -> str:
+        """Write or append CI Markdown summary to `filepath` (e.g. $GITHUB_STEP_SUMMARY)."""
+        out_path = os.path.expanduser(filepath)
+        parent = os.path.dirname(os.path.abspath(out_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        mode = "a" if append else "w"
+        with open(out_path, mode, encoding="utf-8") as fh:
+            fh.write(self.render_ci_summary(delta=delta, risk=risk, baseline_name=baseline_name))
+        return out_path
