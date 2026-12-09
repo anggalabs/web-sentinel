@@ -7,7 +7,7 @@ This file carries persistent architectural context, invariants, and workflow con
 ## 1. Project Overview & Positioning
 
 - **Repository**: `https://github.com/anggalabs/web-sentinel`
-- **PyPI Package**: `web-sentinel` (latest published: **`v5.5.1`**; local ready: **`v5.6.0`**)
+- **PyPI Package**: `web-sentinel` (latest published: **`v5.6.0`**)
 - **Container Image**: `ghcr.io/anggalabs/web-sentinel`
 - **Positioning**: Industry-grade modular Web/API Security Audit & Reconnaissance Platform serving **both Pentesters/Bug Bounty Hunters and AppSec/DevSecOps CI teams**.
 - **User Preferences**:

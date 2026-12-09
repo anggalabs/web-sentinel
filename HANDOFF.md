@@ -4,7 +4,7 @@
 > Read this first at session start. Updated automatically before ending any session/turn that changes files.
 
 ## Snapshot
-- **Version / Branch**: **`v5.6.0`** ready locally on `master` (uncommitted; previous tag `v5.5.1` live on GitHub/PyPI/GHCR)
+- **Version / Branch**: **`v5.6.0`** released on `master` (`bbc90b5`, GitHub + PyPI + GHCR Docker — all 3 workflows green)
 - **Last Verified**: `2026-12-10` (`140/140 tests OK`, `63/63 templates valid`, `100% Precision/Recall/Trap-Suppression`, `0 ResourceWarnings`)
 - **Last Session**: `2026-12-10 03:35 WIB` | Agent: `Gemini (Antigravity)` | Device: `Termux-Android`
 
@@ -15,7 +15,7 @@
 - **Offline Scientific Accuracy Benchmark (`benchmarks/accuracy_benchmark.py`, `tests/test_v56_precision_coverage_benchmark.py`)**: Pure-stdlib benchmark measuring TP/FN/FP on modern SPA/volatile traps + WAF monitor (`100% Precision`, `100% Recall`, `100% Trap Suppression`, `PASS` WAF check); added 12 new unit tests (`140` total); bumped version to `5.6.0` and updated docs (`pyproject.toml`, `core/config.py`, `CHANGELOG.md`, `README.md`, `AGENTS.md`, `scripts/verify.py`).
 
 ## Next Up (Start Here)
-1. Commit & release `v5.6.0` (if approved by user): tag `v5.6.0`, push to GitHub -> PyPI + GHCR Docker.
+1. On Laptop or another device: `git pull` and run `python scripts/verify.py`.
 2. Begin **Scan-Result Quality Phase 2 (`v5.7.0`)**: Multi-Step Auth & Session Replay Verification (GraphQL/REST AuthZ mutations, CSRF active verification) and deeper DAST verification/context engines.
 
 ## Active Decisions & Environment Notes
