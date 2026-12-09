@@ -38,6 +38,7 @@ from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_s
 from core.plugin_loader import discover_plugins, execute_plugin, scaffold_plugin, validate_plugins  # noqa: E402
 from core.traffic_import import parse_har_data, parse_burp_xml_data, summarize_traffic_bundle  # noqa: E402
 from core.http_client import parse_cli_headers  # noqa: E402
+from core.coverage import assess_scan_coverage  # noqa: E402
 from core.scope import ScopePolicy, load_scope_file  # noqa: E402
 from core.issues import IssueExporter  # noqa: E402
 from core.auth import load_auth_profile  # noqa: E402
@@ -270,6 +271,7 @@ class ScanJob:
     def snapshot_results(self, reporter: Reporter, telemetry: dict = None):
         modules = json.loads(json.dumps(reporter.report_data.get("modules", {}), default=str))
         profiling = json.loads(json.dumps(reporter.report_data.get("profiling", {}), default=str))
+        coverage = json.loads(json.dumps(reporter.report_data.get("coverage", {}), default=str))
         findings = reporter.extract_security_findings()
         counts = reporter.summarize_severities(findings)
         compliance = reporter.compliance_summary(findings)
@@ -280,6 +282,7 @@ class ScanJob:
                 "counts": counts,
                 "compliance": compliance,
                 "profiling": profiling,
+                "coverage": coverage,
             }
             if telemetry is not None:
                 self.telemetry = dict(telemetry)
@@ -623,7 +626,12 @@ class JobManager:
             if ctx is not None:
                 tel = ctx.telemetry.snapshot()
                 tel["profiling"] = ctx.profiler.summary()
+                hdr_mod = ctx.reporter.report_data.get("modules", {}).get("Security Headers & Tech") or {}
+                waf_det = hdr_mod.get("waf_detected") if isinstance(hdr_mod, dict) else None
+                cov = assess_scan_coverage(tel, profiler=tel["profiling"], waf_detected=waf_det)
+                tel["coverage"] = cov
                 ctx.reporter.set_profile(tel["profiling"])
+                ctx.reporter.set_coverage(cov)
                 job.snapshot_results(ctx.reporter, tel)
                 if self.store is not None:
                     try:
@@ -1024,6 +1032,7 @@ class ReportStore:
                 "counts": counts,
                 "compliance": reporter.compliance_summary(findings),
                 "profiling": data.get("profiling") or {},
+                "coverage": data.get("coverage") or (data.get("summary") or {}).get("coverage") or {},
             },
         }
 

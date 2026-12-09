@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-5.5.1-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.6.0-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -418,11 +418,13 @@ web-sentinel/
 ├── core/
 │   ├── async_http.py         # Pure-stdlib asyncio HTTP batch worker & concurrent prober
 │   ├── auth.py               # Declarative Auth Profile Engine (form/json login, bearer, basic)
+│   ├── baseline.py           # Dynamic Baseline Diffing engine (masks timestamps/UUIDs/CSRF/nonces)
 │   ├── capabilities.py       # Optional extras probing (yaml, http2, browser_spa)
 │   ├── checkpoint.py         # Mid-scan SQLite checkpoint save/restore (--resume)
 │   ├── concurrency.py        # ScanThreadPool & cooperative ScanCancelled
 │   ├── config.py             # Ports, WAF signatures, wordlists, version constant
 │   ├── config_profile.py     # JSON scan profiles & .websentinel-ignore.json suppression
+│   ├── coverage.py           # WAF / rate-limit / error scan coverage health monitor
 │   ├── diff.py               # Scan-to-scan comparison & Executive HTML/MD/Delta SARIF diff exporters
 │   ├── dsl.py                # Safe pure-Python AST DSL matcher evaluator (zero eval)
 │   ├── http_client.py        # Keep-alive HTTP client, HTTP/2 adapter, PoC curl builder
@@ -461,6 +463,7 @@ web-sentinel/
 │   ├── server.py             # Dashboard v3: HTTP API, JobManager, SSE live stream
 │   └── static/               # Single-page app (no CDN, no external assets)
 ├── templates/                # 63 detection rules (35 JSON + 28 Nuclei-style YAML)
+├── benchmarks/               # Offline Precision/Recall & False-Positive Trap benchmark harness
 ├── scripts/                  # Cross-platform verification & auto-handoff helpers
 ├── tests/                    # Offline unit & end-to-end tests
 └── reports/                  # Generated scan reports
@@ -468,13 +471,15 @@ web-sentinel/
 
 ---
 
-## Testing
+## Testing & Accuracy Benchmarks
 
-The full suite runs offline against a local mock HTTP server — no internet access required:
+The full unit suite and offline Precision/Recall accuracy benchmark run locally against ephemeral mock servers — no internet access required:
 
 ```bash
 python scripts/verify.py
-# or directly:
+# Scientific Precision / Recall / False-Positive Trap Suppression scorecard:
+python benchmarks/accuracy_benchmark.py --min-precision 95 --min-recall 90
+# or run unit tests directly:
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 

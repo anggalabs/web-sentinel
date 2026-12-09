@@ -19,6 +19,7 @@ import time
 from urllib.parse import urljoin, urlparse
 
 from core.config import DEFAULT_TIMEOUT, DEFAULT_USER_AGENT
+from core.coverage import is_waf_block_response
 from core.http_client import DEFAULT_MAX_BYTES, HttpTelemetry, _decode_content
 
 MAX_HEADER_BYTES = 65536
@@ -326,15 +327,23 @@ async def _send_once_async(
                 pass
 
     content = _decode_content(raw_bytes, headers_lower.get("content-encoding", ""))
+    body_text = content.decode("utf-8", errors="ignore")
     if telemetry is not None:
-        telemetry.record(status=status, latency_s=elapsed, nbytes=len(raw_bytes))
+        waf_hit = is_waf_block_response(status, headers_lower, body_text)
+        telemetry.record(
+            status=status,
+            latency_s=elapsed,
+            nbytes=len(raw_bytes),
+            throttled=(status == 429),
+            waf_blocked=waf_hit,
+        )
 
     return {
         "status": status,
         "headers": resp_headers,
         "headers_lower": headers_lower,
         "set_cookies": set_cookies,
-        "body": content.decode("utf-8", errors="ignore"),
+        "body": body_text,
         "bytes": content,
         "truncated": truncated,
         "elapsed": elapsed,

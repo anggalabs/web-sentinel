@@ -378,6 +378,7 @@ def print_audit_summary(
     profile: str = "appsec",
     workspace: str = "default",
     transport: str = "stdlib-h1",
+    coverage: dict = None,
 ):
     """Render an industry-standard Executive Audit Summary card after scan completion."""
     c_crit = int(counts.get("CRITICAL", 0))
@@ -390,12 +391,16 @@ def print_audit_summary(
     avg_ms = telemetry.get("avg_latency_ms", 0)
     errs = int(telemetry.get("errors", 0))
     thr = int(telemetry.get("throttled", 0))
+    cov = coverage or {}
+    cov_status = str(cov.get("status") or "").upper()
+    cov_score = cov.get("coverage_score")
 
     if is_quiet():
         files_s = ", ".join(saved_files or [])
+        cov_tag = f" | coverage={cov_status}({cov_score}%)" if cov_status else ""
         print_success(
             f"{domain} | risk={risk_score}/100 | total={total_f} "
-            f"(C:{c_crit} H:{c_high} M:{c_med} L:{c_low} I:{c_info}) | "
+            f"(C:{c_crit} H:{c_high} M:{c_med} L:{c_low} I:{c_info}){cov_tag} | "
             f"{reqs} req ({avg_ms}ms avg) | reports: {files_s or '-'}"
         )
         return
@@ -429,6 +434,22 @@ def print_audit_summary(
         ("Scope / Mode", f"profile={profile} · workspace={workspace} · transport={transport}"),
         ("Telemetry", f"{reqs} req · {avg_ms} ms avg · {duration_s:.1f}s · {errs} err · {thr} 429"),
     ]
+    if cov_status:
+        if cov_status == "BLOCKED":
+            c_col = Colors.RED
+        elif cov_status == "DEGRADED":
+            c_col = Colors.YELLOW
+        else:
+            c_col = Colors.GREEN
+        blk = int(cov.get("blocked_requests", 0))
+        cov_meta = f" · {blk} WAF block(s)" if blk else ""
+        items.append((
+            "Coverage",
+            f"{style(cov_status, c_col, Colors.BOLD)} {style(f'({cov_score}/100)', c_col)}{cov_meta}",
+        ))
+        if cov_status in ("DEGRADED", "BLOCKED"):
+            for warn_msg in (cov.get("warnings") or [])[:2]:
+                items.append(("Warning", style(warn_msg, c_col)))
 
     if saved_files:
         for idx, path in enumerate(saved_files):

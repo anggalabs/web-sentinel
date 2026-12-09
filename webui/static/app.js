@@ -1101,12 +1101,13 @@
       sync: syncUrl,
       f: { sevs: new Set(), module: '', q: '', sortKey: 'severity', sortDir: 1 },
     };
+    const covBox = el('div', { class: 'stack', hidden: true });
     const sevCards = el('div', { class: 'sev-cards' });
     const compBar = el('div', { class: 'chips' });
     const profBox = el('details', { class: 'advanced', hidden: true });
     const tabsBar = el('div', { class: 'tabs', role: 'tablist' });
     const host = el('div', { class: 'tab-panel', role: 'tabpanel' });
-    const node = el('div', { class: 'stack' }, sevCards, compBar, profBox, el('div', {}, tabsBar, host));
+    const node = el('div', { class: 'stack' }, covBox, sevCards, compBar, profBox, el('div', {}, tabsBar, host));
 
     const panels = { findings: FindingsPanel(S, () => drawSevCards(), openModule), modules: ModulesPanel(S), json: JsonPanel(S) };
     for (const t of extraTabs) panels[t.id] = { node: t.node, refresh() {} };
@@ -1182,7 +1183,20 @@
           counts: results.counts || {},
           compliance: results.compliance || {},
           profiling: results.profiling || {},
+          coverage: results.coverage || {},
         };
+        const cov = S.results.coverage || {};
+        if (cov.status === 'DEGRADED' || cov.status === 'BLOCKED') {
+          const warnTxt = Array.isArray(cov.warnings) && cov.warnings.length ? ` — ${cov.warnings[0]}` : '';
+          kids(covBox, notice(
+            cov.status === 'BLOCKED' ? 'error' : 'warn',
+            `Cakupan Scan ${cov.status} (${cov.coverage_score ?? 0}/100): ${cov.summary || ''}${warnTxt}`,
+          ));
+          covBox.hidden = false;
+        } else {
+          kids(covBox);
+          covBox.hidden = true;
+        }
         drawSevCards();
         const owasp = Object.entries(S.results.compliance?.owasp_top10 || {});
         const asvs = Object.entries(S.results.compliance?.asvs || {});
@@ -1325,6 +1339,10 @@
             (Array.isArray(f.corroborated_by) && f.corroborated_by.length)
               ? el('div', { class: 'chips mt-xs' },
                   ...f.corroborated_by.map((m) => el('span', { class: 'chip good' }, `✓ +${m}`)))
+              : null,
+            (Number(f.affected_count) > 1)
+              ? el('div', { class: 'chips mt-xs' },
+                  el('span', { class: 'chip warn' }, `×${f.affected_count} lokasi (root-cause)`))
               : null),
           el('td', { class: 'nowrap' }, el('button', { type: 'button', class: 'link-btn', title: 'Buka hasil modul', onclick: () => openModule(f.module) }, f.module)),
           el('td', { class: 'nowrap' }, refCell(f)),
@@ -2349,6 +2367,11 @@
     if (Array.isArray(f.corroborated_by) && f.corroborated_by.length) {
       blocks.push(el('div', { class: 'drawer-block' }, el('h4', {}, 'Koroborasi Lintas-Modul'),
         el('div', { class: 'chips' }, ...f.corroborated_by.map((m) => el('span', { class: 'chip good' }, `✓ +${m}`)))));
+    }
+    if (Array.isArray(f.affected_locations) && f.affected_locations.length > 1) {
+      blocks.push(el('div', { class: 'drawer-block' },
+        el('h4', {}, `Lokasi Terdampak (${f.affected_count || f.affected_locations.length})`),
+        el('div', { class: 'stack' }, ...f.affected_locations.slice(0, 12).map((u) => copyable(u)))));
     }
     blocks.push(el('div', { class: 'drawer-block' }, el('h4', {}, 'Bukti & Detail'),
       el('div', { class: 'small' }, f.detail || '-')));

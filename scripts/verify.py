@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 MAX_HANDOFF_LINES = 60
-COMPILE_TARGETS = ["sentinel.py", "core", "modules", "webui", "tests", "scripts"]
+COMPILE_TARGETS = ["sentinel.py", "core", "modules", "webui", "benchmarks", "tests", "scripts"]
 
 
 def _run_step(label: str, cmd: list) -> int:

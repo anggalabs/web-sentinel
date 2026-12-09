@@ -24,6 +24,7 @@ from urllib.parse import urljoin, urlparse
 
 from core.auth import authenticate_session, extract_bearer_or_jwt_tokens
 from core.concurrency import ScanCancelled
+from core.baseline import normalize_dynamic_body
 from core.config import DEFAULT_TIMEOUT
 from core.http_client import PersistentSession, build_curl_reproducer, managed_session, normalize_url
 from core.ui import Colors, print_danger, print_info, print_success, print_table, print_warning
@@ -148,16 +149,17 @@ def audit_jwt_token(token: str, source: str = "Header", now_ts: float = None) ->
 
 
 def _body_signature(body: str) -> tuple:
-    """Return (is_json, sorted_json_keys_tuple, snippet) for structural response comparison."""
+    """Return (is_json, sorted_json_keys_tuple, normalized_snippet) for structural comparison."""
     text = (body or "").strip()
+    norm_snip = normalize_dynamic_body(text)[:2048]
     if text.startswith("{"):
         try:
             obj = json.loads(text)
             if isinstance(obj, dict):
-                return True, tuple(sorted(obj.keys())), text[:2048]
+                return True, tuple(sorted(obj.keys())), norm_snip
         except Exception:
             pass
-    return False, (), text[:2048]
+    return False, (), norm_snip
 
 
 def _is_candidate_protected(url: str) -> bool:
@@ -170,7 +172,7 @@ def _calibrate_soft404(session: PersistentSession, base_url: str) -> str:
         probe = urljoin(base_url, f"/ws_authz_calib_{uuid.uuid4().hex[:10]}")
         resp = session.request("GET", probe, follow_redirects=False, allow_reauth=False)
         if resp["status"] == 200:
-            return resp.get("body", "")[:2048]
+            return normalize_dynamic_body(resp.get("body", ""))[:2048]
     except Exception:
         pass
     return ""
@@ -393,7 +395,8 @@ def audit_bola_idor(
                 continue
 
             s_body = s_resp.get("body", "")
-            if baseline_sec and SequenceMatcher(None, baseline_sec, s_body[:2048]).ratio() >= 0.85:
+            s_norm = normalize_dynamic_body(s_body)[:2048]
+            if baseline_sec and SequenceMatcher(None, baseline_sec, s_norm).ratio() >= 0.85:
                 continue
 
             p_body = p_resp.get("body", "")
@@ -472,7 +475,7 @@ def audit_access_control_diff(
             p_body = p_resp.get("body", "")
             s_body = s_resp.get("body", "")
 
-            if baseline_body and SequenceMatcher(None, baseline_body, s_body[:2048]).ratio() >= 0.85:
+            if baseline_body and SequenceMatcher(None, baseline_body, normalize_dynamic_body(s_body)[:2048]).ratio() >= 0.85:
                 continue
 
             # When comparing two authenticated roles, skip intentionally public endpoints

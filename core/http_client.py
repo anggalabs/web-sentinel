@@ -22,6 +22,7 @@ from urllib.parse import urlparse, urljoin
 
 from core.config import DEFAULT_TIMEOUT, DEFAULT_USER_AGENT
 from core.concurrency import ScanCancelled
+from core.coverage import is_waf_block_response
 
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB safety cap per response
 _SENSITIVE_HEADER_KEYS = {"authorization", "cookie", "x-api-key", "proxy-authorization", "x-auth-token"}
@@ -128,12 +129,14 @@ class HttpTelemetry:
         self.errors = 0
         self.retries = 0
         self.throttled = 0
+        self.waf_blocks = 0
         self.bytes_read = 0
         self.total_latency_s = 0.0
         self.status_counts = {}
 
     def record(self, status: int = None, latency_s: float = 0.0, nbytes: int = 0,
-               error: bool = False, retry: bool = False, throttled: bool = False):
+               error: bool = False, retry: bool = False, throttled: bool = False,
+               waf_blocked: bool = False):
         with self._lock:
             if status is not None:
                 self.requests += 1
@@ -147,6 +150,8 @@ class HttpTelemetry:
                 self.retries += 1
             if throttled:
                 self.throttled += 1
+            if waf_blocked:
+                self.waf_blocks += 1
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -157,6 +162,7 @@ class HttpTelemetry:
                 "errors": self.errors,
                 "retries": self.retries,
                 "throttled": self.throttled,
+                "waf_blocks": self.waf_blocks,
                 "bytes_read": self.bytes_read,
                 "avg_latency_ms": round(avg_ms, 1),
                 "rps": round(self.requests / elapsed, 2),
@@ -451,7 +457,14 @@ class PersistentSession:
             self._store_cookies(host, set_cookies)
 
             content = _decode_content(raw_bytes, headers_lower.get("content-encoding", ""))
-            self.telemetry.record(status=resp.status, latency_s=elapsed, nbytes=len(raw_bytes))
+            body_text = content.decode("utf-8", errors="ignore")
+            waf_hit = is_waf_block_response(resp.status, headers_lower, body_text)
+            self.telemetry.record(
+                status=resp.status,
+                latency_s=elapsed,
+                nbytes=len(raw_bytes),
+                waf_blocked=waf_hit,
+            )
 
             # Handle rate-limiting (429) or transient 503 with bounded retry & adaptive backoff
             if resp.status in (429, 503) and attempt + 1 < attempts:
@@ -469,7 +482,7 @@ class PersistentSession:
                 "headers": resp_headers,
                 "headers_lower": headers_lower,
                 "set_cookies": set_cookies,
-                "body": content.decode("utf-8", errors="ignore"),
+                "body": body_text,
                 "bytes": content,
                 "truncated": truncated,
                 "elapsed": elapsed,
@@ -520,7 +533,14 @@ class PersistentSession:
                 raise
 
             self._store_cookies(host, set_cookies)
-            self.telemetry.record(status=status, latency_s=elapsed, nbytes=len(raw_bytes))
+            body_text = raw_bytes.decode("utf-8", errors="ignore")
+            waf_hit = is_waf_block_response(status, headers_lower, body_text)
+            self.telemetry.record(
+                status=status,
+                latency_s=elapsed,
+                nbytes=len(raw_bytes),
+                waf_blocked=waf_hit,
+            )
 
             if status in (429, 503) and attempt + 1 < attempts:
                 self.telemetry.record(retry=True, throttled=(status == 429))
@@ -533,7 +553,7 @@ class PersistentSession:
                 "headers": resp_headers,
                 "headers_lower": headers_lower,
                 "set_cookies": set_cookies,
-                "body": raw_bytes.decode("utf-8", errors="ignore"),
+                "body": body_text,
                 "bytes": raw_bytes,
                 "truncated": truncated,
                 "elapsed": elapsed,

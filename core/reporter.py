@@ -146,6 +146,157 @@ def correlate_cross_module_findings(findings: list) -> list:
     return out
 
 
+_SYSTEMIC_GROUP_PATTERNS = (
+    "missing ",
+    "recommended security headers",
+    "weak security header:",
+    "missing flags",
+    "clickjacking",
+    "cors",
+    "post form missing anti-csrf token",
+)
+
+_NON_GROUPABLE_MODULES = {
+    "DAST Injection Audit",
+    "Template Vulnerability Audit",
+    "Authentication & Access Control",
+    "Threat Intelligence & CVE Hunter",
+    "API Security Audit",
+}
+
+
+def normalize_confidence(finding: dict) -> str:
+    """Normalize finding confidence strictly into confirmed / firm / tentative."""
+    raw = str(finding.get("confidence") or "").strip().lower()
+    mod = str(finding.get("module") or "")
+    title = str(finding.get("title") or "").lower()
+    detail = str(finding.get("detail") or "").lower()
+
+    # Multi-module corroboration or verified OAST callback always upgrades to confirmed
+    if finding.get("corroborated_by") or "oast callback" in detail or "out-of-band" in detail:
+        conf = "confirmed"
+    elif raw in ("confirmed", "high", "certain"):
+        # Unverified 401/403 directory existence is firm rather than confirmed exposure
+        if mod == "Directory Fuzzer" and ("http 401" in detail or "http 403" in detail):
+            conf = "firm"
+        else:
+            conf = "confirmed"
+    elif raw in ("tentative", "low", "possible", "speculative"):
+        conf = "tentative"
+    elif raw == "firm":
+        conf = "firm"
+    else:
+        # Map legacy "likely" / "medium" / unset values rigorously by signal quality
+        if any(
+            kw in title or kw in detail
+            for kw in (
+                "anti-csrf",
+                "potential",
+                "dangling",
+                "heuristic",
+                "dom sink",
+                "unverified",
+            )
+        ):
+            conf = "tentative"
+        elif mod == "Threat Intelligence & CVE Hunter" and "banner" in detail and "confirmed" not in detail:
+            conf = "tentative"
+        elif "verified" in detail and "unverified" not in detail:
+            conf = "confirmed"
+        elif finding.get("poc_curl") and mod in ("DAST Injection Audit", "Authentication & Access Control", "Misconfiguration Audit"):
+            conf = "confirmed"
+        else:
+            conf = "firm"
+
+    finding["confidence"] = conf
+    if not finding.get("evidence_snippet"):
+        raw_det = str(finding.get("detail") or "").strip()
+        clean_det = re.sub(r"\s*\[Corroborated by [^\]]+\]", "", raw_det).strip()
+        clean_det = " ".join(clean_det.split())
+        if len(clean_det) > 180:
+            clean_det = clean_det[:177] + "..."
+        finding["evidence_snippet"] = clean_det
+    return conf
+
+
+def _is_systemic_root_cause(finding: dict) -> bool:
+    """Return True if finding is a systemic hygiene/config issue eligible for root-cause grouping."""
+    mod = str(finding.get("module") or "")
+    if mod in _NON_GROUPABLE_MODULES:
+        return False
+    title = str(finding.get("title") or "").lower()
+    if "hardcoded secret" in title or "sourcemap" in title or "takeover" in title or "sensitive path" in title:
+        return False
+    return any(pat in title for pat in _SYSTEMIC_GROUP_PATTERNS)
+
+
+def group_root_cause_findings(findings: list) -> list:
+    """Collapse repeated systemic misconfigurations across >=2 locations into 1 root-cause finding.
+
+    Distinct active vulnerabilities (DAST, Templates, AuthZ, Secrets, CVEs, Exposed Paths)
+    are never collapsed so every vulnerable endpoint remains individually actionable.
+    """
+    if not findings:
+        return []
+
+    buckets = {}
+    order = []
+    for f in findings:
+        if not _is_systemic_root_cause(f):
+            order.append(("single", f))
+            continue
+        title_norm = str(f.get("title") or "").strip().lower()
+        sev = str(f.get("severity") or "INFO").upper()
+        key = (title_norm, sev)
+        if key not in buckets:
+            buckets[key] = [f]
+            order.append(("group", key))
+        else:
+            buckets[key].append(f)
+
+    out = []
+    for kind, item in order:
+        if kind == "single":
+            out.append(item)
+            continue
+        group = buckets[item]
+        if len(group) == 1:
+            out.append(group[0])
+            continue
+
+        primary = dict(group[0])
+        locs = []
+        seen_locs = set()
+        for member in group:
+            loc = str(member.get("location") or "").strip()
+            if loc and loc not in seen_locs:
+                seen_locs.add(loc)
+                locs.append(loc)
+            # Merge any corroborations
+            if member.get("corroborated_by"):
+                corrob = list(primary.get("corroborated_by") or [])
+                for c in member["corroborated_by"]:
+                    if c not in corrob:
+                        corrob.append(c)
+                primary["corroborated_by"] = corrob
+
+        if len(locs) <= 1:
+            out.append(primary)
+            continue
+
+        primary["affected_locations"] = locs[:50]
+        primary["affected_count"] = len(locs)
+        preview = ", ".join(locs[:3])
+        extra = f" (+{len(locs) - 3} more)" if len(locs) > 3 else ""
+        note = f"[Root-cause group: {len(locs)} locations — {preview}{extra}]"
+        det = str(primary.get("detail") or "").strip()
+        if "[Root-cause group:" not in det:
+            primary["detail"] = f"{det} {note}".strip()
+        out.append(primary)
+
+    return out
+
+
 def _is_bugbounty_noise(finding: dict) -> bool:
     """Return True for compliance/informational findings typically N/A in bug bounty programs."""
     mod = str(finding.get("module", ""))
@@ -170,7 +321,9 @@ def _is_bugbounty_noise(finding: dict) -> bool:
         return True
     if mod == "TLS/SSL Audit" and sev in ("LOW", "INFO"):
         return True
-    if mod == "Threat Intelligence & CVE Hunter" and (sev in ("LOW", "INFO") or finding.get("confidence") == "likely"):
+    if mod == "Threat Intelligence & CVE Hunter" and (
+        sev in ("LOW", "INFO") or finding.get("confidence") in ("likely", "tentative")
+    ):
         return True
     if mod == "API Security Audit" and sev in ("LOW", "INFO"):
         return True
@@ -205,6 +358,7 @@ class Reporter:
             "branding": {"org_name": self.org_name, "report_title": self.report_title},
             "scan_time": self.timestamp,
             "telemetry": {},
+            "coverage": {},
             "profiling": {},
             "modules": {},
         }
@@ -214,6 +368,9 @@ class Reporter:
 
     def set_telemetry(self, telemetry: dict):
         self.report_data["telemetry"] = strip_ansi(telemetry or {})
+
+    def set_coverage(self, coverage: dict):
+        self.report_data["coverage"] = strip_ansi(coverage or {})
 
     def set_profile(self, profile: dict):
         self.report_data["profiling"] = strip_ansi(profile or {})
@@ -415,8 +572,10 @@ class Reporter:
                     })
 
         findings = correlate_cross_module_findings(findings)
+        findings = group_root_cause_findings(findings)
 
         for f in findings:
+            normalize_confidence(f)
             enrich_finding(f)
             f["fingerprint"] = finding_fingerprint(f)
 
@@ -479,6 +638,7 @@ class Reporter:
                 "risk_score": compute_risk_score(counts),
                 "severity_counts": counts,
                 "suppressed_count": len(suppressed),
+                "coverage": self.report_data.get("coverage") or {},
                 "compliance": self.compliance_summary(active),
                 "aggregated_findings": active,
                 "suppressed_findings": suppressed,
@@ -522,6 +682,19 @@ class Reporter:
                 f"avg `{tel.get('avg_latency_ms', 0)} ms` | "
                 f"`{tel.get('errors', 0)}` errors | `{tel.get('throttled', 0)}` throttled"
             )
+        cov = self.report_data.get("coverage") or {}
+        if cov.get("status"):
+            md_lines.append(
+                f"- **Scan Coverage:** `{cov.get('status')}` ({cov.get('coverage_score', 100)}/100)"
+            )
+        if cov.get("status") in ("DEGRADED", "BLOCKED"):
+            md_lines.extend([
+                "",
+                f"## Scan Coverage Warning ({cov.get('status')} — {cov.get('coverage_score', 0)}/100)",
+                f"> {cov.get('summary', 'Scan coverage was degraded by target blocks or errors.')}",
+            ])
+            for w in cov.get("warnings") or []:
+                md_lines.append(f"- **Warning:** {w}")
         md_lines.extend([
             "",
             "## Executive Severity Summary",
@@ -545,9 +718,12 @@ class Reporter:
             md_lines.append("| :--- | :---: | :--- | :--- | :--- | :--- | :--- | :--- |")
             for f in findings:
                 ref = " / ".join(x for x in (f.get("owasp"), f.get("asvs"), f.get("cwe")) if x) or "-"
+                loc_str = f["location"]
+                if int(f.get("affected_count") or 1) > 1:
+                    loc_str = f"{loc_str} (x{f['affected_count']} locations)"
                 md_lines.append(
-                    f"| **{f['severity']}** | {f.get('cvss_score', '-')} | {f.get('confidence', 'likely')} "
-                    f"| {f['module']} | {f['title']} | {ref} | `{f['location']}` | {f['detail']} |"
+                    f"| **{f['severity']}** | {f.get('cvss_score', '-')} | {f.get('confidence', 'firm')} "
+                    f"| {f['module']} | {f['title']} | {ref} | `{loc_str}` | {f['detail']} |"
                 )
             md_lines.append("")
 
@@ -634,6 +810,19 @@ class Reporter:
                 f" &nbsp;|&nbsp; Requests: <strong>{esc(tel['requests'])}</strong> "
                 f"(avg {esc(tel.get('avg_latency_ms', 0))} ms)"
             )
+        cov = self.report_data.get("coverage") or {}
+        coverage_html = ""
+        if cov.get("status") in ("DEGRADED", "BLOCKED"):
+            cov_cls = "cov-blocked" if cov.get("status") == "BLOCKED" else "cov-degraded"
+            warn_items = "".join(f"<li>{esc(w)}</li>" for w in (cov.get("warnings") or []))
+            warn_ul = f"<ul>{warn_items}</ul>" if warn_items else ""
+            coverage_html = (
+                f"<section class='coverage-banner {cov_cls}'>"
+                f"<strong>Scan Coverage {esc(cov.get('status'))} ({esc(cov.get('coverage_score', 0))}/100)</strong>"
+                f"<div>{esc(cov.get('summary', ''))}</div>"
+                f"{warn_ul}"
+                "</section>"
+            )
 
         comp_items = "".join(
             f"<span class='ref'>{esc(cat)}: <strong>{n}</strong></span> "
@@ -700,14 +889,17 @@ class Reporter:
                 detail_html += f"<details class='remed'><summary>PoC (curl)</summary><code>{esc(f['poc_curl'])}</code></details>"
             if f.get("remediation"):
                 detail_html += f"<div class='remed'><strong>Perbaikan:</strong> {remed} {links}</div>"
+            loc_html = f"<code>{esc(f['location'])}</code>"
+            if int(f.get("affected_count") or 1) > 1:
+                loc_html += f"<div class='meta' style='font-size:0.75rem;margin-top:4px'>Affects {esc(f['affected_count'])} locations</div>"
             sev_rows.append(
                 "<tr>"
                 f"<td><span class='badge sev-{esc(sev.lower())}'>{esc(sev)}</span>"
-                f"<div class='meta' style='font-size:0.75rem;margin-top:4px'>{esc(f.get('confidence', 'likely'))}</div></td>"
+                f"<div class='meta' style='font-size:0.75rem;margin-top:4px'>{esc(f.get('confidence', 'firm'))}</div></td>"
                 f"<td>{esc(f['module'])}</td>"
                 f"<td><strong>{esc(f['title'])}</strong></td>"
                 f"<td>{ref_html}</td>"
-                f"<td><code>{esc(f['location'])}</code></td>"
+                f"<td>{loc_html}</td>"
                 f"<td>{detail_html}</td>"
                 "</tr>"
             )
@@ -768,6 +960,10 @@ class Reporter:
   .ref {{ display:inline-block; font-size:0.72rem; background:#0b1220; color:#cbd5e1; padding:2px 6px; border-radius:4px; white-space:nowrap; margin:2px 2px 0 0; }}
   .remed {{ margin-top:6px; font-size:0.82rem; color:#cbd5e1; border-left:2px solid #334155; padding-left:8px; }}
   .remed a {{ color:#7dd3fc; margin-right:4px; }}
+  .coverage-banner {{ border-radius:8px; padding:14px 16px; margin-bottom:16px; border:1px solid; }}
+  .coverage-banner ul {{ margin:8px 0 0 18px; padding:0; font-size:0.86rem; }}
+  .cov-degraded {{ background:#422006; border-color:#f59e0b; color:#fef3c7; }}
+  .cov-blocked {{ background:#450a0a; border-color:#ef4444; color:#fecaca; }}
   @media print {{
     body {{ background:#ffffff; color:#0f172a; padding:0; }}
     header, .card, table, .module-card {{ background:#ffffff; border-color:#cbd5e1; color:#0f172a; }}
@@ -782,6 +978,7 @@ class Reporter:
     <h1>{esc(doc_title)}</h1>
     <div class="meta">Target: <strong>{esc(self.target)}</strong>{org_html}{ws_html} &nbsp;|&nbsp; Scan Date: {esc(self.timestamp)} &nbsp;|&nbsp; v{esc(VERSION)}{tel_html}</div>
   </header>
+  {coverage_html}
   <section class="cards">
     <div class="card"><div class="num" style="color:{risk_color}">{risk_score}</div><div class="lbl">RISK SCORE</div></div>
     <div class="card"><div class="num" style="color:#f87171">{counts['CRITICAL']}</div><div class="lbl">CRITICAL</div></div>
@@ -943,6 +1140,7 @@ class Reporter:
         counts = self.summarize_severities(findings)
         risk_score = compute_risk_score(counts)
         tel = self.report_data.get("telemetry") or {}
+        cov = self.report_data.get("coverage") or {}
         prof = self.report_data.get("profiling") or {}
 
         lines = [
@@ -958,6 +1156,15 @@ class Reporter:
                 f"(avg `{tel.get('avg_latency_ms', 0)} ms`, `{tel.get('rps', 0)} req/s`, "
                 f"`{tel.get('errors', 0)}` errors, `{tel.get('throttled', 0)}` 429s)"
             )
+        if cov.get("status") in ("DEGRADED", "BLOCKED"):
+            callout = "CAUTION" if cov.get("status") == "BLOCKED" else "WARNING"
+            lines.extend([
+                "",
+                f"> [!{callout}]",
+                f"> **Scan Coverage {cov.get('status')} ({cov.get('coverage_score', 0)}/100):** {cov.get('summary', '')}",
+            ])
+            for w in (cov.get("warnings") or [])[:3]:
+                lines.append(f"> - {w}")
         lines.extend([
             "",
             "| CRITICAL | HIGH | MEDIUM | LOW | INFO | Total |",

@@ -7,7 +7,7 @@ This file carries persistent architectural context, invariants, and workflow con
 ## 1. Project Overview & Positioning
 
 - **Repository**: `https://github.com/anggalabs/web-sentinel`
-- **PyPI Package**: `web-sentinel` (latest published: **`v5.5.1`**)
+- **PyPI Package**: `web-sentinel` (latest published: **`v5.5.1`**; local ready: **`v5.6.0`**)
 - **Container Image**: `ghcr.io/anggalabs/web-sentinel`
 - **Positioning**: Industry-grade modular Web/API Security Audit & Reconnaissance Platform serving **both Pentesters/Bug Bounty Hunters and AppSec/DevSecOps CI teams**.
 - **User Preferences**:
@@ -28,7 +28,7 @@ This file carries persistent architectural context, invariants, and workflow con
 
 ---
 
-## 3. Codebase Map (v5.5.1)
+## 3. Codebase Map (v5.6.0)
 
 ### Entry Point
 - `sentinel.py` — CLI entry point, grouped `--help` (`build_arg_parser`), `ScanContext`, Modules 1–12 pipeline, grouped interactive menu, `--list-modules`, `-q`/`--quiet`, `--no-color`, `--profile bugbounty`/`--bounty`, `--import-subdomains`/`--import-urls`/`--import-har`/`--import-burp` (`ingest_subdomains`/`ingest_urls`/`ingest_har`/`ingest_burp`), `--scope-file`, `--wordlist-profile`/`--list-wordlists`, `--config`, `--ignore`, `--export-ignore`/`--from-report`, `--ignore-add`/`--ignore-reason`, `--diff`/`--diff-reports`/`--fail-on-new`, `--summary-md`/`--github-summary`, `--workspace`/`--list-workspaces`/`--workspace-report`/`--workspace-trends`/`--workspace-digest`, `--export-issues`/`--issues-min-severity`/`--issues-dry-run`/`--issues-from-report`, `--org-name`/`--report-title`, `--resume`, `--plugins-dir`/`--plugin`/`--list-plugins`/`--validate-plugins`/`--new-plugin`, `--template-pack`/`--packs-dir`/`--list-packs`/`--new-template`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--async-http`, `--profile-scan`, `--watch`, `--web`.
@@ -39,7 +39,9 @@ This file carries persistent architectural context, invariants, and workflow con
 - `core/traffic_import.py` — Pure-stdlib HAR 1.2 JSON & Burp Suite XML traffic importer (`parse_har_data`, `parse_burp_xml_data`, `summarize_traffic_bundle`, `<!ENTITY>` guard) extracting authenticated URLs, forms, JSON API vectors, params & JWTs.
 - `core/config.py` — `VERSION` (keep in sync with `pyproject.toml`), default timeouts/threads, ports, WAF signatures, built-in wordlists & 5 curated tech-adaptive `WORDLIST_PROFILES` (`get_wordlist_profile`, `list_wordlist_profiles`).
 - `core/capabilities.py` — Detects installed optional extras (`yaml`, `http2`, `browser_spa`).
-- `core/http_client.py` — `PersistentSession` (keep-alive pool, bounded `max_bytes` reads, 429/503 `Retry-After` adaptive throttling, thread-safe Cookie Jar, `HttpTelemetry`, optional HTTP/2 via `httpx`, cooperative `cancel_event`) + `build_curl_reproducer()` (redacts `Authorization`/`Cookie`/`X-Api-Key`).
+- `core/baseline.py` — Pure-stdlib Dynamic Baseline Diffing engine (`normalize_dynamic_body`, `capture_endpoint_baseline`, `build_baseline_from_responses`, `is_meaningful_diff`) masking timestamps/UUIDs/CSRF/nonces/hex IDs and learning volatile line skeletons/prefixes to eliminate false positives on dynamic endpoints.
+- `core/coverage.py` — Pure-stdlib WAF / Rate-Limit / Scan Coverage Monitor (`is_waf_block_response`, `assess_scan_coverage`) reporting `COMPLETE` / `DEGRADED` / `BLOCKED`, `coverage_score` (0–100), and actionable operator warnings across CLI, reports, CI summaries, and Web Dashboard.
+- `core/http_client.py` — `PersistentSession` (keep-alive pool, bounded `max_bytes` reads, 429/503 `Retry-After` adaptive throttling, thread-safe Cookie Jar, `HttpTelemetry` with `waf_blocks` tracking, optional HTTP/2 via `httpx`, cooperative `cancel_event`) + `build_curl_reproducer()` (redacts `Authorization`/`Cookie`/`X-Api-Key`).
 - `core/async_http.py` — Pure-stdlib `asyncio` concurrent HTTP/1.1 batch worker (`run_async_batch`, `run_async_probe_groups`) with bounded semaphore concurrency, chunked/gzip decoding, deterministic socket cleanup, `cancel_event`, and shared `HttpTelemetry`.
 - `core/dsl.py` — Safe pure-Python AST-based DSL matcher evaluator (`validate_dsl_expression`, `eval_dsl_expression`, zero `eval()`, strict AST whitelist + arity/length/node guards).
 - `core/profiler.py` — Thread-safe `ScanProfiler` measuring per-module wall/CPU time, HTTP request/byte/error/429 deltas, throughput (`req/s`), and actionable bottleneck recommendations.
@@ -55,7 +57,7 @@ This file carries persistent architectural context, invariants, and workflow con
 - `core/config_profile.py` — JSON scan profile loader, `.websentinel-ignore.json` suppression engine, `finding_fingerprint()`, and baseline exporters (`build_ignore_entry`, `save_ignore_rules`, `export_ignore_from_triage`, `export_ignore_from_report`).
 - `core/secrets.py` — Hardcoded secret detector with Shannon entropy filtering and evidence masking.
 - `core/knowledge.py` — Maps findings to OWASP Top 10 (2021), OWASP API Top 10 (2023), OWASP ASVS v4.0, CWE, CVSS baseline, and remediation guidance.
-- `core/reporter.py` — Exports Markdown, JSON, Executive HTML (with Compliance Scorecard, Scan Performance Profile & PoC `curl`), SARIF 2.1.0, JUnit XML, formula-injection-safe CSV, GFM CI Step Summaries (`render_ci_summary`/`save_ci_summary`), consolidated Workspace reports (`save_workspace_reports`), client report branding (`org_name`/`report_title`), cross-module finding correlation (`correlate_cross_module_findings`), and `--profile bugbounty` high-signal noise filtering.
+- `core/reporter.py` — Exports Markdown, JSON, Executive HTML (with Compliance Scorecard, Coverage Warning Banner, Scan Performance Profile & PoC `curl`), SARIF 2.1.0, JUnit XML, formula-injection-safe CSV, GFM CI Step Summaries (`render_ci_summary`/`save_ci_summary`), consolidated Workspace reports (`save_workspace_reports`), client report branding (`org_name`/`report_title`), cross-module finding correlation (`correlate_cross_module_findings`), strict 3-tier confidence normalization (`normalize_confidence`: `confirmed`/`firm`/`tentative` + `evidence_snippet`), systemic root-cause grouping (`group_root_cause_findings` with `affected_locations`/`affected_count`), and `--profile bugbounty` high-signal noise filtering.
 - `core/diff.py` & `core/monitor.py` — Scan-to-scan delta (`new`/`fixed`/`regressed`/`unchanged`), Risk Score delta, Executive HTML / PR Markdown / Delta SARIF 2.1.0 diff exporters (`render_diff_*`, `save_diff_reports`, `diff_fail_on_triggered`), CLI `--watch`, and background `ScheduleRunner`.
 - `core/notify.py` — Telegram, Discord, Slack, and Generic JSON Webhook notifications routed through `PersistentSession`.
 
@@ -77,7 +79,8 @@ This file carries persistent architectural context, invariants, and workflow con
 - `webui/server.py` — Pure-stdlib `ThreadingHTTPServer`, concurrent `JobManager` with thread-scoped `StdoutRouter`, full v5.4 scan options (`profile`, `workspace`, `wordlist_profile`, `scope_rules`, `org_name`/`report_title`, `Bug Bounty` preset, `async_http`, `template_packs`, `max_pages`/`max_scripts`, `auth_profile`, `oast_*`, `import_*` with redacted summaries & OAST `finally:` cleanup), SSE live stream (`/api/jobs/<id>/stream`), SQLite workspaces/history/trends/triage/schedules/checkpoints APIs (`GET/POST /api/workspaces`, `GET/DELETE /api/workspaces/<name>`, `/export`, `GET /api/history/<id>`, `GET /api/history/diff` & `/export`), `GET /api/wordlists/profiles`, `POST /api/issues/export`, `GET /api/triage/export-ignore`, `GET /api/reports/<name>/diff/export`, `GET /api/templates/packs`, Engine v4 JSON+YAML Template Playground APIs, optional `--auth-token`.
 - `webui/static/{index.html,app.js,style.css,manifest.webmanifest}` — Zero-CDN PWA-ready vanilla JS SPA, strict `textContent` & CSP `style-src 'self'` compliance, Dark/Light themes, adaptive desktop sidebar + tablet drawer + mobile 5-tab bottom bar (`100dvh`, `safe-area-inset`, iOS anti-zoom, `@media print`, `.checked` & `<dialog>` fallbacks), Executive Overview (`#/overview` SVG Risk Gauge), Command Palette (`Ctrl+K`/`⌘K`), Slide-Over Finding Inspector Drawer (triage/notes/PoC/1-click Issue Export), Hub (`#/hub` Plugins, HAR/Burp drag-and-drop previewer & Wordlists), Workspace Remediation Delta + Scheduled Digests (`#/monitor`), browser file pickers, `✓ +Module` corroboration badges, SBOM download links, and Engine v4 Template Playground.
 
-### DevSecOps Distribution
+### DevSecOps Distribution & Benchmarks
+- `benchmarks/accuracy_benchmark.py` — Pure-stdlib offline Scientific Accuracy Benchmark measuring Precision %, Recall %, F1 %, Trap Suppression Rate %, and WAF coverage alerting (`--json`, `--min-precision`, `--min-recall`).
 - `Dockerfile`, `.dockerignore` — Non-root multi-stage Python 3.12 image (`ARG EXTRAS=""`).
 - `action.yml` — Reusable composite GitHub Action with safe `env:` wiring, `--template-pack`, `--async-http`, `--diff`/`--fail-on-new`, Delta SARIF upload, and automatic `$GITHUB_STEP_SUMMARY`.
 - `.github/workflows/`: `ci.yml` (push/PR tests), `release.yml` (PyPI publish on `v*` tag), `docker.yml` (GHCR push on `v*` tag).
@@ -108,12 +111,13 @@ python scripts/verify.py
 python scripts/verify.py --quick   # Fast check for docs-only sessions
 
 # Equivalent manual commands (use python -m compileall on Windows PowerShell)
-python -m compileall -q sentinel.py core modules webui tests scripts
+python -m compileall -q sentinel.py core modules webui benchmarks tests scripts
 python sentinel.py --version
 python sentinel.py --validate-templates
+python benchmarks/accuracy_benchmark.py --min-precision 95 --min-recall 90
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
-*(Baseline `v5.5.1`: **128/128 tests OK**, **63/63 templates valid**, **0 ResourceWarnings**.)*
+*(Baseline `v5.6.0`: **140/140 tests OK**, **63/63 templates valid**, **100% Precision / 100% Recall / 100% Trap Suppression**, **0 ResourceWarnings**.)*
 
 ### Release Checklist (GitHub + PyPI + GHCR Docker)
 1. Bump version in both `pyproject.toml` and `core/config.py` (`VERSION`).

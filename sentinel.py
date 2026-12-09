@@ -33,6 +33,7 @@ from core.config_profile import (
 from core.auth import load_auth_profile, authenticate_session, extract_bearer_or_jwt_tokens, refresh_session_profile
 from core.oast import OastClient
 from core.profiler import ScanProfiler
+from core.coverage import assess_scan_coverage
 from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint
 from core.plugin_loader import discover_plugins, execute_plugin, scaffold_plugin, validate_plugins
 from core.traffic_import import (
@@ -935,10 +936,20 @@ def deep_scan_subdomains(ctx: ScanContext):
     print_success(f"Subdomain deep scan selesai: {len(all_findings)} temuan dari {len(scanned)} host.")
 
 
+def _compute_scan_coverage(ctx: ScanContext, telemetry: dict = None) -> dict:
+    """Assess WAF / rate-limit / error coverage health for a ScanContext."""
+    tel = telemetry if telemetry is not None else ctx.telemetry.snapshot()
+    hdr_mod = ctx.reporter.report_data.get("modules", {}).get("Security Headers & Tech") or {}
+    waf_det = hdr_mod.get("waf_detected") if isinstance(hdr_mod, dict) else None
+    return assess_scan_coverage(tel, profiler=ctx.profiler.summary(), waf_detected=waf_det)
+
+
 def export_reports(ctx: ScanContext) -> list:
     """Save configured report formats and return created file paths."""
-    ctx.reporter.set_telemetry(ctx.telemetry.snapshot())
+    tel = ctx.telemetry.snapshot()
+    ctx.reporter.set_telemetry(tel)
     ctx.reporter.set_profile(ctx.profiler.summary())
+    ctx.reporter.set_coverage(_compute_scan_coverage(ctx, telemetry=tel))
     fmt = (ctx.report_format or "all").lower()
     saved = []
     if fmt in ("all", "full", "md", "markdown"):
@@ -1115,16 +1126,19 @@ def interactive_menu(args, ignore_rules=None, triage_map=None):
             saved = export_reports(ctx)
             findings = ctx.reporter.extract_security_findings()
             counts = ctx.reporter.summarize_severities(findings)
+            tel_interactive = ctx.telemetry.snapshot()
+            cov_interactive = _compute_scan_coverage(ctx, telemetry=tel_interactive)
             print_audit_summary(
                 domain=ctx.domain,
                 counts=counts,
                 risk_score=compute_risk_score(counts),
                 duration_s=max(0.0, time.time() - started),
-                telemetry=ctx.telemetry.snapshot(),
+                telemetry=tel_interactive,
                 saved_files=saved,
                 profile=ctx.profile,
                 workspace=ctx.workspace,
                 transport=_effective_transport(ctx, "7"),
+                coverage=cov_interactive,
             )
         elif choice == "14":
             p_in = input(f"  {style('Proxy URL (e.g. http://127.0.0.1:8080, blank to disable):', Colors.GRAY)} ").strip()
@@ -1224,6 +1238,9 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
             counts = ctx.reporter.summarize_severities(findings)
             tel = ctx.telemetry.snapshot()
             tel["profiling"] = ctx.profiler.summary()
+            cov = _compute_scan_coverage(ctx, telemetry=tel)
+            tel["coverage"] = cov
+            ctx.reporter.set_coverage(cov)
             if ctx.profile_scan:
                 ctx.profiler.print_summary()
             duration_s = max(0.0, time.time() - started)
@@ -1242,6 +1259,7 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
                 profile=ctx.profile,
                 workspace=ctx.workspace,
                 transport=summary_transport,
+                coverage=cov,
             )
 
             if store is not None:

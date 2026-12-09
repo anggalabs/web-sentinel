@@ -5,6 +5,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 
 ## [Unreleased]
 
+## [5.6.0] - 2026-12-10 — Scan-Result Quality Engine (Dynamic Baseline, WAF Coverage, Strict Confidence & Accuracy Benchmark)
+
+### Added
+- **Dynamic Baseline Diffing Engine (`core/baseline.py`, `modules/param_miner.py`, `modules/auth_audit.py`)**:
+  - Captures multi-sample baselines per endpoint, masks high-churn dynamic tokens (ISO/RFC timestamps, UUIDs, CSRF hidden inputs, `nonce`/`data-nonce`, JSON trace/timing keys, Unix epochs, long hex IDs), and automatically learns per-endpoint volatile line skeletons & prefixes.
+  - Wired into `modules/param_miner.py` (with re-verification of non-reflection diffs) to achieve **0 false positives** on volatile dynamic pages while reliably catching genuine hidden parameters, and into `modules/auth_audit.py` so dynamic tokens never skew BOLA/IDOR or soft-404 similarity checks.
+- **WAF / Rate-Limit / Scan Coverage Monitor (`core/coverage.py`, `core/http_client.py`, `core/async_http.py`, `core/reporter.py`, `core/ui.py`, `sentinel.py`, `webui/`)**:
+  - Tracks explicit WAF/challenge block responses (`waf_blocks` in `HttpTelemetry` across both `PersistentSession` and `core/async_http.py`) while distinguishing real WAF challenge/block pages (Cloudflare, Akamai, AWS WAF/CloudFront, Imperva, Sucuri, ModSecurity, F5 BIG-IP ASM) from normal application `403` authorization responses.
+  - Computes transparent `coverage_score` (0–100), health status (`COMPLETE` / `DEGRADED` / `BLOCKED`), and actionable operator warnings surfaced across CLI Executive Audit Summary, JSON (`summary.coverage`), Markdown, Executive HTML (strictly escaped), GFM CI Step Summaries (`> [!WARNING]`/`> [!CAUTION]`), and the Web Dashboard.
+- **Strict 3-Tier Confidence Normalization & Root-Cause Grouping (`core/reporter.py`, `webui/static/app.js`)**:
+  - Standardizes every finding strictly into `confirmed` / `firm` / `tentative` (`normalize_confidence`) and populates concise `evidence_snippet` excerpts.
+  - Added `group_root_cause_findings()` to collapse repeated systemic misconfigurations (`Missing Security Headers`, `Weak Security Header`, `Cookie Missing Flags`, `Clickjacking`, `CORS`, `Anti-CSRF`) across `>= 2` locations into a single actionable root-cause finding with `affected_locations` and `affected_count` (rendered in Markdown, HTML, and the Web UI Finding Inspector Drawer) while keeping active DAST/Template/AuthZ/Secret/CVE findings distinct per endpoint.
+- **Offline Scientific Accuracy Benchmark Harness (`benchmarks/accuracy_benchmark.py`)**:
+  - Self-contained pure-stdlib benchmark suite measuring real True Positives, False Negatives, False Positives on modern-app traps (SPA HTML catch-all 200 on `/.env`/`/.aws/credentials`/`/backup.sql` & volatile dynamic pages), Precision %, Recall %, F1 %, Trap Suppression Rate %, and WAF coverage degradation detection, with CI threshold gating (`--min-precision`, `--min-recall`, `--json`).
+
 ## [5.5.1] - 2026-12-10 — Enterprise Web Dashboard & Universal Cross-Browser/Device Compatibility
 
 ### Improved
