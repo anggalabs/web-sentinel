@@ -346,7 +346,6 @@ def run_dns_audit(
         ["NS Records", str(len(result["ns"])), ", ".join(result["ns"][:3]) or "-"],
         ["Dangling CNAMEs", str(len(result["dangling_cnames"])), ", ".join(d["subdomain"] for d in result["dangling_cnames"][:3]) or "None"],
     ]
-    print("\n")
     print_table(["DNS Check", "Status", "Detail"], rows)
 
     if result["findings"]:

@@ -238,7 +238,6 @@ def run_tls_audit(target: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
         ["Chain Verified", "YES" if result["verified"] else f"NO ({result['verify_error']})"],
         ["SAN Entries", str(result["san_count"])],
     ]
-    print("\n")
     print_table(["TLS Property", "Value"], rows)
 
     if result["findings"]:

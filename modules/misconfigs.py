@@ -137,7 +137,6 @@ def run_misconfig_auditor(
         ["HTTP Methods / TRACE", methods_res["severity"], methods_res["detail"]],
     ]
 
-    print("\n")
     print_table(["Test Name", "Verdict", "Observation"], results_table)
 
     return {

@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-5.4.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.4.1-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -352,7 +352,7 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `--max-pages`, `--max-scripts` | Crawler page limit (default `30` / `60` in `bugbounty`) and JS bundle inspection cap (default `40`). |
 | `--resume` | Resume an interrupted scan from SQLite checkpoint (`SCAN_ID`). |
 | `--all` | Run all modules (1–12). |
-| `-m, --modules` | Comma-separated module selection (e.g. `3,4,7,10,11,12`). |
+| `-m, --modules`, `--list-modules` | Comma-separated module selection (e.g. `3,4,7,10,11,12`) or print the full 12-module catalog and exit. |
 | `-w, --wordlist` | Custom wordlist for directory fuzzing. |
 | `--wordlist-profile`, `--list-wordlists` | Use curated tech-adaptive built-in wordlist profile (`quick`, `api`, `cloud`, `backup`, `full`) or list profiles & counts. |
 | `--scope-file` | Structured HackerOne/Bugcrowd-style JSON or text scope policy (`in_scope` / `!out_of_scope`) enforced across recon, crawl, DAST & AuthZ. |
@@ -394,6 +394,7 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `--watch` | Continuous monitoring loop: rescan every N minutes and alert on new/regressed findings. |
 | `--web` | Launch the interactive web dashboard. |
 | `--host`, `--port`, `--auth-token`, `--no-browser` | Dashboard bind address, port, optional Bearer auth token, and auto-open control. |
+| `-q, --quiet`, `--no-color` | Minimal output (suppress banner/headers, emit compact 1-line summary) or disable ANSI colors (also honors `NO_COLOR`). |
 
 ---
 

@@ -216,7 +216,6 @@ def run_threat_intel_hunter(
             [f["source"], f["cve"], (f["detail"][:50] + "...") if len(f["detail"]) > 50 else f["detail"]]
             for f in cve_findings
         ]
-        print("\n")
         print_table(["Source", "CVE / Advisory", "Summary"], rows)
 
     return {

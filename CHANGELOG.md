@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 
 ## [Unreleased]
 
+## [5.4.1] - 2026-12-10 — Industry-Standard Responsive CLI UX Overhaul
+
+### Improved
+- **Industry-Standard Responsive CLI UX (`core/ui.py`, `sentinel.py`, `core/profiler.py`, `webui/server.py`)**:
+  - Replaced the flat 75-flag `--help` wall with 9 logical argument groups, compact 3-line `usage:`, concise single-line metavars, Quick Start examples, and `--list-modules`.
+  - Built a terminal-width-adaptive UI engine (`core/ui.py`) that renders cleanly from Termux portrait (50–60 cols) to desktop monitors without broken ASCII art or unruly table wrapping, with ANSI-safe truncation, semantic severity/status badges, and numeric column alignment.
+  - Added Scan Configuration Card, step-numbered `[step/total]` module headers, Executive Audit Summary Card (Risk Score, severity strip, telemetry, format-tagged report paths), grouped interactive menu, Web Dashboard startup card, and standard `-q`/`--quiet` + `--no-color` (`NO_COLOR` env) output controls.
+
 ## [5.4.0] - 2026-12-10 — Workspaces, Correlation, OpenAPI 3.1, Scope Policy, Wordlist Profiles, Issue Exporter & Branding
 
 ### Added

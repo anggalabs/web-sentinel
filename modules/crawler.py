@@ -748,7 +748,6 @@ def run_web_crawler(
         table_rows.append([ep[:68] + ("..." if len(ep) > 68 else "")])
 
     if table_rows:
-        print("\n")
         print_table(["Sample Discovered Endpoints / Routes"], table_rows)
 
     # Parameter mining on target_url plus up to 2 discovered non-parameterized internal endpoints

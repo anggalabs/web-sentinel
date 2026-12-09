@@ -102,7 +102,6 @@ def run_port_scanner(target_host: str, ports_dict: dict = None, threads: int = 2
     open_ports.sort(key=lambda x: x[0])
 
     table_rows = [[str(p), svc, status, banner] for p, svc, status, banner in open_ports]
-    print("\n")
     print_table(["Port", "Service", "State", "Banner / Info"], table_rows)
 
     return {

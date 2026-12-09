@@ -200,7 +200,6 @@ def analyze_headers_and_tech(
             missing_count += 1
         header_rows.append([sec_header, status, val_display])
 
-    print("\n")
     print_table(["Security Header", "Status", "Value / Recommendation"], header_rows)
 
     for hw in header_warnings:
@@ -220,7 +219,6 @@ def analyze_headers_and_tech(
     server_header = headers_lower.get("server", "Not Disclosed")
     powered_by = headers_lower.get("x-powered-by", "Not Disclosed")
 
-    print("\n")
     print_info(f"Server Banner : {Colors.CYAN}{server_header}{Colors.RESET}")
     print_info(f"X-Powered-By  : {Colors.CYAN}{powered_by}{Colors.RESET}")
     if wafs:

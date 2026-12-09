@@ -251,7 +251,6 @@ def probe_live_web_hosts(
             ]
             for s in live[:20]
         ]
-        print("\n")
         print_success(f"Live HTTP Prober discovered {len(live)}/{len(unique_hosts)} web service(s) (priority-ranked):")
         print_table(["Status", "URL", "Title", "Tech / Server", "Score"], rows)
 

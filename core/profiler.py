@@ -11,7 +11,7 @@ import time
 from contextlib import contextmanager
 
 from core.concurrency import ScanCancelled
-from core.ui import Colors, print_info, print_table, print_warning
+from core.ui import Colors, print_header, print_info, print_table, print_warning, style
 
 
 def _format_bytes(nbytes: int) -> str:
@@ -163,10 +163,11 @@ class ScanProfiler:
         stages = prof["stages"]
         if not stages:
             return
-        print("\n")
+        print_header("Scan Performance Profile")
+        wall_str = f"{prof['total_wall_s']}s"
         print_info(
-            f"Scan Performance Profile — Total {Colors.BOLD}{prof['total_wall_s']}s{Colors.RESET} "
-            f"(CPU {prof['total_cpu_s']}s) | {prof['total_requests']} req ({prof['overall_rps']} req/s) | "
+            f"Total {style(wall_str, Colors.WHITE, Colors.BOLD)} "
+            f"(CPU {prof['total_cpu_s']}s) · {prof['total_requests']} req ({prof['overall_rps']} req/s) · "
             f"{_format_bytes(prof['total_bytes_read'])}"
         )
         rows = [

@@ -271,7 +271,6 @@ def run_directory_fuzzer(
     found_entries.sort(key=lambda x: x[1])
 
     table_rows = [[p, str(code), size, u] for p, code, size, u in found_entries]
-    print("\n")
     print_table(["Path", "Status", "Size", "URL"], table_rows)
 
     return {

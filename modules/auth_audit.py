@@ -661,7 +661,6 @@ def run_auth_audit(
 
     if findings:
         rows = [[f["severity"], f["name"], f.get("url") or f.get("location", "-"), f["evidence"][:48]] for f in findings]
-        print("\n")
         print_table(["Severity", "Auth / Access Control Finding", "Location", "Evidence"], rows)
         for f in findings:
             fn = print_danger if f["severity"] in ("CRITICAL", "HIGH") else print_warning

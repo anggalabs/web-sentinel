@@ -52,7 +52,7 @@ from core.diff import (  # noqa: E402
 )
 from core.storage import SentinelStore, compute_risk_score, DEFAULT_WORKSPACE, normalize_workspace  # noqa: E402
 from core.monitor import ScheduleRunner, evaluate_and_alert_diff  # noqa: E402
-from core.ui import print_info, print_success, print_warning, Colors  # noqa: E402
+from core.ui import print_info, print_kv_panel, print_success, print_warning, style, Colors  # noqa: E402
 from modules.templates_scanner import (  # noqa: E402
     validate_template,
     parse_template_text,
@@ -1761,20 +1761,28 @@ def serve(
 ):
     httpd = create_server(host, port, output_dir, auth_token=auth_token, db_path=db_path, plugins_dir=plugins_dir)
     url = httpd.public_url
-    print_success(f"Web-Sentinel Dashboard v{UI_VERSION} berjalan di {Colors.BOLD}{Colors.CYAN}{url}{Colors.RESET}")
-    print_info(f"Laporan disimpan di: {httpd.reports.output_dir}")
-    print_info(f"Database SQLite: {httpd.store.db_path}")
-    if httpd.auth_token:
-        print_success("Autentikasi Token API: AKTIF (gunakan header Authorization: Bearer <token>).")
-    elif httpd.lan_mode:
-        print_warning("Dashboard terbuka untuk jaringan (LAN) tanpa autentikasi. Gunakan --auth-token untuk keamanan.")
-    print_info("Tekan Ctrl+C untuk menghentikan server.")
+    auth_status = (
+        style("ACTIVE (Authorization: Bearer <token>)", Colors.GREEN)
+        if httpd.auth_token
+        else (style("OPEN ON LAN — set --auth-token!", Colors.YELLOW) if httpd.lan_mode else style("Localhost only", Colors.GRAY))
+    )
+    print_kv_panel(
+        f"Web-Sentinel Dashboard v{UI_VERSION}",
+        [
+            ("URL", style(url, Colors.CYAN, Colors.BOLD)),
+            ("Reports Dir", httpd.reports.output_dir),
+            ("SQLite DB", httpd.store.db_path),
+            ("API Auth", auth_status),
+            ("Control", "Press Ctrl+C to stop server"),
+        ],
+        accent=Colors.CYAN,
+    )
     if open_browser:
         threading.Timer(0.6, lambda: _open_browser(url)).start()
     try:
         httpd.serve_forever(poll_interval=0.3)
     except KeyboardInterrupt:
-        print_info("Menghentikan dashboard...")
+        print_info("Stopping Web-Sentinel Dashboard...")
     finally:
         httpd.server_close()
 

@@ -1089,7 +1089,6 @@ def run_template_scanner(
         colored_sev = f"{sev_color}{f['severity']}{Colors.RESET}"
         table_rows.append([colored_sev, f["name"], f["path"], f["category"]])
 
-    print("\n")
     if findings:
         print_danger(f"Identified {len(findings)} potential security vulnerabilities:")
         print_table(["Severity", "Vulnerability Name", "Matched Path", "Category"], table_rows)

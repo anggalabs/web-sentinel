@@ -4,26 +4,21 @@
 > Read this first at session start. Updated automatically before ending any session/turn that changes files.
 
 ## Snapshot
-- **Version / Branch**: **`v5.4.0`** released on `master` (GitHub + PyPI + GHCR Docker)
-- **Last Verified**: `2026-12-10` (`115/115 tests OK`, `63/63 templates valid`, `0 ResourceWarnings`)
-- **Last Session**: `2026-12-10 00:35 WIB` | Agent: `Gemini (Antigravity)` | Device: `Termux-Android`
+- **Version / Branch**: **`v5.4.1`** released on `master` (GitHub + PyPI + GHCR Docker)
+- **Last Verified**: `2026-12-10` (`120/120 tests OK`, `63/63 templates valid`, `0 ResourceWarnings`)
+- **Last Session**: `2026-12-10 01:45 WIB` | Agent: `Gemini (Antigravity)` | Device: `Termux-Android`
 
-## Completed in Last Session (`v5.4.0` — Stages 5–8)
-- **Stage 5 — Multi-Target Workspaces & Cross-Module Correlation (`core/storage.py`, `core/reporter.py`, `sentinel.py`, `webui/`)**:
-  - SQLite `workspaces` table + idempotent `PRAGMA table_info` migration for `scans`/`schedules`, rollup Risk Score, CLI `--workspace`/`--list-workspaces`/`--workspace-report`, Web UI workspace switcher & export APIs, plus `correlate_cross_module_findings()` (`corroborated_by` + `✓ +Module` badges).
-- **Stage 6 — OpenAPI 3.1 Deep Resolver, Async Spec Discovery & WebSocket/gRPC-Web (`modules/api_audit.py`, `modules/crawler.py`)**:
-  - Cycle-safe chained `$ref`, `allOf`/`oneOf`/`anyOf`, nullable types, format-aware sample bodies, `webhooks` checks, async OpenAPI discovery, GraphQL `queries`/`mutations`, and passive WebSocket (`ws://`/`wss://`, `CWE-319`) & gRPC-Web discovery.
-- **Stage 7 — Program Scope Policy & Curated Wordlist Profiles (`core/scope.py`, `core/config.py`, `modules/fuzzer.py`)**:
-  - `ScopePolicy` (`--scope-file`, HackerOne syntax & JSON `in_scope`/`out_of_scope`) + 5 tech-adaptive `WORDLIST_PROFILES` (`quick`, `api`, `cloud`, `backup`, `full`, `--wordlist-profile`, `--list-wordlists`, `GET /api/wordlists/profiles`).
-- **Stage 8 — Fingerprint-Deduped Issue Tracker Exporter & Client Branding (`core/issues.py`, `core/reporter.py`, `core/diff.py`, `webui/`)**:
-  - `IssueExporter` for GitHub/GitLab/Jira (`<!-- ws-fp:<fp> -->` & `ws-fp-*` dedup, `--export-issues`, `--issues-min-severity`, `--issues-dry-run`, `--issues-from-report`, `POST /api/issues/export`) + HTML-escaped `--org-name`/`--report-title` branding.
-- Bumped `pyproject.toml` + `core/config.py` to `5.4.0`, finalized `CHANGELOG.md`/`README.md`/`AGENTS.md`, tagged `v5.4.0`, pushed to GitHub -> PyPI + GHCR.
+## Completed in Last Session (`v5.4.1` — Industry-Standard Responsive CLI UX)
+- **Responsive Terminal UI (`core/ui.py`)**: Width-aware renderer (`get_terminal_width`, Termux 50-col to desktop 110-col), ANSI-safe truncation (`truncate_visible`), width-aware `print_table` with semantic `severity_badge` & numeric right-alignment, rounded `banner`, single-line `[step/total]` `print_header`, `print_kv_panel`, `print_audit_summary`, and `NO_COLOR`/`--no-color`/`--quiet` support (preserving ANSI for Web UI `StdoutRouter`).
+- **CLI Ergonomics & Scan Flow (`sentinel.py`)**: Grouped `--help` (`build_arg_parser`, 9 logical groups, compact `usage:`, `Examples:`), `--list-modules`, `-q`/`--quiet`, `--no-color`, Scan Configuration Card, step-numbered module headers, Executive Audit Summary Card (Risk Score, severity bar, telemetry, format-tagged report paths), and grouped responsive interactive menu.
+- **Polish & Tests (`core/profiler.py`, `webui/server.py`, `modules/*.py`, `tests/test_cli_ui.py`)**: Profiler header, Web Dashboard startup card, tightened module table vertical spacing, 5 CLI UI unit tests, Python 3.8 AST verified.
+- Bumped version to `5.4.1`, finalized `CHANGELOG.md`/`README.md`/`AGENTS.md`, tagged `v5.4.1`, pushed to GitHub -> PyPI + GHCR.
 
 ## Next Up (Start Here)
 1. On Laptop or another device: `git pull` and run `python scripts/verify.py`.
-2. Next roadmap candidates (`v5.5.0`): Plugin Marketplace / custom YAML pack loader, Webhook/Slack digest scheduler for Workspaces, or optional SARIF/CycloneDX SBOM correlation.
+2. Next roadmap (`v5.5.0`): Plugin Marketplace / custom YAML pack loader, Workspace digest alerts, or SARIF/CycloneDX SBOM correlation.
 
 ## Active Decisions & Environment Notes
-- **Issue Deduplication**: `core/issues.py` queries open issues labeled `web-sentinel` and matches `<!-- ws-fp:<fp> -->` (GitHub/GitLab) or `ws-fp-<fp[:12]>` (Jira) to prevent duplicates.
-- **Branding & Migration Safety**: `--org-name`/`--report-title` strictly escaped with `html.escape(..., quote=True)`; SQLite migrations are idempotent via `PRAGMA table_info`.
+- **Color & Web UI Compatibility**: `core/ui.py` disables ANSI on `NO_COLOR`, `--no-color`, `TERM=dumb`, or piped non-TTY, while preserving ANSI for interactive TTYs and Web UI `StdoutRouter` (`AnsiState()` in `webui/static/app.js`).
+- **Python 3.8 Syntax**: Always keep f-strings free of backslashes inside expressions (`ast.parse(..., feature_version=(3, 8))` verified).
 - **Auto-Handoff**: `.agents/hooks.json`, `.claude/settings.json`, and `.gemini/settings.json` enforce `HANDOFF.md` updates automatically.
