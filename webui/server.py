@@ -334,6 +334,7 @@ class ScanJob:
                 "async_http": bool(self.options.get("async_http")),
                 "spa": bool(self.options.get("spa")),
                 "authz_write_probes": bool(self.options.get("authz_write_probes")),
+                "csrf_verify": bool(self.options.get("csrf_verify")),
                 "oast_enabled": bool(self.options.get("oast_url") or self.options.get("oast_listen")),
                 "has_auth_profile": bool(self.options.get("auth_profile")),
                 "has_secondary_auth": bool(self.options.get("auth_profile_secondary")),
@@ -535,6 +536,7 @@ class JobManager:
                 auth_profile=dict(opts.get("auth_profile") or {}),
                 secondary_auth_profile=dict(opts.get("auth_profile_secondary") or {}),
                 authz_write_probes=bool(opts.get("authz_write_probes")),
+                csrf_active_probes=bool(opts.get("csrf_verify")),
                 oast_client=oast_client,
                 plugins_dir=self.plugins_dir,
                 cancel_event=job.cancel_event,
@@ -1693,14 +1695,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             if path == "/api/templates/validate":
                 payload = self._read_json()
-                tmpl_obj = parse_template_text(payload["raw"], filename="custom.yaml") if isinstance(payload.get("raw"), str) else payload
+                raw_in = payload.get("raw")
+                if isinstance(raw_in, str):
+                    try:
+                        tmpl_obj = parse_template_text(raw_in, filename="custom.yaml")
+                    except Exception as exc:
+                        return self._json(200, {"valid": False, "errors": [f"Template parse error: {exc}"], "normalized": None})
+                else:
+                    tmpl_obj = payload
                 ok, errs = validate_template(tmpl_obj)
                 return self._json(200, {"valid": ok, "errors": errs, "normalized": tmpl_obj if ok else None})
 
             if path == "/api/templates":
                 payload = self._read_json()
                 raw_text = payload.get("raw") if isinstance(payload.get("raw"), str) else None
-                tmpl_obj = parse_template_text(raw_text, filename="custom.yaml") if raw_text else payload
+                if raw_text is not None:
+                    try:
+                        tmpl_obj = parse_template_text(raw_text, filename="custom.yaml")
+                    except Exception as exc:
+                        return self._error(400, f"Template parse error: {exc}")
+                else:
+                    tmpl_obj = payload
                 ok, errs = validate_template(tmpl_obj)
                 if not ok:
                     return self._error(400, "; ".join(errs))

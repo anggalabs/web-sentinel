@@ -164,6 +164,7 @@ class ScanContext:
     auth_profile: dict = field(default_factory=dict)
     secondary_auth_profile: dict = field(default_factory=dict)
     authz_write_probes: bool = False
+    csrf_active_probes: bool = False
     oast_client: object = None
     plugins_dir: str = None
     enabled_plugins: list = field(default_factory=list)
@@ -183,6 +184,7 @@ class ScanContext:
     api_endpoints: list = field(default_factory=list)
     api_resource_templates: list = field(default_factory=list)
     api_write_ops: list = field(default_factory=list)
+    graphql_endpoints: list = field(default_factory=list)
     discovered_tokens: list = field(default_factory=list)
     _reauth_callback: object = None
 
@@ -565,6 +567,7 @@ def build_context(
         auth_profile=auth_prof,
         secondary_auth_profile=sec_prof,
         authz_write_probes=bool(getattr(args, "authz_write_probes", False)),
+        csrf_active_probes=bool(getattr(args, "csrf_verify", False)),
         oast_client=oast_client,
         plugins_dir=getattr(args, "plugins_dir", None),
         enabled_plugins=_split_csv(getattr(args, "plugin", None)),
@@ -703,6 +706,10 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
             ctx.api_write_ops = [
                 op for op in api_res["write_operations"] if ctx.in_scope(op.get("url", ""))
             ]
+        if api_res.get("graphql_endpoints"):
+            ctx.graphql_endpoints = [
+                g for g in api_res["graphql_endpoints"] if ctx.in_scope(g.get("url", ""))
+            ]
         ctx.reporter.add_result("Web Crawler", c_res)
         if api_res.get("specs_found") or api_res.get("graphql_endpoints"):
             ctx.reporter.add_result("API Security Audit", api_res)
@@ -840,6 +847,8 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
                 resource_templates=ctx.api_resource_templates,
                 write_operations=ctx.api_write_ops,
                 test_write_methods=ctx.authz_write_probes,
+                graphql_endpoints=ctx.graphql_endpoints,
+                csrf_active=ctx.csrf_active_probes,
                 proxy=ctx.proxy,
                 timeout=ctx.timeout,
                 cancel_event=ctx.cancel_event,
@@ -999,7 +1008,7 @@ def _apply_config_profile(args):
     for key, default_val in defaults.items():
         if key in profile and getattr(args, key, default_val) == default_val:
             setattr(args, key, profile[key])
-    for flag in ("all", "no_blind", "http2", "async_http", "profile_scan", "spa", "bounty", "authz_write_probes", "fail_on_new", "github_summary", "issues_dry_run", "quiet", "no_color"):
+    for flag in ("all", "no_blind", "http2", "async_http", "profile_scan", "spa", "bounty", "authz_write_probes", "csrf_verify", "fail_on_new", "github_summary", "issues_dry_run", "quiet", "no_color"):
         if profile.get(flag) and not getattr(args, flag, False):
             setattr(args, flag, True)
     if profile.get("headers"):
@@ -1459,6 +1468,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_auth.add_argument("--auth-profile", metavar="FILE", help="Primary JSON auth profile (form/json_login, bearer, basic)")
     g_auth.add_argument("--auth-profile-secondary", metavar="FILE", help="Secondary JSON auth profile for BOLA/IDOR diff (Module 12)")
     g_auth.add_argument("--authz-write-probes", action="store_true", help="Probe OpenAPI write endpoints (POST/PUT/PATCH/DELETE) in Module 12")
+    g_auth.add_argument("--csrf-verify", action="store_true", help="Active CSRF token-enforcement probe on state-changing endpoints (Module 12, opt-in)")
     g_auth.add_argument("-H", "--header", action="append", default=[], metavar="HDR", help="Custom HTTP header (repeatable)")
     g_auth.add_argument("--cookie", metavar="STR", help="Session cookie string for authenticated scans")
     g_auth.add_argument("--oast-url", metavar="URL", help="External OAST callback URL for Blind SSRF/XXE/Templates")

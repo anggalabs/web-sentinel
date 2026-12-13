@@ -4,20 +4,23 @@
 > Read this first at session start. Updated automatically before ending any session/turn that changes files.
 
 ## Snapshot
-- **Version / Branch**: **`v5.6.0`** released on `master` (`bbc90b5`, GitHub + PyPI + GHCR Docker — all 3 workflows green)
-- **Last Verified**: `2026-12-10` (`140/140 tests OK`, `63/63 templates valid`, `100% Precision/Recall/Trap-Suppression`, `0 ResourceWarnings`)
-- **Last Session**: `2026-12-10 03:35 WIB` | Agent: `Gemini (Antigravity)` | Device: `Termux-Android`
+- **Version / Branch**: **`v5.7.0`** STAGED (not yet released) on branch `claude/halo-fe9ou0` (base `ad25358`). `master` is still `v5.6.0`.
+- **Last Verified**: `2026-12-13` (`148/148 tests OK`, `63/63 templates valid`, `100% Precision/Recall/Trap-Suppression`, `0 ResourceWarnings`) on Python 3.13 + PyYAML.
+- **Last Session**: `2026-12-13` | Agent: `Claude Code (Opus 4.8)` | Device: `Cloud`
 
-## Completed in Last Session (`v5.6.0` — Scan-Result Quality Engine Phase 1)
-- **Dynamic Baseline Diffing (`core/baseline.py`, `modules/param_miner.py`, `modules/auth_audit.py`)**: 2-sample endpoint baseline + dynamic token masking (timestamps, UUIDs, CSRF inputs, nonces, JSON trace/timing fields, epochs, hex IDs) + learned volatile line skeletons/prefixes; wired with diff re-verification to eliminate FPs on volatile dynamic endpoints.
-- **WAF / Rate-Limit / Scan Coverage Monitor (`core/coverage.py`, `core/http_client.py`, `core/async_http.py`, `core/ui.py`, `sentinel.py`, `webui/`)**: Tracks `waf_blocks` across sync & async HTTP telemetry (distinguishing real WAF blocks from normal app 403s), computes `COMPLETE`/`DEGRADED`/`BLOCKED` + `coverage_score` (0–100) + actionable warnings surfaced in CLI Audit Summary, JSON, Markdown, Executive HTML, CI Step Summaries, and Web Dashboard.
-- **Strict Confidence & Root-Cause Grouping (`core/reporter.py`, `webui/static/app.js`)**: Standardized 3-tier confidence (`confirmed`/`firm`/`tentative`) + `evidence_snippet`; `group_root_cause_findings()` collapses repeated systemic misconfigs across `>=2` locations (`affected_locations`/`affected_count`) while keeping active DAST/Template/AuthZ/Secret/CVE findings distinct per endpoint.
-- **Offline Scientific Accuracy Benchmark (`benchmarks/accuracy_benchmark.py`, `tests/test_v56_precision_coverage_benchmark.py`)**: Pure-stdlib benchmark measuring TP/FN/FP on modern SPA/volatile traps + WAF monitor (`100% Precision`, `100% Recall`, `100% Trap Suppression`, `PASS` WAF check); added 12 new unit tests (`140` total); bumped version to `5.6.0` and updated docs (`pyproject.toml`, `core/config.py`, `CHANGELOG.md`, `README.md`, `AGENTS.md`, `scripts/verify.py`).
+## Completed in Last Session (`v5.7.0` — Scan-Result Quality Phase 2)
+- **GraphQL AuthZ differential (`modules/auth_audit.py:audit_graphql_authz`, `sentinel.py`, `webui/server.py`)**: discovered GraphQL endpoints + introspected query fields now flow into Module 12 (`ScanContext.graphql_endpoints`); read-only root-query replay across primary/secondary/unauth detects GraphQL BOLA + unauthenticated BAC. Mutations are NEVER executed; public fields proven public are not flagged.
+- **Active CSRF verification (`audit_csrf`, `--csrf-verify`)**: always-on session-cookie SameSite hygiene + opt-in (cookie-auth) cross-origin token-enforcement probe on write endpoints.
+- **BFLA deepening (`audit_access_control_diff`)**: schema-synthesized benign body (from OpenAPI `sample_body`) + unauthenticated differential (secondary-accepted/unauth-rejected => `confirmed`; both-accepted => "open to any session"); 400/422 still a `likely` signal.
+- **Deeper DAST verification (`modules/dast_scanner.py:_confirm_param_reflection`)**: random-marker re-request confirms causal reflection; suppresses non-causal canary XSS false positives; sets `confirmed` + `evidence_snippet`.
+- **Pre-existing fix (unrelated to Phase 2)**: `webui/server.py` `/api/templates/validate` & `POST /api/templates` now catch template parse errors (malformed YAML under PyYAML) => graceful failure instead of HTTP 500.
+- Bumped version (`pyproject.toml`, `core/config.py`), added `tests/test_v57_authz_csrf_dast.py` (8 tests), updated `AGENTS.md`/`README.md`/`CHANGELOG.md`.
 
 ## Next Up (Start Here)
-1. On Laptop or another device: `git pull` and run `python scripts/verify.py`.
-2. Begin **Scan-Result Quality Phase 2 (`v5.7.0`)**: Multi-Step Auth & Session Replay Verification (GraphQL/REST AuthZ mutations, CSRF active verification) and deeper DAST verification/context engines.
+1. Review the staged diff, then (only if you want to ship): commit on `claude/halo-fe9ou0`, open PR to `master`, and after merge tag `v5.7.0` to trigger PyPI + GHCR release workflows.
+2. Optional Phase 2 extension: GraphQL field-argument-aware probing (currently fields requiring args are skipped), and multi-step/session-replay auth verification.
 
 ## Active Decisions & Environment Notes
-- **Core Invariants**: 100% stdlib (`dependencies = []`, Python `>=3.8` AST verified), `0 ResourceWarnings` on Python 3.14, strict Web UI CSP `style-src 'self'` + `el()`/`textContent` only, and strictly authorized defensive auditing focus.
-- **Auto-Handoff**: `.agents/hooks.json`, `.claude/settings.json`, and `.gemini/settings.json` enforce `HANDOFF.md` updates automatically.
+- **Core Invariants held**: 100% stdlib core (`dependencies = []`), `0 ResourceWarnings` on `-W error`, strict Web UI CSP + `el()`/`textContent`, and strictly authorized **non-destructive** auditing — CSRF-active & BFLA write probes stay opt-in (`--csrf-verify` / `--authz-write-probes`); GraphQL replay is read-only (no mutations).
+- **Env note**: baseline was recorded on Python 3.14 w/o PyYAML; this container is Python 3.13 **with PyYAML** (`yaml_engine=pyyaml`), which is what surfaced the webui parse-500 (now fixed).
+- **Auto-Handoff**: `.agents/hooks.json`, `.claude/settings.json`, `.gemini/settings.json` enforce `HANDOFF.md` updates automatically.

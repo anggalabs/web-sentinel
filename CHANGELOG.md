@@ -5,6 +5,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 
 ## [Unreleased]
 
+## [5.7.0] - 2026-12-13 — Scan-Result Quality Phase 2 (GraphQL AuthZ, Active CSRF, BFLA Deepening & DAST Reflection Verification)
+
+### Added
+- **GraphQL Access-Control Differential (`modules/auth_audit.py` `audit_graphql_authz`, `sentinel.py`, `webui/server.py`)**:
+  - Flows discovered GraphQL endpoints + introspected root-query field names from `modules/api_audit.py` into Module 12 (`ScanContext.graphql_endpoints`).
+  - Replays **read-only** root queries across primary vs secondary/unauthenticated sessions to detect cross-account **GraphQL BOLA** (secondary user reads a primary user's auth-enforcing field) and **unauthenticated BAC** on sensitive fields (`me`/`viewer`/`account`/...). Publicly-readable fields are proven public (unauth also reads) and never flagged.
+  - **Mutations are never executed** (non-destructive invariant): only query-root fields are probed, and fields requiring arguments are skipped.
+- **Active CSRF Verification (`modules/auth_audit.py` `audit_csrf`, `--csrf-verify`, `webui/server.py`)**:
+  - Always-on, non-destructive session-cookie **SameSite hygiene** check (flags auth cookies that omit SameSite or set `SameSite=None`).
+  - Opt-in (`--csrf-verify`, cookie-auth only) **token-enforcement probe**: replays discovered state-changing requests with a cross-site `Origin`/`Referer` and no anti-CSRF token; a `2xx` response flags missing origin/token enforcement. Login/logout/token/OAuth paths are excluded.
+
+### Improved
+- **REST BFLA Deepening (`modules/auth_audit.py` `audit_access_control_diff`)**:
+  - Write probes now send a **schema-synthesized benign body** (from OpenAPI `sample_body` example siblings) instead of a bare `{}`, reducing spurious `400` validation rejections.
+  - Added **unauthenticated differential confirmation**: a write accepted by the secondary role but rejected unauthenticated is upgraded to `confirmed` BFLA; a write accepted by both is reported as *Missing Function-Level Authorization (open to any session)*. `400`/`422` (request reaching validation past the authz layer) is still reported as a `likely` BFLA signal.
+- **Deeper DAST Reflection Verification (`modules/dast_scanner.py` `test_vector_xss`, `_confirm_param_reflection`)**:
+  - Every reflected-XSS candidate (raw canary + context-breakout) is re-requested with a fresh random alphanumeric marker; the finding is kept (and marked `confirmed` with an `evidence_snippet`) only when the marker causally reflects, suppressing non-causal / cached / coincidental canary false positives.
+- **Web UI robustness (`webui/server.py`)**: `/api/templates/validate` and `POST /api/templates` now catch template parse errors (e.g. malformed YAML under PyYAML) and return a graceful validation failure instead of HTTP 500.
+
+### Verification
+- `148/148 tests OK` (added `tests/test_v57_authz_csrf_dast.py`), `63/63 templates valid`, `100% Precision / 100% Recall / 100% Trap Suppression`, `0 ResourceWarnings`.
+
 ## [5.6.0] - 2026-12-10 — Scan-Result Quality Engine (Dynamic Baseline, WAF Coverage, Strict Confidence & Accuracy Benchmark)
 
 ### Added

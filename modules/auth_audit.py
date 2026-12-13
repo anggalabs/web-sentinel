@@ -50,6 +50,29 @@ _ID_QUERY_RE = re.compile(
 )
 _ID_JSON_KEYS = ("id", "order_id", "user_id", "account_id", "invoice_id", "item_id", "uuid")
 
+# --- v5.7.0 Phase 2: GraphQL AuthZ & CSRF constants ---
+_GQL_SENSITIVE_FIELDS = (
+    "me", "viewer", "currentuser", "myprofile", "myaccount", "myorders",
+    "account", "accounts", "profile", "user", "users", "admin", "orders",
+    "order", "invoice", "invoices", "billing", "payment", "payments",
+    "secret", "secrets", "apikey", "token", "settings", "private", "internal",
+)
+_GQL_AUTH_ERROR_HINTS = (
+    "unauthorized", "unauthenticated", "forbidden", "not authenticated",
+    "not authorized", "permission denied", "access denied", "must be logged",
+    "login required", "requires authentication",
+)
+_GQL_SUBFIELD_HINTS = ("subfield", "must have a selection", "selection of subfields", "sub selection")
+_GQL_ARG_HINTS = ("argument", "required type", "expected type", "is required")
+
+_CSRF_SAFE_PATH_HINTS = (
+    "login", "logout", "register", "signup", "signin", "sign-in",
+    "token", "oauth", "sso", "password/reset", "forgot",
+)
+_CSRF_SESSION_COOKIE_HINTS = ("session", "sess", "sid", "auth", "token", "jwt", "login")
+_CSRF_TOKEN_COOKIE_HINTS = ("csrf", "xsrf", "_token", "antiforgery", "requestverification")
+_CSRF_CROSS_ORIGIN = "https://ws-csrf-probe.invalid"
+
 
 def _b64url_encode_json(obj: dict) -> str:
     raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -425,6 +448,305 @@ def audit_bola_idor(
     return findings, tested
 
 
+def _benign_json_body(sample_body) -> str:
+    """Build a minimal, structurally-valid JSON body from OpenAPI schema example siblings (benign values only)."""
+    if isinstance(sample_body, dict) and sample_body:
+        safe = {}
+        for k, v in list(sample_body.items())[:25]:
+            if isinstance(v, (str, int, float, bool)) or v is None or isinstance(v, (dict, list)):
+                safe[k] = v
+            else:
+                safe[k] = str(v)
+        try:
+            return json.dumps(safe)
+        except Exception:
+            return "{}"
+    return "{}"
+
+
+# =====================================================================================
+# GraphQL Access-Control Differential (read-only queries ONLY; mutations are never executed)
+# =====================================================================================
+
+def _gql_execute(session: PersistentSession, url: str, query: str) -> tuple:
+    """Execute a single read-only GraphQL query; return (status, text, data_obj, errors)."""
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+    body = json.dumps({"query": query})
+    resp = session.request("POST", url, headers=hdrs, body=body, follow_redirects=False, allow_reauth=False)
+    status = resp["status"]
+    text = resp.get("body", "") or ""
+    data_obj, errors = None, None
+    if text.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                data_obj = parsed.get("data")
+                errors = parsed.get("errors")
+        except Exception:
+            pass
+    return status, text, data_obj, errors
+
+
+def _gql_auth_rejected(status: int, text: str, errors) -> bool:
+    if status in (401, 403):
+        return True
+    if errors:
+        low = (text or "").lower()
+        return any(h in low for h in _GQL_AUTH_ERROR_HINTS)
+    return False
+
+
+def _gql_probe_field(session: PersistentSession, url: str, field: str) -> dict:
+    """Probe one root QUERY field read-only. Returns {accessible, snippet, auth_rejected, needs_args}."""
+    out = {"accessible": False, "snippet": "", "auth_rejected": False, "needs_args": False}
+    for query in ("{ %s }" % field, "{ %s { __typename } }" % field):
+        try:
+            status, text, data_obj, errors = _gql_execute(session, url, query)
+        except ScanCancelled:
+            raise
+        except Exception:
+            return out
+        if _gql_auth_rejected(status, text, errors):
+            out["auth_rejected"] = True
+            return out
+        low = (text or "").lower()
+        has_subfield_err = bool(errors) and any(h in low for h in _GQL_SUBFIELD_HINTS)
+        if errors and not has_subfield_err and any(h in low for h in _GQL_ARG_HINTS):
+            out["needs_args"] = True
+            return out
+        val = data_obj.get(field) if isinstance(data_obj, dict) else None
+        if status == 200 and val is not None:
+            out["accessible"] = True
+            out["snippet"] = json.dumps(val, sort_keys=True, default=str)[:4096]
+            return out
+        if not has_subfield_err:
+            break
+    return out
+
+
+def _select_gql_fields(fields: list, cap: int = 6) -> list:
+    """Prioritize sensitive-looking root query fields, then fill with the rest (skip introspection fields)."""
+    picked = []
+    for f in fields or []:
+        if f and f not in picked and str(f).lower() in _GQL_SENSITIVE_FIELDS:
+            picked.append(f)
+    for f in fields or []:
+        if len(picked) >= cap:
+            break
+        if f and f not in picked and not str(f).startswith("__"):
+            picked.append(f)
+    return picked[:cap]
+
+
+def audit_graphql_authz(
+    primary_session: PersistentSession,
+    secondary_session: PersistentSession,
+    graphql_endpoints: list,
+    unauth_session: PersistentSession = None,
+    secondary_label: str = "unauthenticated",
+    max_checks: int = 12,
+    cancel_event=None,
+) -> tuple:
+    """Replay read-only GraphQL root queries across primary vs secondary/unauth sessions.
+
+    Never executes mutations (state-changing). Flags:
+      - unauthenticated readability of sensitive root query fields (Broken Access Control)
+      - cross-account readability of auth-enforcing fields (GraphQL BOLA)
+    Returns (findings, tested).
+    """
+    findings = []
+    tested = []
+    checks = 0
+    for info in list(graphql_endpoints or [])[:5]:
+        if checks >= max_checks:
+            break
+        url = (info or {}).get("url", "")
+        if not url:
+            continue
+        for field in _select_gql_fields(info.get("queries") or []):
+            if checks >= max_checks:
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            p = _gql_probe_field(primary_session, url, field)
+            if not p["accessible"]:
+                continue
+            checks += 1
+            sensitive = str(field).lower() in _GQL_SENSITIVE_FIELDS
+            poc_body = json.dumps({"query": "{ %s }" % field})
+
+            if secondary_label == "unauthenticated":
+                u = _gql_probe_field(secondary_session, url, field)
+                tested.append({"url": url, "field": field, "secondary": "data" if u["accessible"] else "blocked"})
+                if u["accessible"] and sensitive:
+                    sim = SequenceMatcher(None, p["snippet"], u["snippet"]).ratio() if (p["snippet"] and u["snippet"]) else 0.0
+                    if sim >= 0.80 or (p["snippet"] and p["snippet"] == u["snippet"]):
+                        findings.append({
+                            "name": "GraphQL Broken Access Control (Sensitive Query Readable Unauthenticated)",
+                            "severity": "HIGH",
+                            "url": url,
+                            "confidence": "firm",
+                            "evidence": (
+                                f"Root query field '{field}' returned data to an unauthenticated session "
+                                f"({sim:.0%} match to the authenticated response)."
+                            ),
+                            "evidence_snippet": p["snippet"][:240],
+                            "poc_curl": build_curl_reproducer(
+                                "POST", url, headers={"Content-Type": "application/json"}, body=poc_body
+                            ),
+                        })
+            else:
+                enforces_auth = True
+                if unauth_session is not None:
+                    u = _gql_probe_field(unauth_session, url, field)
+                    if u["accessible"]:
+                        enforces_auth = False  # publicly readable -> not an authorization gap
+                if not enforces_auth:
+                    continue
+                s = _gql_probe_field(secondary_session, url, field)
+                tested.append({"url": url, "field": field, "secondary": "data" if s["accessible"] else "blocked"})
+                if s["accessible"]:
+                    sim = SequenceMatcher(None, p["snippet"], s["snippet"]).ratio() if (p["snippet"] and s["snippet"]) else 0.0
+                    if sim >= 0.80 or (p["snippet"] and p["snippet"] == s["snippet"]):
+                        findings.append({
+                            "name": "GraphQL Broken Object Level Authorization (BOLA)",
+                            "severity": "HIGH",
+                            "url": url,
+                            "confidence": "confirmed",
+                            "evidence": (
+                                f"Secondary user read the primary user's auth-enforcing GraphQL field '{field}' "
+                                f"({sim:.0%} data match)."
+                            ),
+                            "evidence_snippet": p["snippet"][:240],
+                            "poc_curl": build_curl_reproducer(
+                                "POST", url,
+                                headers={**(secondary_session.default_headers or {}), "Content-Type": "application/json"},
+                                body=poc_body,
+                            ),
+                        })
+    return findings, tested
+
+
+# =====================================================================================
+# Active CSRF Verification: SameSite hygiene (passive) + optional token-enforcement probe
+# =====================================================================================
+
+def _parse_cookie_attrs(set_cookie_line: str) -> tuple:
+    """Return (name, attr_names_set, samesite_value_lower) parsed from a Set-Cookie header line."""
+    parts = [p.strip() for p in str(set_cookie_line or "").split(";")]
+    if not parts or "=" not in parts[0]:
+        return "", set(), ""
+    name = parts[0].split("=", 1)[0].strip()
+    attrs = set()
+    samesite = ""
+    for attr in parts[1:]:
+        low = attr.lower()
+        key = low.split("=", 1)[0].strip()
+        attrs.add(key)
+        if key == "samesite":
+            samesite = attr.split("=", 1)[1].strip().lower() if "=" in attr else ""
+    return name, attrs, samesite
+
+
+def audit_csrf(
+    primary_session: PersistentSession,
+    base_url: str,
+    write_operations: list = None,
+    test_active: bool = False,
+    max_checks: int = 10,
+    cancel_event=None,
+) -> tuple:
+    """CSRF posture audit.
+
+    Part A (always, non-destructive GET): session-cookie SameSite hygiene.
+    Part B (opt-in via test_active; cookie-auth only): replay state-changing requests with a
+      cross-site Origin and no anti-CSRF token to detect missing origin/token enforcement.
+    Returns (findings, tested).
+    """
+    findings = []
+    tested = []
+    session_cookie_present = False
+
+    try:
+        resp = primary_session.request("GET", base_url, follow_redirects=True, allow_reauth=False)
+        for line in resp.get("set_cookies", []) or []:
+            name, _attrs, samesite = _parse_cookie_attrs(line)
+            if not name:
+                continue
+            low_name = name.lower()
+            is_session = any(h in low_name for h in _CSRF_SESSION_COOKIE_HINTS)
+            is_csrf = any(h in low_name for h in _CSRF_TOKEN_COOKIE_HINTS)
+            if is_session and not is_csrf:
+                session_cookie_present = True
+                if samesite in ("", "none"):
+                    sev = "MEDIUM" if samesite == "" else "LOW"
+                    detail = "omits the SameSite attribute" if samesite == "" else "sets SameSite=None"
+                    findings.append({
+                        "name": "Session Cookie Weak SameSite Policy (CSRF Exposure)",
+                        "severity": sev,
+                        "location": f"Set-Cookie: {name}",
+                        "confidence": "firm",
+                        "evidence": (
+                            f"Authentication cookie '{name}' {detail}; with cookie-based auth this widens "
+                            "cross-site request forgery (CSRF) exposure. Prefer SameSite=Lax/Strict."
+                        ),
+                    })
+    except ScanCancelled:
+        raise
+    except Exception:
+        pass
+
+    if not session_cookie_present:
+        try:
+            jar = primary_session.get_cookies(urlparse(base_url).hostname or "")
+            session_cookie_present = any(
+                any(h in str(k).lower() for h in _CSRF_SESSION_COOKIE_HINTS)
+                and not any(h in str(k).lower() for h in _CSRF_TOKEN_COOKIE_HINTS)
+                for k in (jar or {})
+            )
+        except Exception:
+            pass
+
+    if test_active and session_cookie_present and write_operations:
+        for op in list(write_operations)[:max_checks]:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            method = str(op.get("method", "POST")).upper()
+            url = op.get("url", "")
+            raw_path = str(op.get("raw_path") or url).lower()
+            if method not in ("POST", "PUT", "PATCH", "DELETE") or not url:
+                continue
+            if any(h in raw_path for h in _CSRF_SAFE_PATH_HINTS):
+                continue
+            body = _benign_json_body(op.get("sample_body"))
+            hdrs = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Origin": _CSRF_CROSS_ORIGIN,
+                "Referer": _CSRF_CROSS_ORIGIN + "/",
+            }
+            try:
+                resp = primary_session.request(method, url, headers=hdrs, body=body, follow_redirects=False, allow_reauth=False)
+            except ScanCancelled:
+                raise
+            except Exception:
+                continue
+            tested.append({"url": url, "method": method, "status": resp["status"]})
+            if resp["status"] in (200, 201, 204):
+                findings.append({
+                    "name": f"Missing Anti-CSRF Enforcement ({method} State-Changing Request)",
+                    "severity": "MEDIUM",
+                    "url": url,
+                    "confidence": "firm",
+                    "evidence": (
+                        f"Cookie-authenticated {method} succeeded (HTTP {resp['status']}) with a cross-site Origin "
+                        "and no anti-CSRF token; the endpoint does not verify request origin."
+                    ),
+                    "poc_curl": build_curl_reproducer(method, url, headers=hdrs, body=body),
+                })
+    return findings, tested
+
+
 def audit_access_control_diff(
     primary_session: PersistentSession,
     secondary_session: PersistentSession,
@@ -512,8 +834,10 @@ def audit_access_control_diff(
         except Exception:
             continue
 
-    # Optional BFLA write-method authorization check (explicit opt-in via --authz-write-probes)
+    # Optional BFLA write-method authorization check (explicit opt-in via --authz-write-probes).
+    # v5.7.0: schema-synthesized benign body + differential confirmation against the unauth session.
     if test_write_methods and write_operations:
+        hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
         for op in write_operations[:15]:
             if cancel_event is not None and cancel_event.is_set():
                 break
@@ -522,31 +846,81 @@ def audit_access_control_diff(
             raw_path = str(op.get("raw_path") or url).lower()
             if not url or any(pub in raw_path for pub in ("login", "register", "signup", "logout", "token")):
                 continue
+            body = _benign_json_body(op.get("sample_body"))
             try:
-                hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
                 s_resp = secondary_session.request(
-                    method, url, headers=hdrs, body="{}", follow_redirects=False, allow_reauth=False
+                    method, url, headers=hdrs, body=body, follow_redirects=False, allow_reauth=False
                 )
-                tested.append({"url": url, "method": method, "primary_status": "-", "secondary_status": s_resp["status"]})
-                if s_resp["status"] in (200, 201, 204, 400, 422):
-                    sev = "HIGH" if s_resp["status"] in (200, 201, 204) else "MEDIUM"
-                    findings.append({
-                        "name": f"Broken Function Level Authorization (BFLA - {method} {secondary_label})",
-                        "severity": sev,
-                        "url": url,
-                        "confidence": "confirmed" if s_resp["status"] in (200, 201, 204) else "likely",
-                        "evidence": (
-                            f"Write endpoint {method} {url} responded HTTP {s_resp['status']} to {secondary_label} "
-                            "probe '{}' instead of rejecting with 401/403."
-                        ),
-                        "poc_curl": build_curl_reproducer(
-                            method, url, headers={**secondary_session.default_headers, **hdrs}, body="{}"
-                        ),
-                    })
             except ScanCancelled:
                 raise
             except Exception:
                 continue
+            tested.append({"url": url, "method": method, "primary_status": "-", "secondary_status": s_resp["status"]})
+            status = s_resp["status"]
+            if status not in (200, 201, 204, 400, 422):
+                continue
+
+            if status in (200, 201, 204):
+                # Strong signal: the write was accepted. Confirm differentially against the unauth session.
+                unauth_accepts = None
+                if unauth_session is not None:
+                    try:
+                        u_resp = unauth_session.request(
+                            method, url, headers=hdrs, body=body, follow_redirects=False, allow_reauth=False
+                        )
+                        unauth_accepts = u_resp["status"] in (200, 201, 204)
+                    except ScanCancelled:
+                        raise
+                    except Exception:
+                        unauth_accepts = None
+                if unauth_accepts:
+                    findings.append({
+                        "name": f"Missing Function-Level Authorization ({method} Write Open to Any Session)",
+                        "severity": "HIGH",
+                        "url": url,
+                        "confidence": "firm",
+                        "evidence": (
+                            f"Write endpoint {method} {url} accepted both the {secondary_label} and the "
+                            f"unauthenticated probe (HTTP {status}); no function-level authorization is enforced."
+                        ),
+                        "poc_curl": build_curl_reproducer(method, url, headers=hdrs, body=body),
+                    })
+                else:
+                    conf = "confirmed" if unauth_accepts is False else "firm"
+                    tail = (
+                        " while the unauthenticated probe was rejected."
+                        if unauth_accepts is False else " (schema-synthesized benign body)."
+                    )
+                    findings.append({
+                        "name": f"Broken Function Level Authorization (BFLA - {method} {secondary_label})",
+                        "severity": "HIGH",
+                        "url": url,
+                        "confidence": conf,
+                        "evidence": (
+                            f"Write endpoint {method} {url} accepted the {secondary_label} write (HTTP {status}) "
+                            f"instead of rejecting with 401/403{tail}"
+                        ),
+                        "poc_curl": build_curl_reproducer(
+                            method, url, headers={**(secondary_session.default_headers or {}), **hdrs}, body=body
+                        ),
+                    })
+            else:
+                # 400/422: the request reached body validation PAST the authorization layer. A function-level
+                # authz check rejects with 401/403 regardless of body validity, so reaching validation = BFLA.
+                findings.append({
+                    "name": f"Broken Function Level Authorization (BFLA - {method} {secondary_label})",
+                    "severity": "MEDIUM",
+                    "url": url,
+                    "confidence": "likely",
+                    "evidence": (
+                        f"Write endpoint {method} {url} reached request validation (HTTP {status}) for the "
+                        f"{secondary_label} probe instead of rejecting with 401/403, indicating function-level "
+                        "authorization is not enforced."
+                    ),
+                    "poc_curl": build_curl_reproducer(
+                        method, url, headers={**(secondary_session.default_headers or {}), **hdrs}, body=body
+                    ),
+                })
 
     return findings, tested, auth_enforcing_urls
 
@@ -561,6 +935,8 @@ def run_auth_audit(
     resource_templates: list = None,
     write_operations: list = None,
     test_write_methods: bool = False,
+    graphql_endpoints: list = None,
+    csrf_active: bool = False,
     proxy: str = None,
     timeout: float = DEFAULT_TIMEOUT,
     cancel_event=None,
@@ -574,6 +950,8 @@ def run_auth_audit(
     jwt_active_tested = 0
     diff_tested = []
     bola_tested = []
+    gql_tested_count = 0
+    csrf_tested = []
     auth_enforcing_urls = []
 
     with managed_session(primary_session, timeout=timeout, proxy_url=proxy, cancel_event=cancel_event) as p_sess:
@@ -592,7 +970,7 @@ def run_auth_audit(
             findings.extend(audit_jwt_token(tok, source=src))
 
         has_primary_auth = bool(p_sess.default_headers or p_sess.get_cookies())
-        has_candidates = bool(candidate_urls or api_endpoints or write_operations or resource_templates)
+        has_candidates = bool(candidate_urls or api_endpoints or write_operations or resource_templates or graphql_endpoints)
 
         if (has_primary_auth or secondary_profile) and has_candidates:
             sec_label = "secondary-role" if secondary_profile else "unauthenticated"
@@ -620,6 +998,18 @@ def run_auth_audit(
                     )
                     findings.extend(diff_findings)
 
+                    if graphql_endpoints:
+                        gql_findings, gql_tested = audit_graphql_authz(
+                            p_sess,
+                            s_sess,
+                            graphql_endpoints,
+                            unauth_session=unauth_ctx,
+                            secondary_label=sec_label,
+                            cancel_event=cancel_event,
+                        )
+                        findings.extend(gql_findings)
+                        gql_tested_count = len(gql_tested)
+
                     if secondary_profile and has_primary_auth:
                         obj_urls = _harvest_object_urls(
                             p_sess,
@@ -638,6 +1028,16 @@ def run_auth_audit(
                         unauth_ctx.close()
         elif not has_primary_auth:
             print_info("No primary auth headers/profile active — skipping differential access-control replay.")
+
+        # CSRF hygiene (SameSite) + optional active anti-CSRF enforcement probe (v5.7.0)
+        csrf_findings, csrf_tested = audit_csrf(
+            p_sess,
+            target_url,
+            write_operations=write_operations,
+            test_active=csrf_active,
+            cancel_event=cancel_event,
+        )
+        findings.extend(csrf_findings)
 
         # Active JWT forgery proof against endpoints proven to enforce authentication
         if dedup_tokens and not auth_enforcing_urls and has_candidates and secondary_profile:
@@ -671,7 +1071,8 @@ def run_auth_audit(
     else:
         print_success(
             f"Auth audit complete ({jwt_checked} JWT checked, {jwt_active_tested} active JWT probes, "
-            f"{len(diff_tested)} endpoints replayed, {len(bola_tested)} BOLA probes): no issues flagged."
+            f"{len(diff_tested)} endpoints replayed, {len(bola_tested)} BOLA probes, "
+            f"{gql_tested_count} GraphQL AuthZ probes, {len(csrf_tested)} CSRF probes): no issues flagged."
         )
 
     return {
@@ -680,5 +1081,7 @@ def run_auth_audit(
         "differential_endpoints_tested": len(diff_tested),
         "differential_results": diff_tested,
         "bola_tested": len(bola_tested),
+        "graphql_authz_tested": gql_tested_count,
+        "csrf_tested": len(csrf_tested),
         "findings": findings,
     }

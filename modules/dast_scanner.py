@@ -12,6 +12,7 @@ import re
 import json
 import time
 import threading
+import uuid
 from concurrent.futures import as_completed
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, quote
 
@@ -188,6 +189,27 @@ def _detect_xss_context(body: str) -> str:
     return ""
 
 
+def _confirm_param_reflection(session: PersistentSession, vector: dict) -> tuple:
+    """Re-request the vector with a fresh random alnum marker to confirm the parameter CAUSALLY
+    reflects caller input (kills non-causal / cached / pre-existing-string false positives).
+
+    Returns (confirmed: bool, snippet: str).
+    """
+    marker = "wsr" + uuid.uuid4().hex[:12]
+    try:
+        resp, _desc = _send_vector(session, vector, marker)
+    except Exception:
+        return False, ""
+    body = resp.get("body", "") or ""
+    ctype = resp["headers_lower"].get("content-type", "text/html").lower()
+    is_html = "html" in ctype or not ctype
+    if is_html and marker in body:
+        idx = body.find(marker)
+        snippet = body[max(0, idx - 40):idx + len(marker) + 40]
+        return True, snippet.replace("\n", " ").strip()
+    return False, ""
+
+
 def test_vector_xss(session: PersistentSession, vector: dict):
     """Test a vector for unescaped HTML canary reflection or context-aware XSS breakout."""
     try:
@@ -197,14 +219,19 @@ def test_vector_xss(session: PersistentSession, vector: dict):
         content_type = resp["headers_lower"].get("content-type", "text/html").lower()
         is_html = "html" in content_type or not content_type
         if XSS_CANARY in resp["body"] and is_html:
+            confirmed, snippet = _confirm_param_reflection(session, vector)
+            if not confirmed:
+                return None  # non-causal / transient reflection — suppress false positive
             return {
                 "vulnerable": True,
                 "type": "Reflected Cross-Site Scripting (XSS)",
                 "severity": "HIGH",
                 "method": vector["method"],
                 "param": vector["param"],
-                "evidence": f"Raw canary '{XSS_CANARY}' reflected unescaped in HTML response",
+                "evidence": f"Raw canary '{XSS_CANARY}' reflected unescaped in HTML response (confirmed via random-marker re-request)",
+                "evidence_snippet": snippet,
                 "url": target_desc,
+                "confidence": "confirmed",
             }
 
         # Context-aware fallback when '<' was encoded or WAF stripped the primary canary
@@ -214,6 +241,9 @@ def test_vector_xss(session: PersistentSession, vector: dict):
             if "html" in c_ctype or not c_ctype:
                 ctx_reason = _detect_xss_context(c_resp.get("body", ""))
                 if ctx_reason:
+                    confirmed, snippet = _confirm_param_reflection(session, vector)
+                    if not confirmed:
+                        return None  # context breakout not causally confirmed — suppress false positive
                     return {
                         "vulnerable": True,
                         "type": "Reflected Cross-Site Scripting (XSS)",
@@ -221,6 +251,7 @@ def test_vector_xss(session: PersistentSession, vector: dict):
                         "method": vector["method"],
                         "param": vector["param"],
                         "evidence": ctx_reason,
+                        "evidence_snippet": snippet,
                         "url": c_desc,
                         "confidence": "confirmed",
                     }

@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-5.6.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.7.0-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -109,7 +109,7 @@ on Linux, macOS, Windows, and Termux (Android).
   profiles (`headers`, `basic`, `bearer`, `form_login`, `json_login`) with pre-login CSRF
   extraction & auto-`401` refresh, passive + **active JWT verification** (`alg:none`/tampered
   signature replay, `jwk`/`jku`/`x5u`), multi-context differential replay, **cross-account
-  BOLA/IDOR**, and optional **BFLA** write-method checks (`--authz-write-probes`).
+  BOLA/IDOR**, optional **BFLA** write-method checks (`--authz-write-probes`), **GraphQL access-control differential** (read-only query replay), and **active CSRF verification** (SameSite hygiene + opt-in `--csrf-verify`).
 
 ### Reporting, Persistence & Extensibility
 - Executive reports in **Markdown, JSON, HTML, SARIF 2.1.0, JUnit XML, and formula-safe CSV**
@@ -378,7 +378,8 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `--spa` | Enable headless Playwright SPA crawler (requires `web-sentinel[browser]`). |
 | `--auth-profile` | Primary auth profile JSON (`form_login`/`json_login`/`bearer`/`basic`, supports `pre_login_url` CSRF & `refresh_url`). |
 | `--auth-profile-secondary` | Secondary auth profile JSON for differential access-control & BOLA/IDOR checks (Module 12). |
-| `--authz-write-probes` | Enable non-destructive `{}` BFLA authorization probes on OpenAPI `POST`/`PUT`/`PATCH`/`DELETE` endpoints. |
+| `--authz-write-probes` | Enable BFLA authorization probes (schema-synthesized benign body + unauthenticated differential) on OpenAPI `POST`/`PUT`/`PATCH`/`DELETE` endpoints. |
+| `--csrf-verify` | Active CSRF token-enforcement probe: replay state-changing requests with a cross-site `Origin` and no anti-CSRF token (opt-in, cookie-auth only; Module 12). |
 | `--oast-url`, `--oast-poll-url` | External OAST callback server & optional polling URL for Blind SSRF/XXE/Template verification. |
 | `--oast-listen`, `--oast-public-url` | Start built-in pure-stdlib HTTP OAST listener (e.g. `127.0.0.1:8899`) and optional public URL override. |
 | `-p, --proxy` | Upstream HTTP proxy (Burp Suite / OWASP ZAP). |
@@ -457,7 +458,7 @@ web-sentinel/
 │   ├── dast_scanner.py       # Active DAST (context-aware XSS, SQLi, LFI, redirect bypass, SSTI, SSRF, XXE, cmdi)
 │   ├── tls_audit.py          # TLS/SSL cert & cipher audit
 │   ├── dns_audit.py          # DoH SPF/DMARC/CAA, dangling CNAMEs & verified subdomain takeover
-│   ├── auth_audit.py         # JWT hygiene, active alg:none proof, BOLA/IDOR & BFLA
+│   ├── auth_audit.py         # JWT hygiene, active alg:none proof, BOLA/IDOR, BFLA, GraphQL AuthZ & CSRF
 │   └── web_prober.py         # Live subdomain HTTP/HTTPS prober & bug bounty priority ranker
 ├── webui/
 │   ├── server.py             # Dashboard v3: HTTP API, JobManager, SSE live stream
