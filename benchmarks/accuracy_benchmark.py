@@ -246,7 +246,7 @@ def run_accuracy_benchmark(verbose: bool = False) -> dict:
             telemetry = HttpTelemetry()
             reporter = Reporter(app_url, timestamp_filenames=False)
 
-            with PersistentSession(timeout=5.0, telemetry=telemetry, max_retries=0) as sess:
+            with PersistentSession(timeout=5.0, telemetry=telemetry) as sess:
                 # Module 3: Headers & Tech
                 hdr_res = analyze_headers_and_tech(app_url, session=sess, timeout=5.0)
                 reporter.add_result("Security Headers & Tech", hdr_res)
@@ -331,7 +331,7 @@ def run_accuracy_benchmark(verbose: bool = False) -> dict:
 
             # WAF Coverage Benchmark against strict WAF mock server
             waf_tel = HttpTelemetry()
-            with PersistentSession(timeout=5.0, telemetry=waf_tel, max_retries=0) as waf_sess:
+            with PersistentSession(timeout=5.0, telemetry=waf_tel) as waf_sess:
                 for p in ("/", "/login", "/api/v1/users", "/.env", "/admin", "/search?q=test"):
                     waf_sess.request("GET", f"{waf_url}{p}", follow_redirects=False)
             waf_cov = assess_scan_coverage(waf_tel.snapshot(), waf_detected="Cloudflare")

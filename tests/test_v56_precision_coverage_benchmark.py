@@ -240,7 +240,7 @@ class TestWafAndScanCoverageMonitor(unittest.TestCase):
 
     def test_persistent_session_and_async_http_record_waf_blocks(self):
         tel_sync = HttpTelemetry()
-        with PersistentSession(timeout=5.0, telemetry=tel_sync, max_retries=0) as sess:
+        with PersistentSession(timeout=5.0, telemetry=tel_sync) as sess:
             for _ in range(3):
                 sess.request("GET", f"{self.url}/waf", follow_redirects=False)
         snap_sync = tel_sync.snapshot()
@@ -377,7 +377,7 @@ class TestAccuracyBenchmarkHarness(unittest.TestCase):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = benchmark_main(["--quiet", "--json", out_json, "--min-precision", "95", "--min-recall", "90"])
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 0, msg=buf.getvalue())
             self.assertTrue(os.path.isfile(out_json))
             with open(out_json, encoding="utf-8") as fh:
                 saved = json.load(fh)

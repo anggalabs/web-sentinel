@@ -11,7 +11,8 @@
 ## Completed in Last Session (`v5.7.0` — Scan-Result Quality Phase 2 Verification & Release)
 - Pulled `01d82de` (`v5.7.0` Phase 2: GraphQL AuthZ differential, active `--csrf-verify` + SameSite cookie hygiene, OpenAPI-synthesized BFLA write probes, DAST random-marker causal reflection verification, and Web UI malformed-YAML 500 fix).
 - Verified full regression suite on Termux Python 3.14 pure-stdlib (`yaml_lite` without PyYAML): `148/148 tests OK`, `63/63 templates valid`, `0 ResourceWarnings`, Python 3.8 AST check OK, and offline benchmark `100% Precision / 100% Recall / 100% Trap Suppression / WAF PASS`.
-- Synced release state in `AGENTS.md` + `HANDOFF.md`, created annotated tag `v5.7.0`, and pushed `master` + `v5.7.0` to trigger GitHub CI, PyPI (`web-sentinel==5.7.0`), and GHCR Docker (`ghcr.io/anggalabs/web-sentinel:5.7.0`).
+- Synced release state in `AGENTS.md` + `HANDOFF.md`, tagged `v5.7.0`, and published to GitHub + PyPI + GHCR Docker.
+- Hardened `benchmarks/accuracy_benchmark.py` and `tests/test_v56_precision_coverage_benchmark.py` to use default `PersistentSession` keep-alive retry (`max_retries=1` instead of `0`) to prevent transient `ConnectionResetError` CI flakes against HTTP/1.0 mock servers.
 
 ## Next Up (Start Here)
 1. On Laptop or another device: `git pull` and run `python scripts/verify.py`.
