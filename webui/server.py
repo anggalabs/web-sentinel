@@ -335,6 +335,7 @@ class ScanJob:
                 "spa": bool(self.options.get("spa")),
                 "authz_write_probes": bool(self.options.get("authz_write_probes")),
                 "csrf_verify": bool(self.options.get("csrf_verify")),
+                "session_replay": bool(self.options.get("session_replay")),
                 "oast_enabled": bool(self.options.get("oast_url") or self.options.get("oast_listen")),
                 "has_auth_profile": bool(self.options.get("auth_profile")),
                 "has_secondary_auth": bool(self.options.get("auth_profile_secondary")),
@@ -537,6 +538,7 @@ class JobManager:
                 secondary_auth_profile=dict(opts.get("auth_profile_secondary") or {}),
                 authz_write_probes=bool(opts.get("authz_write_probes")),
                 csrf_active_probes=bool(opts.get("csrf_verify")),
+                session_replay_probes=bool(opts.get("session_replay")),
                 oast_client=oast_client,
                 plugins_dir=self.plugins_dir,
                 cancel_event=job.cancel_event,
@@ -844,6 +846,8 @@ def parse_scan_request(payload: dict):
     auth_profile = _parse_auth_profile_field(payload.get("auth_profile"), "Auth profile utama")
     auth_profile_secondary = _parse_auth_profile_field(payload.get("auth_profile_secondary"), "Auth profile sekunder")
     authz_write_probes = bool(payload.get("authz_write_probes"))
+    csrf_verify = bool(payload.get("csrf_verify"))
+    session_replay = bool(payload.get("session_replay"))
 
     def _opt_url(key, label):
         val = str(payload.get(key) or "").strip() or None
@@ -906,6 +910,8 @@ def parse_scan_request(payload: dict):
         "auth_profile": auth_profile,
         "auth_profile_secondary": auth_profile_secondary,
         "authz_write_probes": authz_write_probes,
+        "csrf_verify": csrf_verify,
+        "session_replay": session_replay,
         "oast_url": oast_url,
         "oast_poll_url": oast_poll_url,
         "oast_listen": oast_listen,

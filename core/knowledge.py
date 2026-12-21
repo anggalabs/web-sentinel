@@ -180,6 +180,34 @@ KB = {
             "https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html",
         ],
     },
+    "session fixation": {
+        "cwe": "CWE-384",
+        "owasp": "A07:2021 Identification and Authentication Failures",
+        "owasp_api": "API2:2023 Broken Authentication",
+        "asvs": "V3.2.1",
+        "cvss_score": 7.5,
+        "remediation": (
+            "Regenerasi session identifier secara kriptografis setiap kali autentikasi berhasil "
+            "atau terjadi perubahan level hak akses, dan invalidasi session ID pra-login."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html",
+        ],
+    },
+    "session replay": {
+        "cwe": "CWE-613",
+        "owasp": "A07:2021 Identification and Authentication Failures",
+        "owasp_api": "API2:2023 Broken Authentication",
+        "asvs": "V3.3.1",
+        "cvss_score": 7.1,
+        "remediation": (
+            "Hancurkan state sesi di server saat logout dan terapkan token revocation / denylist "
+            "(atau short-lived access token + refresh rotation) agar sesi/token lama tidak dapat di-replay."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html",
+        ],
+    },
     "open redirect": {
         "cwe": "CWE-601",
         "owasp": "A01:2021 Broken Access Control",
@@ -375,6 +403,20 @@ KB = {
         "remediation": "Jangan deploy file .js.map ke produksi; ia membocorkan struktur & kode sumber asli.",
         "references": [],
     },
+    "directory listing": {
+        "cwe": "CWE-548",
+        "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V14.3.2",
+        "cvss_score": 5.3,
+        "remediation": (
+            "Nonaktifkan autoindex / directory listing di web server atau middleware static file "
+            "(mis. 'autoindex off' di Nginx atau 'Options -Indexes' di Apache)."
+        ),
+        "references": [
+            "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/02-Configuration_and_Deployment_Management_Testing/04-Review_Old_Backup_and_Unreferenced_Files_for_Sensitive_Information",
+        ],
+    },
     "exposure": {
         "cwe": "CWE-200",
         "owasp": "A05:2021 Security Misconfiguration",
@@ -425,8 +467,10 @@ _MATCH_ORDER = [
     ("xxe", ("xxe", "xml external entity")),
     ("bola", ("bola", "idor", "object level authorization")),
     ("bfla", ("bfla", "function level authorization", "write method without authorization")),
-    ("broken access control", ("broken access control", "access control")),
     ("jwt hygiene", ("jwt", "json web token")),
+    ("session fixation", ("session fixation", "session id not rotated")),
+    ("session replay", ("session expiration", "session replay", "token replay", "post-logout")),
+    ("broken access control", ("broken access control", "access control")),
     ("open redirect", ("open redirect",)),
     ("csrf", ("csrf", "anti-csrf", "cross-site request forgery")),
     ("cors", ("cors",)),
@@ -441,6 +485,7 @@ _MATCH_ORDER = [
     ("sourcemap", ("sourcemap", "source map")),
     ("graphql", ("graphql", "graphiql")),
     ("api schema", ("openapi", "swagger", "api schema")),
+    ("directory listing", ("directory listing", "directory index")),
     ("security headers", ("security header", "recommended security headers")),
     ("cookie", ("cookie",)),
     ("cve", ("cve", "advisory", "known vuln")),

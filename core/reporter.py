@@ -510,12 +510,31 @@ class Reporter:
                     "cwe": "CWE-319",
                     "confidence": "confirmed",
                 })
+            for dl in crawl.get("directory_listings", []):
+                dl_url = dl.get("url", "-") if isinstance(dl, dict) else str(dl)
+                dl_title = dl.get("title", "Directory listing") if isinstance(dl, dict) else "Directory listing"
+                findings.append({
+                    "severity": "MEDIUM",
+                    "module": "Web Crawler",
+                    "title": "Open Directory Listing Enabled",
+                    "location": dl_url,
+                    "detail": f"Web server returned browsable directory index ('{dl_title}').",
+                    "cwe": "CWE-548",
+                    "confidence": "confirmed",
+                })
 
+        _public_metadata_paths = {
+            "/robots.txt", "/sitemap.xml", "/.well-known/security.txt",
+            "/security.txt", "/favicon.ico", "/humans.txt", "/ads.txt",
+        }
         fuzz = modules.get("Directory Fuzzer", {})
         if isinstance(fuzz, dict):
             for entry in fuzz.get("entries", []):
                 status = entry.get("status")
                 path = entry.get("path", "-")
+                norm_p = str(path or "").split("?", 1)[0].lower()
+                if norm_p in _public_metadata_paths:
+                    continue
                 if status in (401, 403):
                     sev = "INFO"
                     detail = f"Restricted (HTTP {status}) — path exists but requires auth."

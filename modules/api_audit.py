@@ -36,6 +36,9 @@ COMMON_SPEC_PATHS = [
     "/api/swagger.json",
     "/docs/openapi.json",
     "/docs/openapi.yaml",
+    "/api-docs/swagger-ui-init.js",
+    "/swagger/swagger-ui-init.js",
+    "/docs/swagger-ui-init.js",
 ]
 
 _PATH_PARAM_RE = re.compile(r"\{([^}/]+)\}")
@@ -183,7 +186,7 @@ def _extract_schema_properties(doc: dict, schema: dict, depth: int = 0, seen: se
 
 
 def _parse_spec_document(body: str):
-    """Parse an OpenAPI/Swagger spec from JSON or YAML text safely."""
+    """Parse an OpenAPI/Swagger spec from JSON, YAML, or swagger-ui-init.js safely."""
     text = (body or "").strip()
     if not text:
         return None
@@ -193,6 +196,16 @@ def _parse_spec_document(body: str):
             return doc if isinstance(doc, dict) else None
         except Exception:
             return None
+    # swagger-ui-express embeds the OpenAPI spec as `"swaggerDoc": { ... }` inside swagger-ui-init.js
+    m_sw = re.search(r'"swaggerDoc"\s*:\s*\{', text)
+    if m_sw:
+        try:
+            decoder = json.JSONDecoder()
+            doc, _ = decoder.raw_decode(text, m_sw.end() - 1)
+            if isinstance(doc, dict) and (doc.get("openapi") or doc.get("swagger")):
+                return doc
+        except Exception:
+            pass
     low = text[:1024].lower()
     if ("openapi:" in low or "swagger:" in low) and ("paths:" in text.lower() or "webhooks:" in text.lower()):
         try:
@@ -362,6 +375,148 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
     }
 
 
+_GQL_PREFERRED_SCALARS = (
+    "id", "uuid", "email", "username", "login", "name", "role", "status",
+    "title", "owner", "userid", "accountid", "orderid", "total", "amount",
+)
+
+_GQL_INTROSPECTION_RICH = (
+    "{__schema{"
+    "queryType{name fields{name "
+    "args{name defaultValue type{kind name ofType{kind name ofType{kind name ofType{kind name}}}}} "
+    "type{kind name ofType{kind name ofType{kind name ofType{kind name}}}}}} "
+    "mutationType{name fields{name}} "
+    "types{name kind enumValues{name} "
+    "inputFields{name defaultValue type{kind name ofType{kind name ofType{kind name}}}} "
+    "fields{name args{name type{kind}} type{kind name ofType{kind name ofType{kind name}}}}}}}"
+)
+
+_GQL_INTROSPECTION_COMPACT = (
+    "{__schema{queryType{name fields{name}} mutationType{name fields{name}} types{name fields{name}}}}"
+)
+
+
+def _unwrap_gql_type(type_obj) -> dict:
+    """Unwrap GraphQL NON_NULL / LIST type wrappers into {name, kind, required, is_list}."""
+    cur = type_obj if isinstance(type_obj, dict) else {}
+    required = str(cur.get("kind") or "").upper() == "NON_NULL"
+    is_list = False
+    depth = 0
+    while isinstance(cur, dict) and depth < 8:
+        kind = str(cur.get("kind") or "").upper()
+        if kind == "LIST":
+            is_list = True
+        if kind in ("NON_NULL", "LIST") and isinstance(cur.get("ofType"), dict):
+            cur = cur["ofType"]
+            depth += 1
+            continue
+        return {
+            "name": str(cur.get("name") or ""),
+            "kind": kind or "SCALAR",
+            "required": required,
+            "is_list": is_list,
+        }
+    return {"name": "", "kind": "SCALAR", "required": required, "is_list": is_list}
+
+
+def _extract_gql_query_details(schema: dict) -> list:
+    """Build structured root-query field metadata (arguments + safe scalar subfields) from __schema."""
+    types = [t for t in (schema.get("types") or []) if isinstance(t, dict) and t.get("name")]
+    types_by_name = {t["name"]: t for t in types}
+    q_type = schema.get("queryType") or {}
+    raw_fields = q_type.get("fields") or []
+    if not raw_fields and q_type.get("name") in types_by_name:
+        raw_fields = types_by_name[q_type["name"]].get("fields") or []
+
+    details = []
+    for fld in raw_fields:
+        if not isinstance(fld, dict):
+            continue
+        fname = str(fld.get("name") or "").strip()
+        if not fname or fname.startswith("__"):
+            continue
+        parsed_args = []
+        for arg in (fld.get("args") or [])[:12]:
+            if not isinstance(arg, dict) or not arg.get("name"):
+                continue
+            tinfo = _unwrap_gql_type(arg.get("type"))
+            tdef = types_by_name.get(tinfo["name"]) or {}
+            enum_vals = [
+                str(ev.get("name"))
+                for ev in (tdef.get("enumValues") or [])[:6]
+                if isinstance(ev, dict) and ev.get("name")
+            ]
+            input_fields = []
+            if tinfo["kind"] == "INPUT_OBJECT":
+                for inf in (tdef.get("inputFields") or [])[:8]:
+                    if not isinstance(inf, dict) or not inf.get("name"):
+                        continue
+                    itinfo = _unwrap_gql_type(inf.get("type"))
+                    itdef = types_by_name.get(itinfo["name"]) or {}
+                    ienums = [
+                        str(ev.get("name"))
+                        for ev in (itdef.get("enumValues") or [])[:4]
+                        if isinstance(ev, dict) and ev.get("name")
+                    ]
+                    input_fields.append({
+                        "name": str(inf["name"]),
+                        "type": itinfo["name"],
+                        "kind": itinfo["kind"],
+                        "required": itinfo["required"],
+                        "is_list": itinfo["is_list"],
+                        "default": inf.get("defaultValue"),
+                        "enum_values": ienums,
+                    })
+            parsed_args.append({
+                "name": str(arg["name"]),
+                "type": tinfo["name"],
+                "kind": tinfo["kind"],
+                "required": tinfo["required"],
+                "is_list": tinfo["is_list"],
+                "default": arg.get("defaultValue"),
+                "enum_values": enum_vals,
+                "input_fields": input_fields,
+            })
+
+        rtinfo = _unwrap_gql_type(fld.get("type")) if fld.get("type") else {"name": "", "kind": "", "required": False, "is_list": False}
+        scalar_fields = []
+        if rtinfo["kind"] in ("OBJECT", "INTERFACE") and rtinfo["name"] in types_by_name:
+            obj_fields = types_by_name[rtinfo["name"]].get("fields") or []
+            preferred = []
+            other = []
+            for sf in obj_fields:
+                if not isinstance(sf, dict) or not sf.get("name"):
+                    continue
+                sf_name = str(sf["name"])
+                if sf_name.startswith("__"):
+                    continue
+                # Skip subfields that themselves require arguments
+                sf_args = sf.get("args") or []
+                if any(
+                    isinstance(a, dict) and str((a.get("type") or {}).get("kind") or "").upper() == "NON_NULL"
+                    for a in sf_args
+                ):
+                    continue
+                sf_type = _unwrap_gql_type(sf.get("type")) if sf.get("type") else {"kind": "SCALAR"}
+                if sf_type["kind"] in ("SCALAR", "ENUM"):
+                    if sf_name.lower() in _GQL_PREFERRED_SCALARS:
+                        preferred.append(sf_name)
+                    else:
+                        other.append(sf_name)
+            scalar_fields = (preferred + other)[:6]
+
+        details.append({
+            "name": fname,
+            "args": parsed_args,
+            "return_type": rtinfo["name"],
+            "return_kind": rtinfo["kind"],
+            "scalar_fields": scalar_fields,
+        })
+        if len(details) >= 40:
+            break
+    return details
+
+
 def audit_graphql_endpoint(session: PersistentSession, gql_url: str) -> dict:
     """Deep-audit a GraphQL endpoint for introspection, field suggestions, and batching."""
     findings = []
@@ -372,16 +527,21 @@ def audit_graphql_endpoint(session: PersistentSession, gql_url: str) -> dict:
         "batching": False,
         "types_count": 0,
         "queries": [],
+        "query_details": [],
         "mutations": [],
     }
     hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
 
-    # 1. Introspection check (including Query/Mutation root fields when available)
-    intro_body = json.dumps({
-        "query": "{__schema{queryType{name fields{name}} mutationType{name fields{name}} types{name fields{name}}}}"
-    })
+    # 1. Introspection check (rich argument/subfield query with compact fallback)
+    intro_body = json.dumps({"query": _GQL_INTROSPECTION_RICH})
     try:
         resp = session.request("POST", gql_url, headers=hdrs, body=intro_body, follow_redirects=False)
+        if not (resp["status"] == 200 and '"__schema"' in resp.get("body", "")):
+            compact_body = json.dumps({"query": _GQL_INTROSPECTION_COMPACT})
+            fallback_resp = session.request("POST", gql_url, headers=hdrs, body=compact_body, follow_redirects=False)
+            if fallback_resp["status"] == 200 and '"__schema"' in fallback_resp.get("body", ""):
+                resp = fallback_resp
+                intro_body = compact_body
         if resp["status"] == 200 and '"__schema"' in resp.get("body", ""):
             data = json.loads(resp["body"])
             schema = ((data.get("data") or {}).get("__schema")) or {}
@@ -402,6 +562,7 @@ def audit_graphql_endpoint(session: PersistentSession, gql_url: str) -> dict:
                 info["introspection"] = True
                 info["types_count"] = len(types)
                 info["queries"] = q_fields[:40]
+                info["query_details"] = _extract_gql_query_details(schema)
                 info["mutations"] = m_fields[:40]
                 mut_note = f", {len(m_fields)} mutation(s)" if m_fields else ""
                 findings.append({

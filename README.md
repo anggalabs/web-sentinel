@@ -106,10 +106,13 @@ on Linux, macOS, Windows, and Termux (Android).
   - **SSRF (Cloud IMDSv1 + OAST Blind SSRF)** & **OAST Blind XXE** (`--oast-listen` / `--oast-url`)
   - Fast checks run concurrently; blind/time-based tests remain sequential and re-confirmed.
 - **Authentication, JWT & Access Control** (Module 12 + `core/auth.py`): declarative auth
-  profiles (`headers`, `basic`, `bearer`, `form_login`, `json_login`) with pre-login CSRF
+  profiles (`headers`, `basic`, `bearer`, `form_login`, `json_login`, `multi_step`) with pre-login CSRF
   extraction & auto-`401` refresh, passive + **active JWT verification** (`alg:none`/tampered
   signature replay, `jwk`/`jku`/`x5u`), multi-context differential replay, **cross-account
-  BOLA/IDOR**, optional **BFLA** write-method checks (`--authz-write-probes`), **GraphQL access-control differential** (read-only query replay), and **active CSRF verification** (SameSite hygiene + opt-in `--csrf-verify`).
+  BOLA/IDOR**, optional **BFLA** write-method checks (`--authz-write-probes`), **GraphQL argument-aware
+  access-control differential** (read-only query replay with primary ID harvesting), **active CSRF
+  verification** (SameSite hygiene + opt-in `--csrf-verify`), and isolated **Session Fixation &
+  Post-Logout Replay** checks (`--session-replay`).
 
 ### Reporting, Persistence & Extensibility
 - Executive reports in **Markdown, JSON, HTML, SARIF 2.1.0, JUnit XML, and formula-safe CSV**
@@ -376,10 +379,11 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `--async-http` | Enable pure-stdlib `asyncio` concurrent HTTP batch worker across Live Prober, Crawler, Directory Fuzzer & Template Scanner. |
 | `--profile-scan` | Print per-module wall/CPU timing, HTTP throughput & bottleneck hints after the scan. |
 | `--spa` | Enable headless Playwright SPA crawler (requires `web-sentinel[browser]`). |
-| `--auth-profile` | Primary auth profile JSON (`form_login`/`json_login`/`bearer`/`basic`, supports `pre_login_url` CSRF & `refresh_url`). |
+| `--auth-profile` | Primary auth profile JSON (`multi_step`/`form_login`/`json_login`/`bearer`/`basic`, supports `steps[]`, `pre_login_url` CSRF, `refresh_url` & `logout_url`). |
 | `--auth-profile-secondary` | Secondary auth profile JSON for differential access-control & BOLA/IDOR checks (Module 12). |
 | `--authz-write-probes` | Enable BFLA authorization probes (schema-synthesized benign body + unauthenticated differential) on OpenAPI `POST`/`PUT`/`PATCH`/`DELETE` endpoints. |
 | `--csrf-verify` | Active CSRF token-enforcement probe: replay state-changing requests with a cross-site `Origin` and no anti-CSRF token (opt-in, cookie-auth only; Module 12). |
+| `--session-replay` | Verify Session Fixation (`CWE-384`) & Post-Logout Session/Token Replay (`CWE-613`) using isolated clone sessions (opt-in; Module 12). |
 | `--oast-url`, `--oast-poll-url` | External OAST callback server & optional polling URL for Blind SSRF/XXE/Template verification. |
 | `--oast-listen`, `--oast-public-url` | Start built-in pure-stdlib HTTP OAST listener (e.g. `127.0.0.1:8899`) and optional public URL override. |
 | `-p, --proxy` | Upstream HTTP proxy (Burp Suite / OWASP ZAP). |
@@ -478,8 +482,11 @@ The full unit suite and offline Precision/Recall accuracy benchmark run locally 
 
 ```bash
 python scripts/verify.py
-# Scientific Precision / Recall / False-Positive Trap Suppression scorecard:
+# Scientific Precision / Recall / False-Positive Trap Suppression scorecards:
 python benchmarks/accuracy_benchmark.py --min-precision 95 --min-recall 90
+python benchmarks/realworld_benchmark.py --suite all --min-precision 95 --min-recall 95
+# Live external target mode (e.g. Docker OWASP Juice Shop / crAPI / DVWA):
+# python benchmarks/realworld_benchmark.py --suite juiceshop --url http://127.0.0.1:3000
 # or run unit tests directly:
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```

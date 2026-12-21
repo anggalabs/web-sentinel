@@ -73,6 +73,14 @@ def _common_prefix(a: str, b: str) -> str:
     i = 0
     while i < limit and a[i] == b[i]:
         i += 1
+    # If the two lines diverged inside an alphanumeric token (e.g. "xxx..." vs "xxxxxx..." or "12ms" vs "19ms"),
+    # backtrack to the token boundary so the learned prefix doesn't over-fit on the varying token itself.
+    if i > 0 and ((i < len(a) and a[i].isalnum()) or (i < len(b) and b[i].isalnum())):
+        j = i
+        while j > 0 and a[j - 1].isalnum():
+            j -= 1
+        if j >= 8:
+            i = j
     return a[:i]
 
 

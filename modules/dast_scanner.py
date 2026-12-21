@@ -153,7 +153,7 @@ def _send_vector(session: PersistentSession, vector: dict, payload: str, follow_
 
 def test_vector_sqli(session: PersistentSession, vector: dict):
     """Test a vector for database/ORM/NoSQL syntax error anomalies across quote variants."""
-    for probe in ("'", '"', "')"):
+    for probe in ("'", '"', "')", "'))"):
         try:
             resp, target_desc = _send_vector(session, vector, probe)
             if resp.get("status") in (403, 406):

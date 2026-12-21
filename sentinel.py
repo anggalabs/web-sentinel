@@ -165,6 +165,7 @@ class ScanContext:
     secondary_auth_profile: dict = field(default_factory=dict)
     authz_write_probes: bool = False
     csrf_active_probes: bool = False
+    session_replay_probes: bool = False
     oast_client: object = None
     plugins_dir: str = None
     enabled_plugins: list = field(default_factory=list)
@@ -568,6 +569,7 @@ def build_context(
         secondary_auth_profile=sec_prof,
         authz_write_probes=bool(getattr(args, "authz_write_probes", False)),
         csrf_active_probes=bool(getattr(args, "csrf_verify", False)),
+        session_replay_probes=bool(getattr(args, "session_replay", False)),
         oast_client=oast_client,
         plugins_dir=getattr(args, "plugins_dir", None),
         enabled_plugins=_split_csv(getattr(args, "plugin", None)),
@@ -840,6 +842,7 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
             res = run_auth_audit(
                 ctx.url,
                 primary_session=sess,
+                primary_profile=ctx.auth_profile or None,
                 secondary_profile=ctx.secondary_auth_profile or None,
                 candidate_urls=candidates,
                 observed_tokens=ctx.discovered_tokens,
@@ -849,6 +852,7 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
                 test_write_methods=ctx.authz_write_probes,
                 graphql_endpoints=ctx.graphql_endpoints,
                 csrf_active=ctx.csrf_active_probes,
+                session_replay=ctx.session_replay_probes,
                 proxy=ctx.proxy,
                 timeout=ctx.timeout,
                 cancel_event=ctx.cancel_event,
@@ -1008,7 +1012,7 @@ def _apply_config_profile(args):
     for key, default_val in defaults.items():
         if key in profile and getattr(args, key, default_val) == default_val:
             setattr(args, key, profile[key])
-    for flag in ("all", "no_blind", "http2", "async_http", "profile_scan", "spa", "bounty", "authz_write_probes", "csrf_verify", "fail_on_new", "github_summary", "issues_dry_run", "quiet", "no_color"):
+    for flag in ("all", "no_blind", "http2", "async_http", "profile_scan", "spa", "bounty", "authz_write_probes", "csrf_verify", "session_replay", "fail_on_new", "github_summary", "issues_dry_run", "quiet", "no_color"):
         if profile.get(flag) and not getattr(args, flag, False):
             setattr(args, flag, True)
     if profile.get("headers"):
@@ -1465,10 +1469,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_tpl.add_argument("--new-plugin", metavar="ID", help="Scaffold a runnable AuditPlugin (.py) starter file and exit")
 
     g_auth = parser.add_argument_group("Authentication & OAST")
-    g_auth.add_argument("--auth-profile", metavar="FILE", help="Primary JSON auth profile (form/json_login, bearer, basic)")
+    g_auth.add_argument("--auth-profile", metavar="FILE", help="Primary JSON auth profile (multi_step, form/json_login, bearer, basic)")
     g_auth.add_argument("--auth-profile-secondary", metavar="FILE", help="Secondary JSON auth profile for BOLA/IDOR diff (Module 12)")
     g_auth.add_argument("--authz-write-probes", action="store_true", help="Probe OpenAPI write endpoints (POST/PUT/PATCH/DELETE) in Module 12")
     g_auth.add_argument("--csrf-verify", action="store_true", help="Active CSRF token-enforcement probe on state-changing endpoints (Module 12, opt-in)")
+    g_auth.add_argument("--session-replay", action="store_true", help="Verify session fixation & post-logout token replay via isolated sessions (Module 12, opt-in)")
     g_auth.add_argument("-H", "--header", action="append", default=[], metavar="HDR", help="Custom HTTP header (repeatable)")
     g_auth.add_argument("--cookie", metavar="STR", help="Session cookie string for authenticated scans")
     g_auth.add_argument("--oast-url", metavar="URL", help="External OAST callback URL for Blind SSRF/XXE/Templates")

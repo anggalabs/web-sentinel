@@ -26,6 +26,10 @@ from modules.param_miner import mine_parameters
 JS_ENDPOINT_REGEX = re.compile(
     r"""(?i)["']((?:/api/|/v[0-9]+/|/graphql|/rest/|/auth/|/[a-zA-Z0-9_\-\.]+\.(?:json|php|action|do|jsp|asp|aspx))[a-zA-Z0-9_\-\./\?&=]*)["']"""
 )
+JS_TEMPLATE_ROUTE_REGEX = re.compile(
+    r"""`[^`\n]{0,80}\$\{[^}\n]{1,64}\}((?:/api/|/rest/|/v[0-9]+/|/graphql|/auth/)[a-zA-Z0-9_\-\./\?&=${}%]+)`""",
+    re.I,
+)
 JS_ROUTE_LITERAL_REGEX = re.compile(
     r"""(["'`])(/(?:[a-zA-Z0-9_\-]+(?:/[a-zA-Z0-9_\-${}.?=&#%]+){0,6}))\1"""
 )
@@ -36,6 +40,7 @@ GRPC_METHOD_REGEX = re.compile(r"""["'`](/[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+\.[A-Z
 GRPC_HINT_REGEX = re.compile(r"""application/grpc-web|grpc-web-text|GrpcWebClientBase""", re.I)
 NEXT_DATA_REGEX = re.compile(r"""<script[^>]+id=["']__NEXT_DATA__["'][^>]*>(.*?)</script>""", re.I | re.S)
 TEMPLATE_VAR_REGEX = re.compile(r"\$\{[^}]+\}")
+_DIR_LISTING_RE = re.compile(r"<title>\s*((?:Index of /|listing directory /|Directory listing for /)[^<]{0,120})\s*</title>", re.I)
 _MIME_PREFIXES = ("/json", "/xml", "/html", "/plain", "/javascript", "/octet-stream", "/x-www-form-urlencoded", "/pdf")
 STATIC_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".mp4", ".webp", ".map", ".js")
 CSRF_FIELD_HINTS = ("csrf", "xsrf", "_token", "authenticity_token", "__requestverificationtoken", "nonce", "antiforgery")
@@ -194,6 +199,9 @@ def extract_js_routes(text: str, base_url: str, target_domain: str) -> tuple:
             seen_ep.add(full)
             endpoints.append(full)
 
+    for tm in JS_TEMPLATE_ROUTE_REGEX.findall(text):
+        _add_ep(tm)
+
     for jm in JS_ENDPOINT_REGEX.findall(text):
         _add_ep(jm)
 
@@ -214,6 +222,14 @@ def extract_js_routes(text: str, base_url: str, target_domain: str) -> tuple:
                     seen_ep.add(full_u)
                     endpoints.append(full_u)
 
+    def _route_priority(u: str) -> tuple:
+        p = urlparse(u)
+        low_path = (p.path or "").lower()
+        is_api = any(tok in low_path for tok in ("/api/", "/rest/", "/graphql", "/v1/", "/v2/", "/v3/", "/auth/"))
+        has_q = bool(p.query)
+        return (0 if (is_api and has_q) else 1 if has_q else 2 if is_api else 3, u)
+
+    endpoints.sort(key=_route_priority)
     return endpoints[:120], hosts
 
 
@@ -381,6 +397,8 @@ def _inspect_external_scripts(
     discovered_hosts: set = None,
     discovered_websockets: set = None,
     discovered_grpc: set = None,
+    discovered_params: set = None,
+    parameterized_endpoints: set = None,
     max_scripts: int = 40,
     threads: int = 8,
     cancel_event=None,
@@ -400,6 +418,11 @@ def _inspect_external_scripts(
             return
         for ep in res["endpoints"]:
             discovered_endpoints.add(ep)
+            if urlparse(ep).query:
+                if parameterized_endpoints is not None:
+                    parameterized_endpoints.add(ep)
+                if discovered_params is not None:
+                    _extract_query_params(ep, discovered_params)
         if discovered_hosts is not None:
             for h in res.get("hosts", []):
                 discovered_hosts.add(h)
@@ -530,6 +553,8 @@ def run_web_crawler(
     discovered_grpc = set()
     exposed_secrets = []
     seen_secret_keys = set()
+    directory_listings = []
+    seen_dir_listings = set()
     detected_packages = {}
     robots_seeds = []
 
@@ -569,6 +594,15 @@ def run_web_crawler(
 
             body = resp["body"]
             with lock:
+                dl_m = _DIR_LISTING_RE.search(body[:4096])
+                if dl_m:
+                    norm_dl = final_url.rstrip("/") or final_url
+                    if norm_dl not in seen_dir_listings:
+                        seen_dir_listings.add(norm_dl)
+                        title_txt = dl_m.group(1).strip()
+                        directory_listings.append({"url": final_url, "title": title_txt})
+                        print_warning(f"Open directory listing detected: '{title_txt}' @ {final_url}")
+
                 for sec in scan_secrets(body, source=final_url):
                     key = (sec["type"], sec["evidence"])
                     if key not in seen_secret_keys:
@@ -731,6 +765,8 @@ def run_web_crawler(
             discovered_hosts=discovered_hosts,
             discovered_websockets=discovered_websockets,
             discovered_grpc=discovered_grpc,
+            discovered_params=discovered_params,
+            parameterized_endpoints=parameterized_endpoints,
             max_scripts=max_scripts,
             threads=threads,
             cancel_event=cancel_event,
@@ -811,5 +847,6 @@ def run_web_crawler(
         "detected_packages": detected_packages,
         "exposed_sourcemaps": exposed_sourcemaps,
         "exposed_secrets": exposed_secrets,
+        "directory_listings": directory_listings,
         "mined_parameters": mined_discovered,
     }

@@ -201,11 +201,53 @@ def _calibrate_soft404(session: PersistentSession, base_url: str) -> str:
     return ""
 
 
-def _responses_match_protected(p_body: str, s_body: str) -> tuple:
+_IDENTITY_JSON_KEYS = {
+    "id", "uuid", "uid", "user_id", "userid", "account_id", "accountid",
+    "email", "username", "user", "login", "owner", "sub", "subject",
+    "name", "customer_id", "tenant_id",
+}
+
+
+def _collect_identity_map(obj, prefix: str = "", depth: int = 0) -> dict:
+    """Collect identity-bearing scalar fields from a JSON dict (up to depth 2)."""
+    out = {}
+    if depth > 2 or not isinstance(obj, dict):
+        return out
+    for k, v in obj.items():
+        kl = str(k).lower()
+        path = f"{prefix}.{kl}" if prefix else kl
+        if kl in _IDENTITY_JSON_KEYS and isinstance(v, (str, int, float)) and str(v).strip():
+            out[path] = str(v).strip()
+        elif isinstance(v, dict):
+            out.update(_collect_identity_map(v, prefix=path, depth=depth + 1))
+    return out
+
+
+def _json_identities_conflict(p_obj, s_obj) -> bool:
+    """Return True if two JSON objects carry distinct user/object identity values (isolated per-user data)."""
+    if not isinstance(p_obj, dict) or not isinstance(s_obj, dict):
+        return False
+    p_ids = _collect_identity_map(p_obj)
+    s_ids = _collect_identity_map(s_obj)
+    for k, pv in p_ids.items():
+        if k in s_ids and s_ids[k] != pv:
+            return True
+    return False
+
+
+def _responses_match_protected(p_body: str, s_body: str, check_identity: bool = False) -> tuple:
     """Return (is_match, similarity) comparing primary vs secondary responses."""
     p_is_json, p_keys, p_snip = _body_signature(p_body)
     s_is_json, s_keys, s_snip = _body_signature(s_body)
     similarity = SequenceMatcher(None, p_snip, s_snip).ratio() if (p_snip and s_snip) else 0.0
+    if check_identity and p_is_json and s_is_json:
+        try:
+            p_obj = json.loads((p_body or "").strip())
+            s_obj = json.loads((s_body or "").strip())
+            if _json_identities_conflict(p_obj, s_obj):
+                return False, similarity
+        except Exception:
+            pass
     same_json_schema = p_is_json and s_is_json and bool(p_keys) and p_keys == s_keys
     return (similarity >= 0.88 or (same_json_schema and similarity >= 0.65)), similarity
 
@@ -468,6 +510,18 @@ def _benign_json_body(sample_body) -> str:
 # GraphQL Access-Control Differential (read-only queries ONLY; mutations are never executed)
 # =====================================================================================
 
+_GQL_ID_ARG_HINTS = ("id", "uid", "uuid", "code", "slug", "key", "number", "num", "email", "username")
+_GQL_ERR_ARG_RE = re.compile(
+    r'argument\s+["\']([A-Za-z_][A-Za-z0-9_]*)["\'](?:\s+of\s+type\s+["\']([A-Za-z0-9_\[\]!]+)["\'])?',
+    re.I,
+)
+_GQL_ENUM_SAFE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_GQL_SEED_QUERY_HINTS = (
+    "me", "viewer", "currentuser", "myprofile", "myaccount", "myorders",
+    "profile", "account", "accounts", "users", "orders", "invoices", "vehicles",
+)
+
+
 def _gql_execute(session: PersistentSession, url: str, query: str) -> tuple:
     """Execute a single read-only GraphQL query; return (status, text, data_obj, errors)."""
     hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -496,10 +550,175 @@ def _gql_auth_rejected(status: int, text: str, errors) -> bool:
     return False
 
 
-def _gql_probe_field(session: PersistentSession, url: str, field: str) -> dict:
-    """Probe one root QUERY field read-only. Returns {accessible, snippet, auth_rejected, needs_args}."""
-    out = {"accessible": False, "snippet": "", "auth_rejected": False, "needs_args": False}
-    for query in ("{ %s }" % field, "{ %s { __typename } }" % field):
+def _is_typename_only_value(val) -> bool:
+    """Return True if GraphQL field data only carries __typename (insufficient to prove cross-account BOLA)."""
+    if isinstance(val, dict):
+        return bool(val) and set(val.keys()) <= {"__typename"}
+    if isinstance(val, list) and val:
+        return all(isinstance(item, dict) and set(item.keys()) <= {"__typename"} for item in val)
+    return False
+
+
+def _gql_is_id_arg(name: str) -> bool:
+    low = str(name or "").lower()
+    return low == "id" or low.endswith("id") or low.endswith("_id") or any(h == low for h in _GQL_ID_ARG_HINTS)
+
+
+def _gql_pick_seed_value(arg_name: str, gql_type: str, seed_ids: list):
+    """Pick a primary-owned concrete ID compatible with the GraphQL argument type."""
+    if not seed_ids:
+        return None
+    t_low = str(gql_type or "").lower()
+    if t_low == "int":
+        for sid in seed_ids:
+            if str(sid).isdigit():
+                return int(str(sid))
+        return None
+    if "email" in str(arg_name or "").lower():
+        for sid in seed_ids:
+            if "@" in str(sid):
+                return str(sid)
+    for sid in seed_ids:
+        s = str(sid).strip()
+        if s:
+            return s
+    return None
+
+
+def _gql_format_arg_literal(arg: dict, seed_ids: list = None, depth: int = 0):
+    """Synthesize a benign read-only GraphQL literal string for a query argument."""
+    if not isinstance(arg, dict) or depth > 1:
+        return None
+    name = str(arg.get("name") or "")
+    tname = str(arg.get("type") or "String")
+    kind = str(arg.get("kind") or "SCALAR").upper()
+    is_list = bool(arg.get("is_list"))
+    t_low = tname.lower()
+
+    if kind == "INPUT_OBJECT":
+        in_fields = arg.get("input_fields") or []
+        chosen = [f for f in in_fields if f.get("required")] or in_fields[:2]
+        pairs = []
+        for inf in chosen[:4]:
+            lit = _gql_format_arg_literal(inf, seed_ids=seed_ids, depth=depth + 1)
+            if lit is not None:
+                pairs.append(f"{inf['name']}: {lit}")
+        if not pairs:
+            return None
+        val_str = "{ " + ", ".join(pairs) + " }"
+        return f"[{val_str}]" if is_list else val_str
+
+    if kind == "ENUM":
+        for ev in arg.get("enum_values") or []:
+            if _GQL_ENUM_SAFE_RE.match(str(ev)):
+                return f"[{ev}]" if is_list else str(ev)
+        return None
+
+    seed_val = _gql_pick_seed_value(name, tname, seed_ids or []) if _gql_is_id_arg(name) else None
+    if t_low == "int":
+        lit = str(seed_val if isinstance(seed_val, int) else 1)
+    elif t_low == "float":
+        lit = "1.0"
+    elif t_low == "boolean":
+        lit = "false"
+    elif t_low == "id":
+        lit = json.dumps(str(seed_val if seed_val is not None else "1"))
+    else:
+        default_str = "1" if _gql_is_id_arg(name) else "test"
+        lit = json.dumps(str(seed_val if seed_val is not None else default_str))
+    return f"[{lit}]" if is_list else lit
+
+
+def _gql_build_args_clause(args: list, seed_ids: list = None, include_optional_id: bool = True) -> str:
+    """Build a GraphQL `(arg: val, ...)` clause for required args and optional object-ID args."""
+    if not args:
+        return ""
+    selected = [a for a in args if a.get("required")]
+    if not selected and include_optional_id:
+        opt_ids = [a for a in args if _gql_is_id_arg(a.get("name", ""))]
+        if opt_ids:
+            selected = [opt_ids[0]]
+    if not selected:
+        return ""
+    parts = []
+    for a in selected[:4]:
+        lit = _gql_format_arg_literal(a, seed_ids=seed_ids)
+        if lit is None:
+            if a.get("required"):
+                return ""
+            continue
+        parts.append(f"{a['name']}: {lit}")
+    return f"({', '.join(parts)})" if parts else ""
+
+
+def _gql_build_probe_queries(field_spec: dict, seed_ids: list = None) -> list:
+    """Return ordered candidate `(query_str, args_clause)` tuples for a read-only root query field."""
+    fname = str(field_spec.get("name") or "").strip()
+    if not fname:
+        return []
+    args = field_spec.get("args") or []
+    scalars = [str(s) for s in (field_spec.get("scalar_fields") or []) if s]
+    rkind = str(field_spec.get("return_kind") or "").upper()
+    args_clause = _gql_build_args_clause(args, seed_ids=seed_ids, include_optional_id=True)
+    call = f"{fname}{args_clause}"
+
+    queries = []
+    if scalars:
+        sel = " ".join(scalars[:6])
+        queries.append((f"{{ {call} {{ {sel} }} }}", args_clause))
+        queries.append((f"{{ {call} {{ __typename }} }}", args_clause))
+    elif rkind in ("SCALAR", "ENUM"):
+        queries.append((f"{{ {call} }}", args_clause))
+    else:
+        queries.append((f"{{ {call} }}", args_clause))
+        queries.append((f"{{ {call} {{ __typename }} }}", args_clause))
+
+    # If we added an optional ID arg (no required args), also allow a zero-arg fallback
+    if args_clause and not any(a.get("required") for a in args):
+        if scalars:
+            queries.append((f"{{ {fname} {{ {' '.join(scalars[:6])} }} }}", ""))
+        else:
+            queries.append((f"{{ {fname} }}", ""))
+    return queries
+
+
+def _gql_probe_exact(session: PersistentSession, url: str, field_name: str, query: str) -> dict:
+    """Execute one exact read-only GraphQL query and normalize the result."""
+    out = {"accessible": False, "snippet": "", "value": None, "query": query, "auth_rejected": False}
+    try:
+        status, text, data_obj, errors = _gql_execute(session, url, query)
+    except ScanCancelled:
+        raise
+    except Exception:
+        return out
+    if _gql_auth_rejected(status, text, errors):
+        out["auth_rejected"] = True
+        return out
+    val = data_obj.get(field_name) if isinstance(data_obj, dict) else None
+    if status == 200 and val is not None:
+        out["accessible"] = True
+        out["value"] = val
+        out["snippet"] = json.dumps(val, sort_keys=True, default=str)[:4096]
+    return out
+
+
+def _gql_probe_field(session: PersistentSession, url: str, field_spec, seed_ids: list = None) -> dict:
+    """Probe one root QUERY field read-only (supports field name string or structured query_details dict)."""
+    spec = field_spec if isinstance(field_spec, dict) else {"name": str(field_spec or "")}
+    field = str(spec.get("name") or "").strip()
+    out = {
+        "accessible": False, "snippet": "", "value": None, "query": "",
+        "args_used": "", "auth_rejected": False, "needs_args": False,
+    }
+    if not field:
+        return out
+
+    candidates = _gql_build_probe_queries(spec, seed_ids=seed_ids)
+    retried_err_arg = False
+    idx = 0
+    while idx < len(candidates):
+        query, args_clause = candidates[idx]
+        idx += 1
         try:
             status, text, data_obj, errors = _gql_execute(session, url, query)
         except ScanCancelled:
@@ -513,15 +732,124 @@ def _gql_probe_field(session: PersistentSession, url: str, field: str) -> dict:
         has_subfield_err = bool(errors) and any(h in low for h in _GQL_SUBFIELD_HINTS)
         if errors and not has_subfield_err and any(h in low for h in _GQL_ARG_HINTS):
             out["needs_args"] = True
+            if not retried_err_arg and not args_clause:
+                err_msgs = " ".join(
+                    str(e.get("message", "")) for e in (errors or []) if isinstance(e, dict)
+                ) if isinstance(errors, list) else ""
+                m = _GQL_ERR_ARG_RE.search(err_msgs or text or "")
+                if m:
+                    retried_err_arg = True
+                    arg_nm = m.group(1)
+                    raw_t = (m.group(2) or "String").strip("[]!")
+                    inferred = {
+                        "name": arg_nm,
+                        "type": raw_t,
+                        "kind": "SCALAR",
+                        "required": True,
+                        "is_list": "[" in (m.group(2) or ""),
+                    }
+                    inferred_clause = _gql_build_args_clause([inferred], seed_ids=seed_ids)
+                    if inferred_clause:
+                        scalars = [str(s) for s in (spec.get("scalar_fields") or []) if s]
+                        if scalars:
+                            inferred_qs = [(f"{{ {field}{inferred_clause} {{ {' '.join(scalars[:6])} }} }}", inferred_clause)]
+                        else:
+                            inferred_qs = [
+                                (f"{{ {field}{inferred_clause} }}", inferred_clause),
+                                (f"{{ {field}{inferred_clause} {{ __typename }} }}", inferred_clause),
+                            ]
+                        candidates[idx:idx] = inferred_qs
+                        continue
             return out
         val = data_obj.get(field) if isinstance(data_obj, dict) else None
         if status == 200 and val is not None:
             out["accessible"] = True
+            out["value"] = val
+            out["query"] = query
+            out["args_used"] = args_clause
             out["snippet"] = json.dumps(val, sort_keys=True, default=str)[:4096]
             return out
-        if not has_subfield_err:
+        if not has_subfield_err and not args_clause:
             break
     return out
+
+
+def _normalize_gql_field_specs(info: dict, cap: int = 8) -> list:
+    """Merge `query_details` + legacy `queries` into prioritized field specs (sensitive & arg-scoped first)."""
+    by_name = {}
+    order = []
+    for d in (info or {}).get("query_details") or []:
+        if isinstance(d, dict) and d.get("name") and not str(d["name"]).startswith("__"):
+            nm = str(d["name"])
+            by_name[nm] = d
+            if nm not in order:
+                order.append(nm)
+    for q in (info or {}).get("queries") or []:
+        nm = str(q or "").strip()
+        if nm and not nm.startswith("__") and nm not in by_name:
+            by_name[nm] = {"name": nm, "args": [], "return_type": "", "return_kind": "", "scalar_fields": []}
+            order.append(nm)
+
+    def _priority(nm: str) -> tuple:
+        spec = by_name[nm]
+        low = nm.lower()
+        is_sens = low in _GQL_SENSITIVE_FIELDS or any(h in low for h in ("user", "order", "account", "invoice", "vehicle", "profile", "admin", "payment"))
+        has_id_arg = any(_gql_is_id_arg(a.get("name", "")) for a in (spec.get("args") or []))
+        return (0 if (is_sens and has_id_arg) else 1 if is_sens else 2 if has_id_arg else 3, order.index(nm))
+
+    sorted_names = sorted(order, key=_priority)
+    return [by_name[nm] for nm in sorted_names[:cap]]
+
+
+def _harvest_gql_seed_ids(
+    primary_session: PersistentSession,
+    url: str,
+    field_specs: list,
+    external_seed_ids: list = None,
+    cancel_event=None,
+) -> list:
+    """Harvest primary-owned concrete IDs from zero-arg GraphQL queries & REST object IDs."""
+    seeds = []
+    for sid in external_seed_ids or []:
+        s = str(sid).strip()
+        if s and s not in seeds:
+            seeds.append(s)
+
+    zero_arg_specs = [
+        sp for sp in field_specs
+        if not any(a.get("required") for a in (sp.get("args") or []))
+    ]
+    zero_arg_specs.sort(key=lambda sp: 0 if str(sp.get("name", "")).lower() in _GQL_SEED_QUERY_HINTS else 1)
+
+    for sp in zero_arg_specs[:4]:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        if len(seeds) >= 8:
+            break
+        # Probe zero-arg collection/self query to discover real IDs owned by primary session
+        plain_sp = dict(sp, args=[])
+        res = _gql_probe_field(primary_session, url, plain_sp)
+        if res["accessible"] and res["value"] is not None:
+            for item_id in _extract_ids_from_json(res["value"]):
+                if item_id not in seeds:
+                    seeds.append(item_id)
+    return seeds[:8]
+
+
+def _extract_ids_from_urls(urls: list) -> list:
+    """Extract concrete path/query object IDs from harvested URLs for cross-module ID seeding."""
+    ids = []
+    for u in urls or []:
+        parsed = urlparse(str(u))
+        for m in _ID_SEGMENT_RE.finditer(parsed.path or ""):
+            val = m.group(1)
+            if val not in ids:
+                ids.append(val)
+        for m in _ID_QUERY_RE.finditer(parsed.query or ""):
+            val = m.group(2)
+            if val not in ids:
+                ids.append(val)
+    return ids[:8]
 
 
 def _select_gql_fields(fields: list, cap: int = 6) -> list:
@@ -544,14 +872,16 @@ def audit_graphql_authz(
     graphql_endpoints: list,
     unauth_session: PersistentSession = None,
     secondary_label: str = "unauthenticated",
+    seed_ids: list = None,
     max_checks: int = 12,
     cancel_event=None,
 ) -> tuple:
-    """Replay read-only GraphQL root queries across primary vs secondary/unauth sessions.
+    """Replay read-only GraphQL root queries (including argument-scoped object queries) across sessions.
 
     Never executes mutations (state-changing). Flags:
       - unauthenticated readability of sensitive root query fields (Broken Access Control)
-      - cross-account readability of auth-enforcing fields (GraphQL BOLA)
+      - cross-account readability of auth-enforcing fields / primary-owned IDs (GraphQL BOLA)
+    Suppresses `__typename`-only false positives on zero-arg self queries.
     Returns (findings, tested).
     """
     findings = []
@@ -563,22 +893,41 @@ def audit_graphql_authz(
         url = (info or {}).get("url", "")
         if not url:
             continue
-        for field in _select_gql_fields(info.get("queries") or []):
+        field_specs = _normalize_gql_field_specs(info, cap=8)
+        if not field_specs:
+            continue
+        has_arg_fields = any(sp.get("args") for sp in field_specs)
+        local_seeds = (
+            _harvest_gql_seed_ids(primary_session, url, field_specs, external_seed_ids=seed_ids, cancel_event=cancel_event)
+            if has_arg_fields
+            else list(seed_ids or [])
+        )
+
+        for spec in field_specs:
             if checks >= max_checks:
                 break
             if cancel_event is not None and cancel_event.is_set():
                 break
-            p = _gql_probe_field(primary_session, url, field)
+            field = spec["name"]
+            p = _gql_probe_field(primary_session, url, spec, seed_ids=local_seeds)
             if not p["accessible"]:
                 continue
             checks += 1
-            sensitive = str(field).lower() in _GQL_SENSITIVE_FIELDS
-            poc_body = json.dumps({"query": "{ %s }" % field})
+            exact_query = p["query"] or ("{ %s }" % field)
+            field_sig = f"{field}{p['args_used']}" if p["args_used"] else field
+            sensitive = (
+                str(field).lower() in _GQL_SENSITIVE_FIELDS
+                or bool(p["args_used"])
+                or any(h in str(field).lower() for h in ("user", "order", "account", "invoice", "vehicle", "profile", "admin"))
+            )
+            poc_body = json.dumps({"query": exact_query})
 
             if secondary_label == "unauthenticated":
-                u = _gql_probe_field(secondary_session, url, field)
-                tested.append({"url": url, "field": field, "secondary": "data" if u["accessible"] else "blocked"})
+                u = _gql_probe_exact(secondary_session, url, field, exact_query)
+                tested.append({"url": url, "field": field_sig, "secondary": "data" if u["accessible"] else "blocked"})
                 if u["accessible"] and sensitive:
+                    if not p["args_used"] and _is_typename_only_value(p["value"]):
+                        continue
                     sim = SequenceMatcher(None, p["snippet"], u["snippet"]).ratio() if (p["snippet"] and u["snippet"]) else 0.0
                     if sim >= 0.80 or (p["snippet"] and p["snippet"] == u["snippet"]):
                         findings.append({
@@ -587,7 +936,7 @@ def audit_graphql_authz(
                             "url": url,
                             "confidence": "firm",
                             "evidence": (
-                                f"Root query field '{field}' returned data to an unauthenticated session "
+                                f"Root query '{field_sig}' returned data to an unauthenticated session "
                                 f"({sim:.0%} match to the authenticated response)."
                             ),
                             "evidence_snippet": p["snippet"][:240],
@@ -596,16 +945,23 @@ def audit_graphql_authz(
                             ),
                         })
             else:
+                # Zero-arg queries returning only __typename cannot prove cross-account ownership leak
+                if not p["args_used"] and _is_typename_only_value(p["value"]):
+                    continue
                 enforces_auth = True
                 if unauth_session is not None:
-                    u = _gql_probe_field(unauth_session, url, field)
+                    u = _gql_probe_exact(unauth_session, url, field, exact_query)
                     if u["accessible"]:
                         enforces_auth = False  # publicly readable -> not an authorization gap
                 if not enforces_auth:
                     continue
-                s = _gql_probe_field(secondary_session, url, field)
-                tested.append({"url": url, "field": field, "secondary": "data" if s["accessible"] else "blocked"})
+                s = _gql_probe_exact(secondary_session, url, field, exact_query)
+                tested.append({"url": url, "field": field_sig, "secondary": "data" if s["accessible"] else "blocked"})
                 if s["accessible"]:
+                    if not p["args_used"] and _is_typename_only_value(s["value"]):
+                        continue
+                    if _json_identities_conflict(p["value"], s["value"]):
+                        continue
                     sim = SequenceMatcher(None, p["snippet"], s["snippet"]).ratio() if (p["snippet"] and s["snippet"]) else 0.0
                     if sim >= 0.80 or (p["snippet"] and p["snippet"] == s["snippet"]):
                         findings.append({
@@ -614,7 +970,7 @@ def audit_graphql_authz(
                             "url": url,
                             "confidence": "confirmed",
                             "evidence": (
-                                f"Secondary user read the primary user's auth-enforcing GraphQL field '{field}' "
+                                f"Secondary user read the primary user's auth-enforcing GraphQL query '{field_sig}' "
                                 f"({sim:.0%} data match)."
                             ),
                             "evidence_snippet": p["snippet"][:240],
@@ -667,16 +1023,19 @@ def audit_csrf(
     tested = []
     session_cookie_present = False
 
-    try:
-        resp = primary_session.request("GET", base_url, follow_redirects=True, allow_reauth=False)
-        for line in resp.get("set_cookies", []) or []:
+    seen_cookies = set()
+
+    def _inspect_set_cookies(cookie_lines):
+        nonlocal session_cookie_present
+        for line in cookie_lines or []:
             name, _attrs, samesite = _parse_cookie_attrs(line)
-            if not name:
+            if not name or name in seen_cookies:
                 continue
             low_name = name.lower()
             is_session = any(h in low_name for h in _CSRF_SESSION_COOKIE_HINTS)
             is_csrf = any(h in low_name for h in _CSRF_TOKEN_COOKIE_HINTS)
             if is_session and not is_csrf:
+                seen_cookies.add(name)
                 session_cookie_present = True
                 if samesite in ("", "none"):
                     sev = "MEDIUM" if samesite == "" else "LOW"
@@ -691,6 +1050,22 @@ def audit_csrf(
                             "cross-site request forgery (CSRF) exposure. Prefer SameSite=Lax/Strict."
                         ),
                     })
+
+    try:
+        resp = primary_session.request("GET", base_url, follow_redirects=True, allow_reauth=False)
+        raw_cookies = resp.get("set_cookies", []) or []
+        _inspect_set_cookies(raw_cookies)
+        if not raw_cookies and (cancel_event is None or not cancel_event.is_set()):
+            # Authenticated sessions already sending Cookie rarely receive fresh Set-Cookie headers;
+            # probe once cookieless to observe the server's session cookie SameSite attributes.
+            with PersistentSession(
+                timeout=primary_session.timeout,
+                proxy_url=primary_session.proxy_url,
+                use_cookie_jar=False,
+                cancel_event=cancel_event,
+            ) as fresh_sess:
+                f_resp = fresh_sess.request("GET", base_url, follow_redirects=True, allow_reauth=False)
+                _inspect_set_cookies(f_resp.get("set_cookies", []) or [])
     except ScanCancelled:
         raise
     except Exception:
@@ -815,7 +1190,9 @@ def audit_access_control_diff(
                 except Exception:
                     pass
 
-            matched, similarity = _responses_match_protected(p_body, s_body)
+            matched, similarity = _responses_match_protected(
+                p_body, s_body, check_identity=(secondary_label != "unauthenticated")
+            )
             if matched:
                 sev = "HIGH" if secondary_label == "unauthenticated" else "MEDIUM"
                 findings.append({
@@ -925,9 +1302,233 @@ def audit_access_control_diff(
     return findings, tested, auth_enforcing_urls
 
 
+# =====================================================================================
+# Session-Replay & Session-Fixation Verification (Isolated Probe Sessions Only)
+# =====================================================================================
+
+def _collect_session_cookies(session: PersistentSession, host: str) -> dict:
+    """Return {name: value} for session-like cookies currently held by `session`."""
+    out = {}
+    jar = session.get_cookies(host) or {}
+    for ck, cv in jar.items():
+        low = str(ck).lower()
+        if any(h in low for h in _CSRF_SESSION_COOKIE_HINTS) and not any(h in low for h in _CSRF_TOKEN_COOKIE_HINTS):
+            if str(cv).strip():
+                out[str(ck)] = str(cv).strip()
+    raw_hdr = session.default_headers.get("Cookie", "")
+    for chunk in str(raw_hdr).split(";"):
+        if "=" in chunk:
+            ck, cv = chunk.split("=", 1)
+            ck = ck.strip()
+            cv = cv.strip()
+            low = ck.lower()
+            if ck and cv and any(h in low for h in _CSRF_SESSION_COOKIE_HINTS) and not any(h in low for h in _CSRF_TOKEN_COOKIE_HINTS):
+                out.setdefault(ck, cv)
+    return out
+
+
+def _mask_secret_value(val: str) -> str:
+    s = str(val or "")
+    if len(s) <= 6:
+        return "***"
+    return f"{s[:4]}...({len(s)} chars)"
+
+
+def _profile_pre_auth_url(profile: dict, base_url: str) -> str:
+    """Choose the pre-login URL to check for pre-authentication session cookies."""
+    pre = str((profile or {}).get("pre_login_url") or "").strip()
+    if pre:
+        return pre if pre.startswith(("http://", "https://")) else urljoin(base_url, pre)
+    for st in (profile or {}).get("steps") or []:
+        if isinstance(st, dict) and str(st.get("method", "GET")).upper() == "GET" and st.get("url"):
+            u = str(st["url"]).strip()
+            return u if u.startswith(("http://", "https://")) else urljoin(base_url, u)
+    login_u = str((profile or {}).get("login_url") or "").strip()
+    if login_u:
+        return login_u if login_u.startswith(("http://", "https://")) else urljoin(base_url, login_u)
+    return base_url
+
+
+def audit_session_replay(
+    primary_profile: dict,
+    base_url: str,
+    auth_enforcing_urls: list = None,
+    proxy: str = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    cancel_event=None,
+) -> tuple:
+    """Verify session lifecycle hygiene safely using isolated clone sessions (never mutates primary session).
+
+    Checks:
+      1. Session Fixation: pre-auth session cookie persists unchanged after login macro execution (CWE-384).
+      2. Post-Logout Session/Token Replay: when `logout_url` is configured on the profile, invokes logout
+         on an isolated clone session and replays the pre-logout credentials against an auth-enforcing URL (CWE-613).
+    Returns (findings, tested).
+    """
+    findings = []
+    tested = []
+    if not isinstance(primary_profile, dict) or not primary_profile:
+        return findings, tested
+
+    ptype = str(primary_profile.get("type") or ("multi_step" if primary_profile.get("steps") else "headers")).lower().strip()
+    is_login_macro = ptype in ("form_login", "json_login", "multi_step", "macro")
+    if not is_login_macro:
+        return findings, tested
+
+    host = urlparse(base_url).hostname or ""
+
+    # Check 1: Session Fixation (unrotated session cookie across login boundary)
+    if cancel_event is None or not cancel_event.is_set():
+        pre_url = _profile_pre_auth_url(primary_profile, base_url)
+        with PersistentSession(
+            timeout=timeout, proxy_url=proxy, use_cookie_jar=True, cancel_event=cancel_event
+        ) as fix_sess:
+            try:
+                fix_sess.request("GET", pre_url, follow_redirects=True, allow_reauth=False)
+                pre_cookies = _collect_session_cookies(fix_sess, host)
+                if pre_cookies:
+                    auth_res = authenticate_session(
+                        fix_sess, primary_profile, base_url, register_refresh=False, quiet=True
+                    )
+                    if auth_res.get("authenticated"):
+                        post_cookies = _collect_session_cookies(fix_sess, host)
+                        unrotated = [
+                            (k, pre_cookies[k])
+                            for k in pre_cookies
+                            if k in post_cookies and post_cookies[k] == pre_cookies[k] and len(pre_cookies[k]) >= 6
+                        ]
+                        tested.append({
+                            "check": "session_fixation",
+                            "url": pre_url,
+                            "rotated": not bool(unrotated),
+                        })
+                        if unrotated:
+                            ck_desc = ", ".join(f"{k}={_mask_secret_value(v)}" for k, v in unrotated[:3])
+                            findings.append({
+                                "name": "Session Fixation (Session ID Not Rotated After Login)",
+                                "severity": "HIGH",
+                                "url": pre_url,
+                                "confidence": "confirmed",
+                                "evidence": (
+                                    f"Pre-authentication session cookie remained identical after {ptype} login "
+                                    f"({ck_desc}); regenerate session identifiers upon authentication."
+                                ),
+                            })
+            except ScanCancelled:
+                raise
+            except Exception:
+                pass
+
+    # Check 2: Post-Logout Session/Token Replay Verification (requires explicit logout_url)
+    logout_raw = str(primary_profile.get("logout_url") or "").strip()
+    if logout_raw and (cancel_event is None or not cancel_event.is_set()):
+        logout_url = logout_raw if logout_raw.startswith(("http://", "https://")) else urljoin(base_url, logout_raw)
+        logout_method = str(primary_profile.get("logout_method", "POST")).upper()
+        logout_payload = primary_profile.get("logout_payload")
+        logout_headers = dict(primary_profile.get("logout_headers") or {})
+
+        check_candidates = list(dict.fromkeys(auth_enforcing_urls or []))
+        verify_raw = str(primary_profile.get("verify_url") or "").strip()
+        if verify_raw:
+            v_full = verify_raw if verify_raw.startswith(("http://", "https://")) else urljoin(base_url, verify_raw)
+            if v_full not in check_candidates:
+                check_candidates.insert(0, v_full)
+
+        if check_candidates:
+            with PersistentSession(
+                timeout=timeout, proxy_url=proxy, use_cookie_jar=True, cancel_event=cancel_event
+            ) as clone_sess, PersistentSession(
+                timeout=timeout, proxy_url=proxy, use_cookie_jar=False, cancel_event=cancel_event
+            ) as unauth_sess:
+                try:
+                    auth_res = authenticate_session(
+                        clone_sess, primary_profile, base_url, register_refresh=False, quiet=True
+                    )
+                    if auth_res.get("authenticated"):
+                        # Find one confirmed auth-enforcing URL on this clone session
+                        chosen_url = ""
+                        chosen_body = ""
+                        for cu in check_candidates[:4]:
+                            p_resp = clone_sess.request("GET", cu, follow_redirects=False, allow_reauth=False)
+                            if p_resp["status"] != 200 or len(p_resp.get("bytes", b"")) < 8:
+                                continue
+                            u_resp = unauth_sess.request("GET", cu, follow_redirects=False, allow_reauth=False)
+                            if u_resp["status"] == 200:
+                                matched_pub, _ = _responses_match_protected(p_resp.get("body", ""), u_resp.get("body", ""))
+                                if matched_pub:
+                                    continue
+                            chosen_url = cu
+                            chosen_body = p_resp.get("body", "")
+                            break
+
+                        if chosen_url:
+                            # Snapshot exact pre-logout headers + cookies before logging out the clone
+                            replay_headers = dict(clone_sess.default_headers or {})
+                            jar_snap = clone_sess.get_cookies(host) or {}
+                            if jar_snap:
+                                existing = replay_headers.get("Cookie", "")
+                                pairs = {}
+                                for chunk in existing.split(";"):
+                                    if "=" in chunk:
+                                        ck, cv = chunk.split("=", 1)
+                                        pairs[ck.strip()] = cv.strip()
+                                pairs.update(jar_snap)
+                                replay_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in pairs.items())
+
+                            l_body = None
+                            if isinstance(logout_payload, dict):
+                                l_body = json.dumps(logout_payload)
+                                logout_headers.setdefault("Content-Type", "application/json")
+                            elif isinstance(logout_payload, str):
+                                l_body = logout_payload
+
+                            l_resp = clone_sess.request(
+                                logout_method, logout_url, headers=logout_headers or None,
+                                body=l_body, follow_redirects=True, allow_reauth=False,
+                            )
+                            if l_resp["status"] < 500 and replay_headers:
+                                with PersistentSession(
+                                    timeout=timeout, proxy_url=proxy, default_headers=replay_headers,
+                                    use_cookie_jar=False, cancel_event=cancel_event,
+                                ) as replay_sess:
+                                    r_resp = replay_sess.request("GET", chosen_url, follow_redirects=False, allow_reauth=False)
+                                accepted = False
+                                sim = 0.0
+                                if r_resp["status"] == 200:
+                                    accepted, sim = _responses_match_protected(chosen_body, r_resp.get("body", ""))
+                                tested.append({
+                                    "check": "post_logout_replay",
+                                    "url": chosen_url,
+                                    "logout_url": logout_url,
+                                    "logout_status": l_resp["status"],
+                                    "replay_status": r_resp["status"],
+                                    "accepted": accepted,
+                                })
+                                if accepted:
+                                    findings.append({
+                                        "name": "Insufficient Session Expiration (Post-Logout Session/Token Replay Accepted)",
+                                        "severity": "HIGH",
+                                        "url": chosen_url,
+                                        "confidence": "confirmed",
+                                        "evidence": (
+                                            f"Pre-logout credentials remained valid after {logout_method} {logout_url} "
+                                            f"(HTTP {l_resp['status']}); replayed GET {chosen_url} returned HTTP 200 "
+                                            f"({sim:.0%} match to active authenticated response)."
+                                        ),
+                                        "poc_curl": build_curl_reproducer("GET", chosen_url, headers=replay_headers),
+                                    })
+                except ScanCancelled:
+                    raise
+                except Exception:
+                    pass
+
+    return findings, tested
+
+
 def run_auth_audit(
     target_url: str,
     primary_session: PersistentSession = None,
+    primary_profile: dict = None,
     secondary_profile: dict = None,
     candidate_urls: list = None,
     observed_tokens: list = None,
@@ -937,11 +1538,12 @@ def run_auth_audit(
     test_write_methods: bool = False,
     graphql_endpoints: list = None,
     csrf_active: bool = False,
+    session_replay: bool = False,
     proxy: str = None,
     timeout: float = DEFAULT_TIMEOUT,
     cancel_event=None,
 ) -> dict:
-    """Main runner for Module 12: JWT Hygiene, Active JWT Proof, BOLA/IDOR & Access Control."""
+    """Main runner for Module 12: JWT Hygiene, Active JWT Proof, BOLA/IDOR, GraphQL AuthZ, CSRF & Session Replay."""
     target_url = normalize_url(target_url)
     print_info(f"Auditing Authentication, JWT Hygiene & Access Control on: {Colors.BOLD}{target_url}{Colors.RESET}")
 
@@ -952,6 +1554,7 @@ def run_auth_audit(
     bola_tested = []
     gql_tested_count = 0
     csrf_tested = []
+    replay_tested = []
     auth_enforcing_urls = []
 
     with managed_session(primary_session, timeout=timeout, proxy_url=proxy, cancel_event=cancel_event) as p_sess:
@@ -998,18 +1601,7 @@ def run_auth_audit(
                     )
                     findings.extend(diff_findings)
 
-                    if graphql_endpoints:
-                        gql_findings, gql_tested = audit_graphql_authz(
-                            p_sess,
-                            s_sess,
-                            graphql_endpoints,
-                            unauth_session=unauth_ctx,
-                            secondary_label=sec_label,
-                            cancel_event=cancel_event,
-                        )
-                        findings.extend(gql_findings)
-                        gql_tested_count = len(gql_tested)
-
+                    obj_urls = []
                     if secondary_profile and has_primary_auth:
                         obj_urls = _harvest_object_urls(
                             p_sess,
@@ -1023,6 +1615,20 @@ def run_auth_audit(
                                 p_sess, s_sess, unauth_ctx, target_url, obj_urls, cancel_event=cancel_event
                             )
                             findings.extend(bola_findings)
+
+                    if graphql_endpoints:
+                        gql_seed_ids = _extract_ids_from_urls(list(obj_urls) + list(candidate_urls or []))
+                        gql_findings, gql_tested = audit_graphql_authz(
+                            p_sess,
+                            s_sess,
+                            graphql_endpoints,
+                            unauth_session=unauth_ctx,
+                            secondary_label=sec_label,
+                            seed_ids=gql_seed_ids,
+                            cancel_event=cancel_event,
+                        )
+                        findings.extend(gql_findings)
+                        gql_tested_count = len(gql_tested)
                 finally:
                     if unauth_ctx is not None:
                         unauth_ctx.close()
@@ -1062,6 +1668,26 @@ def run_auth_audit(
             )
             findings.extend(jwt_act_findings)
 
+        # Session Fixation & Post-Logout Session/Token Replay verification (isolated probe sessions)
+        should_check_replay = bool(
+            primary_profile
+            and (
+                session_replay
+                or primary_profile.get("logout_url")
+                or primary_profile.get("session_replay")
+            )
+        )
+        if should_check_replay:
+            replay_findings, replay_tested = audit_session_replay(
+                primary_profile,
+                target_url,
+                auth_enforcing_urls=auth_enforcing_urls,
+                proxy=proxy,
+                timeout=timeout,
+                cancel_event=cancel_event,
+            )
+            findings.extend(replay_findings)
+
     if findings:
         rows = [[f["severity"], f["name"], f.get("url") or f.get("location", "-"), f["evidence"][:48]] for f in findings]
         print_table(["Severity", "Auth / Access Control Finding", "Location", "Evidence"], rows)
@@ -1072,7 +1698,8 @@ def run_auth_audit(
         print_success(
             f"Auth audit complete ({jwt_checked} JWT checked, {jwt_active_tested} active JWT probes, "
             f"{len(diff_tested)} endpoints replayed, {len(bola_tested)} BOLA probes, "
-            f"{gql_tested_count} GraphQL AuthZ probes, {len(csrf_tested)} CSRF probes): no issues flagged."
+            f"{gql_tested_count} GraphQL AuthZ probes, {len(csrf_tested)} CSRF probes, "
+            f"{len(replay_tested)} session replay checks): no issues flagged."
         )
 
     return {
@@ -1083,5 +1710,6 @@ def run_auth_audit(
         "bola_tested": len(bola_tested),
         "graphql_authz_tested": gql_tested_count,
         "csrf_tested": len(csrf_tested),
+        "session_replay_tested": len(replay_tested),
         "findings": findings,
     }

@@ -576,6 +576,8 @@
       http2: el('input', { type: 'checkbox', id: 'f-http2', checked: !!prefs.http2 }),
       spa: el('input', { type: 'checkbox', id: 'f-spa', checked: !!prefs.spa }),
       writeprobes: el('input', { type: 'checkbox', id: 'f-writeprobes', checked: !!prefs.writeprobes }),
+      csrfverify: el('input', { type: 'checkbox', id: 'f-csrfverify', checked: !!prefs.csrfverify }),
+      sessionreplay: el('input', { type: 'checkbox', id: 'f-sessionreplay', checked: !!prefs.sessionreplay }),
     };
     function syncProfileDefaults(prof) {
       if (prof === 'bugbounty') {
@@ -638,7 +640,13 @@
             el('span', { class: 'muted' }, 'Lebih teliti tapi lebih lambat.'))),
         el('label', { class: 'checkline', for: 'f-writeprobes' }, f.writeprobes,
           el('span', {}, 'Aktifkan BFLA Write Probes di Modul 12 ',
-            el('span', { class: 'muted' }, '(menguji otorisasi endpoint tulis OpenAPI POST/PUT/PATCH/DELETE dengan body {}).'))),
+            el('span', { class: 'muted' }, '(menguji otorisasi endpoint tulis OpenAPI POST/PUT/PATCH/DELETE dengan body skema jinak).'))),
+        el('label', { class: 'checkline', for: 'f-csrfverify' }, f.csrfverify,
+          el('span', {}, 'Aktifkan Active CSRF Verification di Modul 12 ',
+            el('span', { class: 'muted' }, '(opt-in: uji penolakan cross-site Origin & token anti-CSRF pada endpoint tulis berbasis cookie).'))),
+        el('label', { class: 'checkline', for: 'f-sessionreplay' }, f.sessionreplay,
+          el('span', {}, 'Aktifkan Session Fixation & Post-Logout Replay Check di Modul 12 ',
+            el('span', { class: 'muted' }, '(opt-in: verifikasi rotasi session ID saat login & invalidasi token setelah logout lewat sesi terisolasi).'))),
         el('label', { class: 'checkline', for: 'f-asynchttp' }, f.asynchttp,
           el('span', {}, 'Aktifkan Async HTTP Worker (stdlib asyncio) ',
             el('span', { class: 'muted' }, '(percepat probing subdomain & batch template berskala besar tanpa dependensi eksternal).'))),
@@ -650,7 +658,7 @@
             el('span', { class: 'muted' }, meta.capabilities?.browser_spa ? '(aktif — playwright terpasang)' : '(opsional: pip install web-sentinel[browser])'))),
         fld('f-headers', 'Header kustom', f.headers, 'Satu header per baris. Tidak disimpan di browser.'),
         fld('f-cookie', 'Session cookie', f.cookie, 'Untuk authenticated scan. Tidak disimpan di browser.'),
-        fld('f-authprof', 'Auth Profile Utama (Login Macro)', f.authprof, 'Path file atau JSON profil login otomatis. Tidak disimpan di browser.'),
+        fld('f-authprof', 'Auth Profile Utama (Login Macro / Multi-Step)', f.authprof, 'Path file atau JSON profil login (multi_step, form_login, json_login, bearer, basic, opsional logout_url). Tidak disimpan di browser.'),
         fld('f-authprof2', 'Auth Profile Sekunder (BOLA / Differential AuthZ)', f.authprof2, 'Akun low-privilege untuk uji lintas-akun di Modul 12. Tidak disimpan di browser.')));
 
     // --- authorization + submit
@@ -731,6 +739,8 @@
         max_sub_scan: f.maxsub.value, max_pages: f.maxpages.value, max_scripts: f.maxscripts.value,
         auth_profile: f.authprof.value.trim(), auth_profile_secondary: f.authprof2.value.trim(),
         authz_write_probes: f.writeprobes.checked,
+        csrf_verify: f.csrfverify.checked,
+        session_replay: f.sessionreplay.checked,
         oast_url: f.oasturl.value.trim(), oast_poll_url: f.oastpoll.value.trim(),
         oast_listen: f.oastlisten.value.trim(), oast_public_url: f.oastpublic.value.trim(),
         import_subdomains: f.impsubs.value, import_urls: f.impurls.value,
@@ -747,7 +757,8 @@
           format: body.format, proxy: body.proxy, wordlist: body.wordlist, wlprof: body.wordlist_profile,
           scoperules: body.scope_rules, orgname: body.org_name, reptitle: body.report_title, tags: body.tags, packs: body.template_packs, severity: body.severity, plugins: body.enabled_plugins,
           exclude: f.exclude.value, blind: f.blind.checked, asynchttp: f.asynchttp.checked, http2: f.http2.checked, spa: f.spa.checked,
-          writeprobes: f.writeprobes.checked, maxsub: f.maxsub.value, maxpages: f.maxpages.value, maxscripts: f.maxscripts.value,
+          writeprobes: f.writeprobes.checked, csrfverify: f.csrfverify.checked, sessionreplay: f.sessionreplay.checked,
+          maxsub: f.maxsub.value, maxpages: f.maxpages.value, maxscripts: f.maxscripts.value,
           oasturl: body.oast_url, oastpoll: body.oast_poll_url, oastlisten: body.oast_listen, oastpublic: body.oast_public_url,
           recent,
         });
@@ -1746,6 +1757,9 @@
           ['JWT Active Probes', d.jwt_active_tested ?? 0],
           ['Endpoint di-replay', d.differential_endpoints_tested ?? diffs.length],
           ['BOLA/IDOR Probes', d.bola_tested ?? 0],
+          ['GraphQL AuthZ', d.graphql_authz_tested ?? 0],
+          ['CSRF Probes', d.csrf_tested ?? 0],
+          ['Session Replay', d.session_replay_tested ?? 0],
           ['Temuan Auth/AuthZ', fs.length, fs.length ? 'bad' : 'good'],
         ]),
         section('Temuan JWT & Access Control', fs.length, fs.length

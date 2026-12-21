@@ -141,6 +141,172 @@ def _apply_extracted_token(session: PersistentSession, profile: dict, resp: dict
     return False
 
 
+_VAR_TEMPLATE_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.\-]+)\s*\}\}")
+
+
+def _interpolate_vars(value, variables: dict):
+    """Recursively substitute {{var}} placeholders across strings, dicts, and lists."""
+    if not variables:
+        return value
+    if isinstance(value, str):
+        return _VAR_TEMPLATE_RE.sub(lambda m: str(variables.get(m.group(1), m.group(0))), value)
+    if isinstance(value, dict):
+        return {k: _interpolate_vars(v, variables) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_interpolate_vars(item, variables) for item in value]
+    return value
+
+
+def _extract_step_variables(session: PersistentSession, base_url: str, resp: dict, rules: list, variables: dict):
+    """Extract variables from a multi-step response (csrf, json, regex, header, cookie)."""
+    if isinstance(rules, dict):
+        rules = [rules]
+    host = urlparse(base_url).hostname or ""
+    body = resp.get("body", "") or ""
+    headers = resp.get("headers") or {}
+    for rule in rules or []:
+        if not isinstance(rule, dict):
+            continue
+        target_var = str(rule.get("as") or rule.get("name") or "").strip()
+        source = str(rule.get("from") or "json").lower().strip()
+        if not target_var:
+            continue
+        val = None
+        if source == "csrf":
+            _, val = extract_csrf_token(body, csrf_regex=rule.get("regex"), csrf_field=rule.get("field"))
+        elif source == "json":
+            try:
+                parsed = json.loads(body)
+                val = _extract_json_path(parsed, str(rule.get("path") or ""))
+            except Exception:
+                val = None
+        elif source == "regex":
+            pat = rule.get("pattern") or rule.get("regex") or ""
+            if pat:
+                try:
+                    m = re.search(pat, body, re.I | re.S)
+                    if m:
+                        val = m.group(1) if m.lastindex else m.group(0)
+                except re.error:
+                    val = None
+        elif source == "header":
+            want = str(rule.get("header") or rule.get("field") or "").lower()
+            for hk, hv in headers.items():
+                if str(hk).lower() == want:
+                    val = hv
+                    break
+        elif source == "cookie":
+            ck_name = str(rule.get("cookie") or rule.get("field") or "").strip()
+            jar = session.get_cookies(host)
+            if ck_name and ck_name in jar:
+                val = jar[ck_name]
+        if val is not None and str(val) != "":
+            variables[target_var] = str(val)
+
+
+def _execute_multi_step_macro(
+    session: PersistentSession,
+    profile: dict,
+    base_url: str,
+    extra_headers: dict,
+    quiet: bool = False,
+) -> tuple:
+    """Execute sequential multi-step auth macro with variable extraction & interpolation.
+
+    Returns (ok: bool, detail: str, last_resp: dict).
+    """
+    steps = profile.get("steps") or []
+    if not isinstance(steps, list) or not steps:
+        return False, "Missing non-empty 'steps' list in multi_step auth profile", {}
+
+    variables = {str(k): str(v) for k, v in (profile.get("vars") or {}).items()}
+    if not quiet:
+        print_info(f"Executing multi_step auth macro ({len(steps)} step(s))...")
+
+    last_resp = {}
+    for idx, raw_step in enumerate(steps[:12], 1):
+        if not isinstance(raw_step, dict):
+            continue
+        raw_url = str(raw_step.get("url") or "").strip()
+        if not raw_url:
+            return False, f"Multi-step auth step #{idx} missing 'url'", last_resp
+        step_url = _interpolate_vars(raw_url, variables)
+        full_url = step_url if step_url.startswith(("http://", "https://")) else urljoin(base_url, step_url)
+        method = str(raw_step.get("method", "GET")).upper()
+        req_headers = _interpolate_vars(dict(extra_headers or {}), variables)
+        if isinstance(raw_step.get("headers"), dict):
+            req_headers.update(_interpolate_vars(raw_step["headers"], variables))
+
+        body = None
+        if raw_step.get("body") is not None:
+            body = _interpolate_vars(str(raw_step["body"]), variables)
+        elif raw_step.get("payload") is not None or raw_step.get("credentials") is not None:
+            payload_data = _interpolate_vars(dict(raw_step.get("payload") or raw_step.get("credentials") or {}), variables)
+            ctype = str(raw_step.get("content_type") or ("json" if raw_step.get("json") else "form")).lower()
+            if "json" in ctype:
+                body = json.dumps(payload_data)
+                req_headers.setdefault("Content-Type", "application/json")
+                req_headers.setdefault("Accept", "application/json")
+            else:
+                body = urlencode(payload_data)
+                req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+
+        follow_redirects = bool(raw_step.get("follow_redirects", True))
+        try:
+            resp = session.request(
+                method, full_url, headers=req_headers, body=body,
+                follow_redirects=follow_redirects, allow_reauth=False,
+            )
+        except Exception as exc:
+            if not quiet:
+                print_warning(f"Multi-step auth step #{idx} gagal: {exc}")
+            return False, f"Step #{idx} failed: {exc}", last_resp
+
+        last_resp = resp
+        expect_status = raw_step.get("expect_status")
+        if expect_status is not None:
+            allowed = expect_status if isinstance(expect_status, list) else [expect_status]
+            if resp["status"] not in allowed:
+                msg = f"Multi-step auth step #{idx} returned HTTP {resp['status']} (expected {allowed})"
+                if not quiet:
+                    print_warning(msg)
+                return False, msg, resp
+        elif resp["status"] >= 400 and not raw_step.get("allow_error"):
+            msg = f"Multi-step auth step #{idx} returned HTTP {resp['status']}"
+            if not quiet:
+                print_warning(msg)
+            return False, msg, resp
+
+        _extract_step_variables(session, base_url, resp, raw_step.get("extract") or [], variables)
+        if raw_step.get("token_json_path"):
+            _apply_extracted_token(session, raw_step, resp)
+        if isinstance(raw_step.get("set_header"), dict):
+            for hk, hv in _interpolate_vars(raw_step["set_header"], variables).items():
+                session.default_headers[str(hk)] = str(hv)
+        if isinstance(raw_step.get("set_headers"), dict):
+            for hk, hv in _interpolate_vars(raw_step["set_headers"], variables).items():
+                session.default_headers[str(hk)] = str(hv)
+
+    if last_resp and profile.get("token_json_path"):
+        _apply_extracted_token(session, profile, last_resp)
+    if isinstance(profile.get("set_header"), dict):
+        for hk, hv in _interpolate_vars(profile["set_header"], variables).items():
+            session.default_headers[str(hk)] = str(hv)
+
+    host = urlparse(base_url).hostname or ""
+    jar = session.get_cookies(host)
+    if jar and "Cookie" in session.default_headers:
+        merged = _parse_cookie_pairs(session.default_headers.get("Cookie", ""))
+        merged.update(jar)
+        session.default_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in merged.items())
+    if extra_headers:
+        for k, v in extra_headers.items():
+            if k.lower() not in ("content-type",):
+                session.default_headers.setdefault(k, v)
+
+    return True, f"Authenticated via multi_step ({len(steps)} step(s))", last_resp
+
+
 def refresh_session_profile(session: PersistentSession, profile: dict, base_url: str) -> bool:
     """Refresh an expired session using `refresh_url` or by re-running the login macro."""
     if not profile:
@@ -176,8 +342,8 @@ def refresh_session_profile(session: PersistentSession, profile: dict, base_url:
             return False
         return False
 
-    ptype = str(profile.get("type", "headers")).lower().strip()
-    if ptype in ("form_login", "json_login"):
+    ptype = str(profile.get("type") or ("multi_step" if profile.get("steps") else "headers")).lower().strip()
+    if ptype in ("form_login", "json_login", "multi_step", "macro"):
         res = authenticate_session(session, profile, base_url, register_refresh=False, quiet=True)
         return bool(res.get("authenticated"))
     return False
@@ -190,14 +356,14 @@ def authenticate_session(
     register_refresh: bool = True,
     quiet: bool = False,
 ) -> dict:
-    """Apply an auth profile (static headers/basic/bearer or login macro) to `session`.
+    """Apply an auth profile (static headers/basic/bearer or single/multi-step login macro) to `session`.
 
     Returns dict: {"authenticated": bool, "type": str, "detail": str, "tokens": list}
     """
     if not profile:
         return {"authenticated": False, "type": "none", "detail": "No auth profile configured", "tokens": []}
 
-    ptype = str(profile.get("type", "headers")).lower().strip()
+    ptype = str(profile.get("type") or ("multi_step" if profile.get("steps") else "headers")).lower().strip()
     extra_headers = dict(profile.get("headers") or {})
 
     if ptype == "basic":
@@ -219,6 +385,11 @@ def authenticate_session(
         if profile.get("cookie"):
             extra_headers["Cookie"] = str(profile["cookie"])
         session.default_headers.update(extra_headers)
+
+    elif ptype in ("multi_step", "macro"):
+        ok, detail, _ = _execute_multi_step_macro(session, profile, base_url, extra_headers, quiet=quiet)
+        if not ok:
+            return {"authenticated": False, "type": ptype, "detail": detail, "tokens": []}
 
     elif ptype in ("form_login", "json_login"):
         login_url = str(profile.get("login_url") or "")
@@ -304,7 +475,7 @@ def authenticate_session(
             return {"authenticated": False, "type": ptype, "detail": str(exc), "tokens": []}
 
     if register_refresh and profile.get("auto_refresh", True):
-        if ptype in ("form_login", "json_login") or profile.get("refresh_url"):
+        if ptype in ("form_login", "json_login", "multi_step", "macro") or profile.get("refresh_url"):
             session.reauth_callback = lambda sess: refresh_session_profile(sess, profile, base_url)
 
     tokens = extract_bearer_or_jwt_tokens(session.default_headers, session.get_cookies())

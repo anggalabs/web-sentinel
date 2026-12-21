@@ -5,6 +5,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 
 ## [Unreleased]
 
+### Added
+- **GraphQL Field-Argument-Aware AuthZ Probing (`modules/api_audit.py`, `modules/auth_audit.py`)**:
+  - Extended GraphQL introspection (with compact fallback) to capture root query arguments (`NON_NULL`/`LIST`/`ENUM`/`INPUT_OBJECT`), return types, and preferred scalar subfields (`query_details`).
+  - `audit_graphql_authz` now harvests primary-owned concrete IDs from zero-arg queries & REST object URLs, synthesizes read-only arguments (plus error-inferred argument fallback), selects identifying scalar subfields, and suppresses `__typename`-only and isolated per-user identity false positives. Mutations remain strictly unexecuted.
+- **Multi-Step Auth Macros & Isolated Session-Replay Verification (`core/auth.py`, `modules/auth_audit.py`, `core/knowledge.py`, `sentinel.py`)**:
+  - Added declarative `type: "multi_step"` login macro engine (`steps[]` with `csrf`/`json`/`regex`/`header`/`cookie` variable extraction, `{{var}}` interpolation, `set_header`, `verify_url`, and `401` auto-refresh).
+  - Added opt-in `--session-replay` (or profile `logout_url`) isolated verification (`audit_session_replay`) checking **Session Fixation** (unrotated session cookie across login, `CWE-384`) and **Post-Logout Session/Token Replay** (`CWE-613`) without mutating the live scan session.
+- **Web UI Checkbox & Payload Wiring (`webui/server.py`, `webui/static/app.js`)**:
+  - Fixed `csrf_verify` parsing in `validate_scan_payload()`, added `session_replay` validation, wired `f-csrfverify` and `f-sessionreplay` opt-in checkboxes in the New Scan form, and surfaced GraphQL AuthZ, CSRF, and Session Replay probe counters in Module 12 results.
+- **Real-World Benchmark Validation Harness (`benchmarks/realworld_benchmark.py`)**:
+  - Pure-stdlib benchmark harness targeting OWASP Juice Shop, OWASP crAPI, and DVWA across both live external targets (`--url`) and offline faithful behavioral suites (`--suite all`), gated on Precision, Recall, F1, and Trap Suppression.
+
+### Improved (Validated Live Against OWASP Juice Shop v20.5.0)
+- **Public Metadata FP Suppression (`core/reporter.py`)**: Excluded standard RFC web metadata files (`/robots.txt`, `/.well-known/security.txt`, `/sitemap.xml`, etc.) from Directory Fuzzer `MEDIUM` `Exposed Sensitive Path` findings while retaining them in fuzzer discovery output.
+- **Real-World Discovery & Recall Tuning (`modules/crawler.py`, `modules/api_audit.py`, `modules/dast_scanner.py`, `modules/auth_audit.py`, `core/knowledge.py`)**:
+  - Extracted base-prefixed JS template-literal API routes (e.g. `` `${this.hostServer}/rest/products/search?q=${t}` ``), forwarded external JS query parameters into DAST vectors, and prioritized parameterized API routes.
+  - Added `swagger-ui-express` embedded `"swaggerDoc"` OpenAPI parsing from `/api-docs/swagger-ui-init.js`.
+  - Added passive **Open Directory Listing** detection (`CWE-548`) and nested-parenthesis SQL error probe (`'))`).
+  - Added JSON identity-conflict guard (`_json_identities_conflict`) in cross-account differential & GraphQL AuthZ replay, cookieless `Set-Cookie` SameSite observation in `audit_csrf`, token-boundary snapping in `core/baseline.py` `_common_prefix` to eliminate volatile-token prefix over-fitting, and fixed `core/knowledge.py` match precedence so `CWE-347`/`CWE-384`/`CWE-613` are not shadowed by `CWE-284`.
+
 ## [5.7.0] - 2026-12-13 — Scan-Result Quality Phase 2 (GraphQL AuthZ, Active CSRF, BFLA Deepening & DAST Reflection Verification)
 
 ### Added
