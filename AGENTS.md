@@ -7,7 +7,7 @@ This file carries persistent architectural context, invariants, and workflow con
 ## 1. Project Overview & Positioning
 
 - **Repository**: `https://github.com/anggalabs/web-sentinel`
-- **PyPI Package**: `web-sentinel` (latest published: **`v5.7.0`**)
+- **PyPI Package**: `web-sentinel` (latest published: **`v5.8.0`**)
 - **Container Image**: `ghcr.io/anggalabs/web-sentinel`
 - **Positioning**: Industry-grade modular Web/API Security Audit & Reconnaissance Platform serving **both Pentesters/Bug Bounty Hunters and AppSec/DevSecOps CI teams**.
 - **User Preferences**:
@@ -28,7 +28,7 @@ This file carries persistent architectural context, invariants, and workflow con
 
 ---
 
-## 3. Codebase Map (v5.7.0)
+## 3. Codebase Map (v5.8.0)
 
 ### Entry Point
 - `sentinel.py` — CLI entry point, grouped `--help` (`build_arg_parser`), `ScanContext`, Modules 1–12 pipeline, grouped interactive menu, `--list-modules`, `-q`/`--quiet`, `--no-color`, `--profile bugbounty`/`--bounty`, `--import-subdomains`/`--import-urls`/`--import-har`/`--import-burp` (`ingest_subdomains`/`ingest_urls`/`ingest_har`/`ingest_burp`), `--scope-file`, `--wordlist-profile`/`--list-wordlists`, `--config`, `--ignore`, `--export-ignore`/`--from-report`, `--ignore-add`/`--ignore-reason`, `--diff`/`--diff-reports`/`--fail-on-new`, `--summary-md`/`--github-summary`, `--workspace`/`--list-workspaces`/`--workspace-report`/`--workspace-trends`/`--workspace-digest`, `--export-issues`/`--issues-min-severity`/`--issues-dry-run`/`--issues-from-report`, `--org-name`/`--report-title`, `--resume`, `--plugins-dir`/`--plugin`/`--list-plugins`/`--validate-plugins`/`--new-plugin`, `--template-pack`/`--packs-dir`/`--list-packs`/`--new-template`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--csrf-verify`, `--session-replay`, `--async-http`, `--profile-scan`, `--watch`, `--web`.
@@ -118,7 +118,7 @@ python sentinel.py --validate-templates
 python benchmarks/accuracy_benchmark.py --min-precision 95 --min-recall 90
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
-*(Baseline `v5.7.0`: **148/148 tests OK**, **63/63 templates valid**, **100% Precision / 100% Recall / 100% Trap Suppression**, **0 ResourceWarnings**.)*
+*(Baseline `v5.8.0`: **156/156 tests OK**, **63/63 templates valid**, **100% Precision / 100% Recall / 100% Trap Suppression** across `accuracy_benchmark.py` & `realworld_benchmark.py`, **0 ResourceWarnings**.)*
 
 ### Release Checklist (GitHub + PyPI + GHCR Docker)
 1. Bump version in both `pyproject.toml` and `core/config.py` (`VERSION`).

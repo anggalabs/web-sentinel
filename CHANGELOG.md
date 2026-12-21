@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 
 ## [Unreleased]
 
+## [5.8.0] - 2026-12-22 — Real-World Benchmark Tuning, GraphQL Arg-Aware AuthZ, Multi-Step/Replay Auth & Web UI
+
 ### Added
 - **GraphQL Field-Argument-Aware AuthZ Probing (`modules/api_audit.py`, `modules/auth_audit.py`)**:
   - Extended GraphQL introspection (with compact fallback) to capture root query arguments (`NON_NULL`/`LIST`/`ENUM`/`INPUT_OBJECT`), return types, and preferred scalar subfields (`query_details`).
@@ -24,6 +26,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
   - Added `swagger-ui-express` embedded `"swaggerDoc"` OpenAPI parsing from `/api-docs/swagger-ui-init.js`.
   - Added passive **Open Directory Listing** detection (`CWE-548`) and nested-parenthesis SQL error probe (`'))`).
   - Added JSON identity-conflict guard (`_json_identities_conflict`) in cross-account differential & GraphQL AuthZ replay, cookieless `Set-Cookie` SameSite observation in `audit_csrf`, token-boundary snapping in `core/baseline.py` `_common_prefix` to eliminate volatile-token prefix over-fitting, and fixed `core/knowledge.py` match precedence so `CWE-347`/`CWE-384`/`CWE-613` are not shadowed by `CWE-284`.
+
+### Verification
+- `156/156 tests OK` (added `tests/test_v58_realworld_gql_replay_webui.py`), `63/63 templates valid`, `accuracy_benchmark.py` `100% Precision / 100% Recall / 100% Trap Suppression`, `realworld_benchmark.py` `100% Precision / 100% Recall / 100% Trap Suppression` (offline all suites + live Docker OWASP Juice Shop v20.5.0), `0 ResourceWarnings`, Python 3.8 AST OK.
 
 ## [5.7.0] - 2026-12-13 — Scan-Result Quality Phase 2 (GraphQL AuthZ, Active CSRF, BFLA Deepening & DAST Reflection Verification)
 
