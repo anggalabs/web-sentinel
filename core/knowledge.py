@@ -208,6 +208,34 @@ KB = {
             "https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html",
         ],
     },
+    "jwks private key": {
+        "cwe": "CWE-321",
+        "owasp": "A02:2021 Cryptographic Failures",
+        "owasp_api": "API2:2023 Broken Authentication",
+        "asvs": "V6.4.1",
+        "cvss_score": 9.8,
+        "remediation": (
+            "Hapus segera kunci privat (d/p/q/dp/dq/qi) dan kunci simetris (kty=oct / k) dari endpoint JWKS publik. "
+            "Publikasikan hanya parameter kunci publik (n/e atau x/y) dan rotasi seluruh signing key terkait."
+        ),
+        "references": [
+            "https://datatracker.ietf.org/doc/html/rfc7517",
+        ],
+    },
+    "oauth oidc": {
+        "cwe": "CWE-287",
+        "owasp": "A07:2021 Identification and Authentication Failures",
+        "owasp_api": "API2:2023 Broken Authentication",
+        "asvs": "V3.5.2",
+        "cvss_score": 6.5,
+        "remediation": (
+            "Gunakan Authorization Code Flow dengan PKCE (S256) sesuai OAuth 2.1 / RFC 9700, nonaktifkan "
+            "Implicit Flow & ROPC grant, tolak alg=none, dan pastikan seluruh endpoint OAuth/OIDC memakai HTTPS."
+        ),
+        "references": [
+            "https://datatracker.ietf.org/doc/html/rfc9700",
+        ],
+    },
     "open redirect": {
         "cwe": "CWE-601",
         "owasp": "A01:2021 Broken Access Control",
@@ -467,6 +495,8 @@ _MATCH_ORDER = [
     ("xxe", ("xxe", "xml external entity")),
     ("bola", ("bola", "idor", "object level authorization")),
     ("bfla", ("bfla", "function level authorization", "write method without authorization")),
+    ("jwks private key", ("jwks", "private or symmetric key material")),
+    ("oauth oidc", ("oauth", "oidc", "pkce", "implicit flow", "ropc")),
     ("jwt hygiene", ("jwt", "json web token")),
     ("session fixation", ("session fixation", "session id not rotated")),
     ("session replay", ("session expiration", "session replay", "token replay", "post-logout")),

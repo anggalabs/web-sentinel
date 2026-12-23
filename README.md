@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-5.8.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.9.0-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -79,10 +79,12 @@ on Linux, macOS, Windows, and Termux (Android).
   flagging permissive CSP/HSTS/XFO values and cross-referencing JS libraries & server banners
   against OSV.dev.
 - **Concurrent spider, API & SPA crawler** seeded from `robots.txt`/`sitemap.xml`, parsing links,
-  forms (with passive anti-CSRF checks), external JS, exposed source maps (`.js.map`),
-  hardcoded secrets (with Shannon entropy filtering), hidden query parameters (Arjun-style
-  mining), **OpenAPI/Swagger schemas**, **GraphQL deep audit** (introspection, field
-  suggestions, batching), and optional **Playwright SPA rendering** (`--spa`) + DOM sink checks.
+  forms (with passive anti-CSRF checks), external JS & **lazy-loaded SPA chunks** (Next.js
+  `_next/static/chunks`, Vite `modulepreload` / dynamic `import()`, Webpack `*.chunk.js`),
+  exposed source maps (`.js.map`), hardcoded secrets (with Shannon entropy filtering), hidden
+  query parameters (Arjun-style mining), **OpenAPI/Swagger schemas**, **GraphQL deep audit**
+  (introspection, field suggestions, batching, alias-limit & cyclic query-depth checks), and
+  optional **Playwright SPA rendering** (`--spa`) + DOM sink checks.
 - **Sensitive-file & directory fuzzing** with Soft-404 calibration and connection pooling.
 - **Misconfiguration audit**: CORS reflection, clickjacking protection, and risky HTTP
   methods (`OPTIONS`/`TRACE`).
@@ -105,14 +107,15 @@ on Linux, macOS, Windows, and Termux (Android).
   - **OS command injection** (time-based)
   - **SSRF (Cloud IMDSv1 + OAST Blind SSRF)** & **OAST Blind XXE** (`--oast-listen` / `--oast-url`)
   - Fast checks run concurrently; blind/time-based tests remain sequential and re-confirmed.
-- **Authentication, JWT & Access Control** (Module 12 + `core/auth.py`): declarative auth
+- **Authentication, JWT, OAuth2/OIDC & Access Control** (Module 12 + `core/auth.py`): declarative auth
   profiles (`headers`, `basic`, `bearer`, `form_login`, `json_login`, `multi_step`) with pre-login CSRF
   extraction & auto-`401` refresh, passive + **active JWT verification** (`alg:none`/tampered
-  signature replay, `jwk`/`jku`/`x5u`), multi-context differential replay, **cross-account
-  BOLA/IDOR**, optional **BFLA** write-method checks (`--authz-write-probes`), **GraphQL argument-aware
-  access-control differential** (read-only query replay with primary ID harvesting), **active CSRF
-  verification** (SameSite hygiene + opt-in `--csrf-verify`), and isolated **Session Fixation &
-  Post-Logout Replay** checks (`--session-replay`).
+  signature replay, `jwk`/`jku`/`x5u`), passive **OAuth2 / OIDC Discovery & JWKS hygiene**
+  (`alg:none`, Implicit Flow, PKCE `S256`/`plain`, cleartext endpoints, private/symmetric JWK leaks),
+  multi-context differential replay, **cross-account BOLA/IDOR**, optional **BFLA** write-method checks
+  (`--authz-write-probes`), **GraphQL argument & nested-field access-control differential** (read-only
+  query replay with primary ID harvesting), **active CSRF verification** (SameSite hygiene + opt-in
+  `--csrf-verify`), and isolated **Session Fixation & Post-Logout Replay** checks (`--session-replay`).
 
 ### Reporting, Persistence & Extensibility
 - Executive reports in **Markdown, JSON, HTML, SARIF 2.1.0, JUnit XML, and formula-safe CSV**

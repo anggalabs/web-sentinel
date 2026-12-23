@@ -347,23 +347,32 @@ def verify_jwt_active(
     return findings, tested
 
 
-def _extract_ids_from_json(obj) -> list:
+def _extract_ids_from_json(obj, preferred_keys=None) -> list:
     ids = []
+    pref = []
+    for pk in (preferred_keys or ()):
+        s = str(pk or "").strip()
+        if s and s not in pref:
+            pref.append(s)
+    key_order = tuple(pref) + tuple(k for k in _ID_JSON_KEYS if k not in pref)
+
     if isinstance(obj, dict):
-        for k in _ID_JSON_KEYS:
-            val = obj.get(k)
+        # Match exact or case-insensitive preferred/standard identifier keys
+        lower_map = {str(k).lower(): v for k, v in obj.items()}
+        for k in key_order:
+            val = obj.get(k) if k in obj else lower_map.get(str(k).lower())
             if isinstance(val, (int, str)) and str(val).strip():
                 s = str(val).strip()
-                if s not in ids and len(s) <= 48:
+                if s not in ids and len(s) <= 64:
                     ids.append(s)
         for v in obj.values():
             if isinstance(v, (dict, list)) and len(ids) < 6:
-                for sub_id in _extract_ids_from_json(v):
+                for sub_id in _extract_ids_from_json(v, preferred_keys=preferred_keys):
                     if sub_id not in ids:
                         ids.append(sub_id)
     elif isinstance(obj, list):
         for elem in obj[:5]:
-            for sub_id in _extract_ids_from_json(elem):
+            for sub_id in _extract_ids_from_json(elem, preferred_keys=preferred_keys):
                 if sub_id not in ids:
                     ids.append(sub_id)
     return ids[:5]
@@ -377,6 +386,8 @@ def _harvest_object_urls(
     cancel_event=None,
 ) -> list:
     """Collect concrete object-level resource URLs (from URL IDs & parent API collections)."""
+    from urllib.parse import quote as _url_quote
+
     object_urls = []
     seen = set()
 
@@ -415,8 +426,8 @@ def _harvest_object_urls(
             resp = primary_session.request("GET", collection_url, follow_redirects=False, allow_reauth=False)
             if resp["status"] == 200 and resp.get("body", "").lstrip().startswith(("{", "[")):
                 data = json.loads(resp["body"])
-                for item_id in _extract_ids_from_json(data)[:3]:
-                    _add(f"{collection_url}/{item_id}")
+                for item_id in _extract_ids_from_json(data, preferred_keys=(p_name,))[:3]:
+                    _add(f"{collection_url}/{_url_quote(str(item_id), safe='')}")
         except ScanCancelled:
             raise
         except Exception:
@@ -658,14 +669,26 @@ def _gql_build_probe_queries(field_spec: dict, seed_ids: list = None) -> list:
         return []
     args = field_spec.get("args") or []
     scalars = [str(s) for s in (field_spec.get("scalar_fields") or []) if s]
+    nested_parts = []
+    for nf in (field_spec.get("nested_fields") or [])[:2]:
+        if isinstance(nf, dict) and nf.get("name") and nf.get("scalars"):
+            sub_sels = [str(s) for s in nf["scalars"][:4] if s]
+            if sub_sels:
+                nested_parts.append(f"{nf['name']} {{ {' '.join(sub_sels)} }}")
     rkind = str(field_spec.get("return_kind") or "").upper()
     args_clause = _gql_build_args_clause(args, seed_ids=seed_ids, include_optional_id=True)
     call = f"{fname}{args_clause}"
 
     queries = []
+    combined_sel = ""
+    if nested_parts and (not scalars or len(scalars) < 4):
+        combined_sel = " ".join(scalars[:4] + nested_parts)
+        queries.append((f"{{ {call} {{ {combined_sel} }} }}", args_clause))
     if scalars:
         sel = " ".join(scalars[:6])
         queries.append((f"{{ {call} {{ {sel} }} }}", args_clause))
+        queries.append((f"{{ {call} {{ __typename }} }}", args_clause))
+    elif combined_sel:
         queries.append((f"{{ {call} {{ __typename }} }}", args_clause))
     elif rkind in ("SCALAR", "ENUM"):
         queries.append((f"{{ {call} }}", args_clause))
@@ -675,7 +698,9 @@ def _gql_build_probe_queries(field_spec: dict, seed_ids: list = None) -> list:
 
     # If we added an optional ID arg (no required args), also allow a zero-arg fallback
     if args_clause and not any(a.get("required") for a in args):
-        if scalars:
+        if combined_sel:
+            queries.append((f"{{ {fname} {{ {combined_sel} }} }}", ""))
+        elif scalars:
             queries.append((f"{{ {fname} {{ {' '.join(scalars[:6])} }} }}", ""))
         else:
             queries.append((f"{{ {fname} }}", ""))
@@ -1525,6 +1550,272 @@ def audit_session_replay(
     return findings, tested
 
 
+# =====================================================================================
+# Passive OAuth2 / OIDC & JWKS Security Hygiene Audit (Non-Destructive GET Only)
+# =====================================================================================
+
+_OIDC_DISCOVERY_PATHS = (
+    "/.well-known/openid-configuration",
+    "/.well-known/oauth-authorization-server",
+)
+_OIDC_ENDPOINT_KEYS = (
+    "authorization_endpoint",
+    "token_endpoint",
+    "jwks_uri",
+    "userinfo_endpoint",
+    "revocation_endpoint",
+    "introspection_endpoint",
+)
+_JWK_PRIVATE_FIELDS = ("d", "p", "q", "dp", "dq", "qi", "k", "oth")
+
+
+def _audit_jwks_doc(jwks: dict, jwks_url: str) -> list:
+    """Inspect a parsed JWKS JSON document for exposed private/symmetric keys or kid collisions."""
+    findings = []
+    keys = jwks.get("keys") if isinstance(jwks, dict) else None
+    if not isinstance(keys, list) or not keys:
+        return findings
+
+    leaked_priv = []
+    kids = []
+    for idx, key in enumerate(keys[:50]):
+        if not isinstance(key, dict):
+            continue
+        kty = str(key.get("kty") or "").strip().lower()
+        kid = str(key.get("kid") or "").strip()
+        if kid:
+            kids.append(kid)
+        priv_cols = [f for f in _JWK_PRIVATE_FIELDS if key.get(f) not in (None, "")]
+        if kty == "oct" or priv_cols:
+            tag = f"key[{idx}]" + (f" (kid={kid})" if kid else "")
+            reason = f"kty={kty}" if kty == "oct" else f"fields={','.join(priv_cols[:4])}"
+            leaked_priv.append(f"{tag}: {reason}")
+
+    if leaked_priv:
+        findings.append({
+            "name": "Private or Symmetric Key Material Exposed in Public JWKS",
+            "severity": "CRITICAL",
+            "url": jwks_url,
+            "confidence": "confirmed",
+            "evidence": (
+                f"Public JWKS exposes private/symmetric key parameters ({'; '.join(leaked_priv[:3])}); "
+                "anyone can forge signed tokens until keys are rotated."
+            ),
+            "poc_curl": build_curl_reproducer("GET", jwks_url),
+        })
+
+    if len(kids) > 1 and len(set(kids)) < len(kids):
+        dupes = sorted({k for k in kids if kids.count(k) > 1})
+        findings.append({
+            "name": "Duplicate Key IDs ('kid') in Public JWKS",
+            "severity": "LOW",
+            "url": jwks_url,
+            "confidence": "firm",
+            "evidence": (
+                f"JWKS publishes duplicate 'kid' value(s): {', '.join(dupes[:4])}; "
+                "use unique key IDs to prevent verification ambiguity."
+            ),
+            "poc_curl": build_curl_reproducer("GET", jwks_url),
+        })
+
+    return findings
+
+
+def audit_oauth_oidc(
+    session: PersistentSession,
+    base_url: str,
+    cancel_event=None,
+) -> tuple:
+    """Passively discover OAuth2 / OIDC metadata & JWKS and audit against RFC 9700 / OAuth 2.1 hygiene.
+
+    Performs read-only GET probes against `.well-known/openid-configuration`,
+    `.well-known/oauth-authorization-server`, and advertised / default `jwks.json`.
+    Returns (findings, checked_urls).
+    """
+    findings = []
+    checked = []
+    parsed_base = urlparse(base_url)
+    origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
+    hdrs = {"Accept": "application/json"}
+
+    seen_metadata_hashes = set()
+    jwks_urls = []
+
+    for path in _OIDC_DISCOVERY_PATHS:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        disc_url = urljoin(origin + "/", path.lstrip("/"))
+        try:
+            resp = session.request("GET", disc_url, headers=hdrs, follow_redirects=False, allow_reauth=False)
+        except ScanCancelled:
+            raise
+        except Exception:
+            continue
+        if resp["status"] != 200 or not (resp.get("body") or "").lstrip().startswith("{"):
+            continue
+        try:
+            meta = json.loads(resp["body"])
+        except Exception:
+            continue
+        if not isinstance(meta, dict):
+            continue
+        if not any(k in meta for k in ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri")):
+            continue
+
+        checked.append(disc_url)
+        sig = json.dumps(meta, sort_keys=True, default=str)
+        if sig in seen_metadata_hashes:
+            continue
+        seen_metadata_hashes.add(sig)
+
+        # 1. alg:none advertised in OIDC signing algorithm lists
+        alg_fields = (
+            "id_token_signing_alg_values_supported",
+            "userinfo_signing_alg_values_supported",
+            "token_endpoint_auth_signing_alg_values_supported",
+        )
+        none_fields = [
+            af for af in alg_fields
+            if isinstance(meta.get(af), list) and any(str(a).strip().lower() == "none" for a in meta[af])
+        ]
+        if none_fields:
+            findings.append({
+                "name": "OIDC Discovery Advertises Unsigned JWT Algorithm ('none')",
+                "severity": "CRITICAL",
+                "url": disc_url,
+                "confidence": "confirmed",
+                "evidence": f"OIDC metadata lists 'none' in {', '.join(none_fields)}; disable unsigned token algorithms.",
+                "poc_curl": build_curl_reproducer("GET", disc_url),
+            })
+
+        # 2. Legacy Implicit Flow enabled (response_types_supported contains 'token')
+        resp_types = [str(rt).strip().lower() for rt in (meta.get("response_types_supported") or []) if rt]
+        implicit_types = [rt for rt in resp_types if "token" in rt.split()]
+        if implicit_types:
+            findings.append({
+                "name": "OAuth2 / OIDC Legacy Implicit Flow Enabled",
+                "severity": "MEDIUM",
+                "url": disc_url,
+                "confidence": "confirmed",
+                "evidence": (
+                    f"Discovery advertises deprecated implicit response_type(s): {', '.join(implicit_types[:4])}. "
+                    "Migrate to Authorization Code Flow with PKCE (RFC 9700 / OAuth 2.1)."
+                ),
+                "poc_curl": build_curl_reproducer("GET", disc_url),
+            })
+
+        # 3. PKCE S256 support / plain method check (when authorization code flow is enabled)
+        supports_code = any("code" in rt.split() for rt in resp_types) or bool(meta.get("authorization_endpoint"))
+        pkce_methods = meta.get("code_challenge_methods_supported")
+        if supports_code:
+            if not isinstance(pkce_methods, list) or not pkce_methods:
+                findings.append({
+                    "name": "OAuth2 / OIDC Missing PKCE Support Advertisement",
+                    "severity": "MEDIUM",
+                    "url": disc_url,
+                    "confidence": "firm",
+                    "evidence": (
+                        "Authorization server omits 'code_challenge_methods_supported'; "
+                        "enforce PKCE with S256 to protect authorization codes against interception."
+                    ),
+                    "poc_curl": build_curl_reproducer("GET", disc_url),
+                })
+            else:
+                norm_pkce = [str(m).strip().lower() for m in pkce_methods if m]
+                if "s256" not in norm_pkce:
+                    findings.append({
+                        "name": "OAuth2 / OIDC Weak PKCE Policy (S256 Not Supported)",
+                        "severity": "MEDIUM",
+                        "url": disc_url,
+                        "confidence": "confirmed",
+                        "evidence": f"code_challenge_methods_supported={pkce_methods} omits S256.",
+                        "poc_curl": build_curl_reproducer("GET", disc_url),
+                    })
+                elif "plain" in norm_pkce:
+                    findings.append({
+                        "name": "OAuth2 / OIDC Weak PKCE 'plain' Method Allowed",
+                        "severity": "LOW",
+                        "url": disc_url,
+                        "confidence": "confirmed",
+                        "evidence": (
+                            f"code_challenge_methods_supported={pkce_methods} permits downgrade to 'plain'; "
+                            "restrict PKCE strictly to 'S256'."
+                        ),
+                        "poc_curl": build_curl_reproducer("GET", disc_url),
+                    })
+
+        # 4. Cleartext HTTP endpoints advertised under an HTTPS issuer
+        issuer = str(meta.get("issuer") or "").strip()
+        is_https_issuer = issuer.lower().startswith("https://") or parsed_base.scheme.lower() == "https"
+        if is_https_issuer:
+            cleartext_eps = []
+            for ek in _OIDC_ENDPOINT_KEYS:
+                ev = str(meta.get(ek) or "").strip()
+                if ev.lower().startswith("http://"):
+                    cleartext_eps.append(f"{ek}={ev}")
+            if cleartext_eps:
+                findings.append({
+                    "name": "OAuth2 / OIDC Cleartext HTTP Endpoint on HTTPS Issuer",
+                    "severity": "HIGH",
+                    "url": disc_url,
+                    "confidence": "confirmed",
+                    "evidence": f"HTTPS issuer advertises cleartext endpoint(s): {', '.join(cleartext_eps[:3])}.",
+                    "cwe": "CWE-319",
+                    "poc_curl": build_curl_reproducer("GET", disc_url),
+                })
+
+        # 5. Deprecated ROPC ('password') grant enabled
+        grants = [str(g).strip().lower() for g in (meta.get("grant_types_supported") or []) if g]
+        if "password" in grants:
+            findings.append({
+                "name": "OAuth2 Legacy Password (ROPC) Grant Enabled",
+                "severity": "LOW",
+                "url": disc_url,
+                "confidence": "confirmed",
+                "evidence": (
+                    "grant_types_supported includes deprecated 'password' (ROPC) grant; "
+                    "disable per RFC 9700 / OAuth 2.1 to avoid raw credential handling by clients."
+                ),
+                "poc_curl": build_curl_reproducer("GET", disc_url),
+            })
+
+        jwks_uri = str(meta.get("jwks_uri") or "").strip()
+        if jwks_uri and jwks_uri not in jwks_urls:
+            # Stay on the same host (avoid SSRF to unrelated third-party hosts during passive audit)
+            jp = urlparse(jwks_uri)
+            if not jp.netloc or (jp.hostname or "").lower() == (parsed_base.hostname or "").lower():
+                jwks_urls.append(jwks_uri if jp.scheme else urljoin(origin + "/", jwks_uri.lstrip("/")))
+
+    default_jwks = urljoin(origin + "/", ".well-known/jwks.json")
+    if default_jwks not in jwks_urls:
+        jwks_urls.append(default_jwks)
+
+    seen_jwks_hashes = set()
+    for jwks_url in jwks_urls[:2]:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        try:
+            jresp = session.request("GET", jwks_url, headers=hdrs, follow_redirects=False, allow_reauth=False)
+        except ScanCancelled:
+            raise
+        except Exception:
+            continue
+        if jresp["status"] == 200 and (jresp.get("body") or "").lstrip().startswith("{"):
+            try:
+                jdoc = json.loads(jresp["body"])
+            except Exception:
+                continue
+            if isinstance(jdoc, dict) and isinstance(jdoc.get("keys"), list):
+                jsig = json.dumps(jdoc, sort_keys=True, default=str)
+                if jsig in seen_jwks_hashes:
+                    continue
+                seen_jwks_hashes.add(jsig)
+                checked.append(jwks_url)
+                findings.extend(_audit_jwks_doc(jdoc, jwks_url))
+
+    return findings, checked
+
+
 def run_auth_audit(
     target_url: str,
     primary_session: PersistentSession = None,
@@ -1543,7 +1834,7 @@ def run_auth_audit(
     timeout: float = DEFAULT_TIMEOUT,
     cancel_event=None,
 ) -> dict:
-    """Main runner for Module 12: JWT Hygiene, Active JWT Proof, BOLA/IDOR, GraphQL AuthZ, CSRF & Session Replay."""
+    """Main runner for Module 12: JWT Hygiene, Active JWT Proof, OAuth2/OIDC/JWKS, BOLA/IDOR, GraphQL AuthZ, CSRF & Session Replay."""
     target_url = normalize_url(target_url)
     print_info(f"Auditing Authentication, JWT Hygiene & Access Control on: {Colors.BOLD}{target_url}{Colors.RESET}")
 
@@ -1555,6 +1846,7 @@ def run_auth_audit(
     gql_tested_count = 0
     csrf_tested = []
     replay_tested = []
+    oidc_checked = []
     auth_enforcing_urls = []
 
     with managed_session(primary_session, timeout=timeout, proxy_url=proxy, cancel_event=cancel_event) as p_sess:
@@ -1635,6 +1927,10 @@ def run_auth_audit(
         elif not has_primary_auth:
             print_info("No primary auth headers/profile active — skipping differential access-control replay.")
 
+        # Passive OAuth2 / OIDC Discovery & JWKS Security Hygiene Audit (non-destructive GET)
+        oidc_findings, oidc_checked = audit_oauth_oidc(p_sess, target_url, cancel_event=cancel_event)
+        findings.extend(oidc_findings)
+
         # CSRF hygiene (SameSite) + optional active anti-CSRF enforcement probe (v5.7.0)
         csrf_findings, csrf_tested = audit_csrf(
             p_sess,
@@ -1697,14 +1993,15 @@ def run_auth_audit(
     else:
         print_success(
             f"Auth audit complete ({jwt_checked} JWT checked, {jwt_active_tested} active JWT probes, "
-            f"{len(diff_tested)} endpoints replayed, {len(bola_tested)} BOLA probes, "
-            f"{gql_tested_count} GraphQL AuthZ probes, {len(csrf_tested)} CSRF probes, "
-            f"{len(replay_tested)} session replay checks): no issues flagged."
+            f"{len(oidc_checked)} OIDC/JWKS docs, {len(diff_tested)} endpoints replayed, "
+            f"{len(bola_tested)} BOLA probes, {gql_tested_count} GraphQL AuthZ probes, "
+            f"{len(csrf_tested)} CSRF probes, {len(replay_tested)} session replay checks): no issues flagged."
         )
 
     return {
         "jwt_tokens_checked": jwt_checked,
         "jwt_active_tested": jwt_active_tested,
+        "oauth_oidc_checked": len(oidc_checked),
         "differential_endpoints_tested": len(diff_tested),
         "differential_results": diff_tested,
         "bola_tested": len(bola_tested),

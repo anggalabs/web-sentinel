@@ -39,10 +39,18 @@ WS_CTOR_REGEX = re.compile(r"""new\s+WebSocket\s*\(\s*["'`](/[^"'`\s]{1,160})["'
 GRPC_METHOD_REGEX = re.compile(r"""["'`](/[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+\.[A-Z][A-Za-z0-9_]+/[A-Z][A-Za-z0-9_]+)["'`]""")
 GRPC_HINT_REGEX = re.compile(r"""application/grpc-web|grpc-web-text|GrpcWebClientBase""", re.I)
 NEXT_DATA_REGEX = re.compile(r"""<script[^>]+id=["']__NEXT_DATA__["'][^>]*>(.*?)</script>""", re.I | re.S)
+JS_CHUNK_REGEX = re.compile(
+    r"""["'`]((?:(?:/?_next/static/chunks/|static/chunks/|/assets/|/chunks/)[A-Za-z0-9_\-./]{1,160}\.m?js|/?_next/static/[A-Za-z0-9_\-]{1,64}/_(?:build|ssg)Manifest\.js|[A-Za-z0-9_\-./]{1,160}\.chunk\.m?js))(?:\?[A-Za-z0-9_\-=&%.]{0,80})?["'`]""",
+    re.I,
+)
+JS_DYNAMIC_IMPORT_REGEX = re.compile(
+    r"""\bimport\s*\(\s*(?:/\*[^*]{0,120}\*/\s*)*["'`]((?:\./|\.\./|/)[A-Za-z0-9_\-./]{1,160}\.m?js)(?:\?[A-Za-z0-9_\-=&%.]{0,80})?["'`]\s*\)""",
+    re.I,
+)
 TEMPLATE_VAR_REGEX = re.compile(r"\$\{[^}]+\}")
 _DIR_LISTING_RE = re.compile(r"<title>\s*((?:Index of /|listing directory /|Directory listing for /)[^<]{0,120})\s*</title>", re.I)
 _MIME_PREFIXES = ("/json", "/xml", "/html", "/plain", "/javascript", "/octet-stream", "/x-www-form-urlencoded", "/pdf")
-STATIC_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".mp4", ".webp", ".map", ".js")
+STATIC_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".mp4", ".webp", ".map", ".js", ".mjs")
 CSRF_FIELD_HINTS = ("csrf", "xsrf", "_token", "authenticity_token", "__requestverificationtoken", "nonce", "antiforgery")
 SITEMAP_LOC_REGEX = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.I)
 
@@ -56,13 +64,29 @@ class LinkExtractor(HTMLParser):
         self.links = set()
         self.forms = []
         self.scripts = set()
+        self.preloaded_scripts = set()
         self._current_form = None
 
     def handle_starttag(self, tag, attrs):
         attrs_dict = dict(attrs)
 
-        if tag in ("a", "link") and attrs_dict.get("href"):
+        if tag == "a" and attrs_dict.get("href"):
             self.links.add(urljoin(self.base_url, attrs_dict["href"]))
+
+        elif tag == "link" and attrs_dict.get("href"):
+            full_href = urljoin(self.base_url, attrs_dict["href"])
+            rel_tokens = set(str(attrs_dict.get("rel", "")).lower().split())
+            as_val = str(attrs_dict.get("as", "")).lower()
+            path_low = urlparse(full_href).path.lower()
+            if (
+                "modulepreload" in rel_tokens
+                or ("preload" in rel_tokens and as_val == "script")
+                or path_low.endswith((".js", ".mjs"))
+            ):
+                self.scripts.add(full_href)
+                self.preloaded_scripts.add(full_href)
+            else:
+                self.links.add(full_href)
 
         elif tag == "iframe" and attrs_dict.get("src"):
             self.links.add(urljoin(self.base_url, attrs_dict["src"]))
@@ -233,6 +257,51 @@ def extract_js_routes(text: str, base_url: str, target_domain: str) -> tuple:
     return endpoints[:120], hosts
 
 
+def extract_js_chunk_urls(text: str, base_url: str, target_domain: str) -> list:
+    """Extract lazy-loaded SPA JS chunk URLs (Next.js, Vite, Webpack, dynamic import())."""
+    if not text:
+        return []
+    parsed_base = urlparse(base_url or "")
+    origin = f"{parsed_base.scheme}://{parsed_base.netloc}" if parsed_base.scheme and parsed_base.netloc else ""
+    has_next_ctx = "/_next/" in (base_url or "") or "/_next/" in text[:200000]
+    chunks = []
+    seen = set()
+
+    candidates = []
+    candidates.extend(JS_CHUNK_REGEX.findall(text))
+    candidates.extend(JS_DYNAMIC_IMPORT_REGEX.findall(text))
+
+    for raw in candidates:
+        cand = str(raw or "").strip()
+        if not cand or cand.startswith("//") or "${" in cand or "{" in cand or "}" in cand:
+            continue
+        low_cand = cand.lower()
+        if low_cand.endswith(".map") or not low_cand.endswith((".js", ".mjs")):
+            continue
+
+        if cand.startswith("static/chunks/") and has_next_ctx and origin:
+            full = f"{origin}/_next/{cand}"
+        elif cand.startswith("_next/") and origin:
+            full = f"{origin}/{cand}"
+        else:
+            full = urljoin(base_url, cand)
+
+        parsed_full = urlparse(full)
+        if parsed_full.scheme not in ("http", "https"):
+            continue
+        if not (parsed_full.path or "").lower().endswith((".js", ".mjs")):
+            continue
+        if target_domain and not is_same_domain(full, target_domain):
+            continue
+        if full not in seen:
+            seen.add(full)
+            chunks.append(full)
+            if len(chunks) >= 30:
+                break
+
+    return chunks
+
+
 def _extract_next_data(html_body: str, page_url: str, target_domain: str) -> tuple:
     """Parse Next.js __NEXT_DATA__ JSON for hidden routes and leaked server props secrets."""
     if not html_body or "__NEXT_DATA__" not in html_body:
@@ -308,12 +377,14 @@ def _analyze_script_and_map(js_url: str, dom: str, js_resp: dict = None, map_res
         "sourcemap": None,
         "websockets": [],
         "grpc_endpoints": [],
+        "chunks": [],
     }
     if js_resp and js_resp.get("status") == 200:
         body = js_resp.get("body", "")
         eps, hosts = extract_js_routes(body, js_url, dom)
         out["endpoints"].extend(eps)
         out["hosts"].extend(hosts)
+        out["chunks"].extend(extract_js_chunk_urls(body, js_url, dom))
         ws_list, grpc_list = extract_realtime_endpoints(body, js_url, dom)
         out["websockets"].extend(ws_list)
         out["grpc_endpoints"].extend(grpc_list)
@@ -376,7 +447,7 @@ def _inspect_single_script(session: PersistentSession, js_url: str, target_domai
     except Exception:
         pass
 
-    if js_url.split("?")[0].endswith(".js"):
+    if js_url.split("?")[0].lower().endswith((".js", ".mjs")):
         map_url = js_url.split("?")[0] + ".map"
         try:
             map_resp = session.request("GET", map_url, follow_redirects=False)
@@ -399,21 +470,25 @@ def _inspect_external_scripts(
     discovered_grpc: set = None,
     discovered_params: set = None,
     parameterized_endpoints: set = None,
+    lazy_chunks_out: set = None,
     max_scripts: int = 40,
     threads: int = 8,
     cancel_event=None,
     use_async: bool = False,
 ) -> list:
-    """Concurrently fetch in-scope external JS bundles to harvest API endpoints,
-    hosts, secrets, library versions, and exposed .js.map files."""
+    """Concurrently fetch in-scope external JS bundles (plus bounded Wave 2 lazy SPA chunks)
+    to harvest API endpoints, hosts, secrets, library versions, and exposed .js.map files."""
     in_scope_scripts = [u for u in sorted(script_urls) if is_same_domain(u, target_domain)][:max_scripts]
     if not in_scope_scripts:
         return []
 
     exposed_sourcemaps = []
     seen_secret_keys = {(s["type"], s["evidence"]) for s in (exposed_secrets or [])}
+    fetched_scripts = set(in_scope_scripts)
+    wave2_chunks = []
+    seen_wave2 = set()
 
-    def _merge_script_result(js_url: str, res: dict):
+    def _merge_script_result(js_url: str, res: dict, collect_chunks: bool = False):
         if not res:
             return
         for ep in res["endpoints"]:
@@ -423,6 +498,13 @@ def _inspect_external_scripts(
                     parameterized_endpoints.add(ep)
                 if discovered_params is not None:
                     _extract_query_params(ep, discovered_params)
+        if collect_chunks:
+            for ch in res.get("chunks") or []:
+                if ch not in fetched_scripts and ch not in seen_wave2 and is_same_domain(ch, target_domain):
+                    seen_wave2.add(ch)
+                    wave2_chunks.append(ch)
+                    if lazy_chunks_out is not None:
+                        lazy_chunks_out.add(ch)
         if discovered_hosts is not None:
             for h in res.get("hosts", []):
                 discovered_hosts.add(h)
@@ -452,30 +534,17 @@ def _inspect_external_scripts(
         and not session.http2_requested
         and session.reauth_callback is None
     )
-    if can_async:
-        from core.async_http import run_async_batch
 
-        concurrency = max(12, min(int(threads or 8) * 3, 48))
-        js_specs = [{"method": "GET", "url": u, "follow_redirects": True} for u in in_scope_scripts]
-        js_resps = run_async_batch(
-            js_specs,
-            concurrency=concurrency,
-            timeout=session.timeout,
-            delay=session.delay,
-            default_headers=session.default_headers,
-            user_agent=session.user_agent,
-            telemetry=session.telemetry,
-            cancel_event=cancel_event,
-        )
-        map_entries = []
-        for idx, js_url in enumerate(in_scope_scripts):
-            if js_url.split("?")[0].endswith(".js"):
-                map_entries.append((idx, js_url.split("?")[0] + ".map"))
-        map_by_idx = {}
-        if map_entries and not (cancel_event is not None and cancel_event.is_set()):
-            map_specs = [{"method": "GET", "url": murl, "follow_redirects": False} for _, murl in map_entries]
-            map_resps = run_async_batch(
-                map_specs,
+    def _run_wave(batch_urls: list, collect_chunks: bool):
+        if not batch_urls or (cancel_event is not None and cancel_event.is_set()):
+            return
+        if can_async:
+            from core.async_http import run_async_batch
+
+            concurrency = max(12, min(int(threads or 8) * 3, 48))
+            js_specs = [{"method": "GET", "url": u, "follow_redirects": True} for u in batch_urls]
+            js_resps = run_async_batch(
+                js_specs,
                 concurrency=concurrency,
                 timeout=session.timeout,
                 delay=session.delay,
@@ -484,31 +553,56 @@ def _inspect_external_scripts(
                 telemetry=session.telemetry,
                 cancel_event=cancel_event,
             )
-            for (idx, murl), mresp in zip(map_entries, map_resps):
-                map_by_idx[idx] = (murl, mresp)
+            map_entries = []
+            for idx, js_url in enumerate(batch_urls):
+                if js_url.split("?")[0].lower().endswith((".js", ".mjs")):
+                    map_entries.append((idx, js_url.split("?")[0] + ".map"))
+            map_by_idx = {}
+            if map_entries and not (cancel_event is not None and cancel_event.is_set()):
+                map_specs = [{"method": "GET", "url": murl, "follow_redirects": False} for _, murl in map_entries]
+                map_resps = run_async_batch(
+                    map_specs,
+                    concurrency=concurrency,
+                    timeout=session.timeout,
+                    delay=session.delay,
+                    default_headers=session.default_headers,
+                    user_agent=session.user_agent,
+                    telemetry=session.telemetry,
+                    cancel_event=cancel_event,
+                )
+                for (idx, murl), mresp in zip(map_entries, map_resps):
+                    map_by_idx[idx] = (murl, mresp)
 
-        for idx, (js_url, jresp) in enumerate(zip(in_scope_scripts, js_resps)):
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            dom = target_domain or (urlparse(js_url).hostname or "")
-            murl, mresp = map_by_idx.get(idx, ("", None))
-            res = _analyze_script_and_map(js_url, dom, js_resp=jresp, map_resp=mresp, map_url=murl)
-            _merge_script_result(js_url, res)
-        return exposed_sourcemaps
+            for idx, (js_url, jresp) in enumerate(zip(batch_urls, js_resps)):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                dom = target_domain or (urlparse(js_url).hostname or "")
+                murl, mresp = map_by_idx.get(idx, ("", None))
+                res = _analyze_script_and_map(js_url, dom, js_resp=jresp, map_resp=mresp, map_url=murl)
+                _merge_script_result(js_url, res, collect_chunks=collect_chunks)
+            return
 
-    with ScanThreadPool(max_workers=min(threads, len(in_scope_scripts)), cancel_event=cancel_event) as pool:
-        futures = {pool.submit(_inspect_single_script, session, u, target_domain): u for u in in_scope_scripts}
-        for fut in as_completed(futures):
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            js_url = futures[fut]
-            try:
-                res = fut.result()
-            except ScanCancelled:
-                break
-            except Exception:
-                continue
-            _merge_script_result(js_url, res)
+        with ScanThreadPool(max_workers=min(threads, len(batch_urls)), cancel_event=cancel_event) as pool:
+            futures = {pool.submit(_inspect_single_script, session, u, target_domain): u for u in batch_urls}
+            for fut in as_completed(futures):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                js_url = futures[fut]
+                try:
+                    res = fut.result()
+                except ScanCancelled:
+                    break
+                except Exception:
+                    continue
+                _merge_script_result(js_url, res, collect_chunks=collect_chunks)
+
+    _run_wave(in_scope_scripts, collect_chunks=True)
+
+    remaining_budget = max(0, min(15, int(max_scripts or 40) - len(in_scope_scripts)))
+    if wave2_chunks and remaining_budget > 0:
+        wave2_batch = wave2_chunks[:remaining_budget]
+        print_info(f"Expanding {len(wave2_batch)} lazy-loaded SPA JS chunk(s) (Next.js/Vite/Webpack)...")
+        _run_wave(wave2_batch, collect_chunks=False)
 
     return exposed_sourcemaps
 
@@ -548,6 +642,7 @@ def run_web_crawler(
     csrf_issues = []
     seen_csrf_actions = set()
     discovered_scripts = set()
+    lazy_chunks_discovered = set()
     discovered_hosts = set()
     discovered_websockets = set()
     discovered_grpc = set()
@@ -667,6 +762,13 @@ def run_web_crawler(
 
                 for sc in extractor.scripts:
                     discovered_scripts.add(sc)
+                for pre_sc in extractor.preloaded_scripts:
+                    if is_same_domain(pre_sc, target_domain):
+                        lazy_chunks_discovered.add(pre_sc)
+                for chunk_u in extract_js_chunk_urls(body, final_url, target_domain):
+                    if chunk_u not in discovered_scripts:
+                        lazy_chunks_discovered.add(chunk_u)
+                        discovered_scripts.add(chunk_u)
 
                 for link in extractor.links:
                     link_clean = link.split("#")[0]
@@ -767,11 +869,14 @@ def run_web_crawler(
             discovered_grpc=discovered_grpc,
             discovered_params=discovered_params,
             parameterized_endpoints=parameterized_endpoints,
+            lazy_chunks_out=lazy_chunks_discovered,
             max_scripts=max_scripts,
             threads=threads,
             cancel_event=cancel_event,
             use_async=can_async,
         )
+        for ch in lazy_chunks_discovered:
+            discovered_scripts.add(ch)
 
     print_success(f"Crawling complete: Inspected {len(visited)} pages & {len(discovered_scripts)} JS references.")
     print_info(
@@ -840,6 +945,7 @@ def run_web_crawler(
         "forms": discovered_forms,
         "csrf_issues": csrf_issues,
         "scripts": sorted(discovered_scripts),
+        "lazy_chunks_discovered": len(lazy_chunks_discovered),
         "discovered_hosts": sorted(discovered_hosts),
         "websocket_endpoints": sorted(discovered_websockets),
         "insecure_websockets": insecure_ws,

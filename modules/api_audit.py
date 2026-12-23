@@ -478,19 +478,15 @@ def _extract_gql_query_details(schema: dict) -> list:
                 "input_fields": input_fields,
             })
 
-        rtinfo = _unwrap_gql_type(fld.get("type")) if fld.get("type") else {"name": "", "kind": "", "required": False, "is_list": False}
-        scalar_fields = []
-        if rtinfo["kind"] in ("OBJECT", "INTERFACE") and rtinfo["name"] in types_by_name:
-            obj_fields = types_by_name[rtinfo["name"]].get("fields") or []
+        def _collect_scalars(type_def: dict) -> list:
             preferred = []
             other = []
-            for sf in obj_fields:
+            for sf in (type_def.get("fields") or []):
                 if not isinstance(sf, dict) or not sf.get("name"):
                     continue
                 sf_name = str(sf["name"])
                 if sf_name.startswith("__"):
                     continue
-                # Skip subfields that themselves require arguments
                 sf_args = sf.get("args") or []
                 if any(
                     isinstance(a, dict) and str((a.get("type") or {}).get("kind") or "").upper() == "NON_NULL"
@@ -503,7 +499,33 @@ def _extract_gql_query_details(schema: dict) -> list:
                         preferred.append(sf_name)
                     else:
                         other.append(sf_name)
-            scalar_fields = (preferred + other)[:6]
+            return (preferred + other)[:6]
+
+        rtinfo = _unwrap_gql_type(fld.get("type")) if fld.get("type") else {"name": "", "kind": "", "required": False, "is_list": False}
+        scalar_fields = []
+        nested_fields = []
+        if rtinfo["kind"] in ("OBJECT", "INTERFACE") and rtinfo["name"] in types_by_name:
+            tdef = types_by_name[rtinfo["name"]]
+            scalar_fields = _collect_scalars(tdef)
+            for sf in (tdef.get("fields") or []):
+                if len(nested_fields) >= 2:
+                    break
+                if not isinstance(sf, dict) or not sf.get("name"):
+                    continue
+                sf_name = str(sf["name"])
+                if sf_name.startswith("__"):
+                    continue
+                sf_args = sf.get("args") or []
+                if any(
+                    isinstance(a, dict) and str((a.get("type") or {}).get("kind") or "").upper() == "NON_NULL"
+                    for a in sf_args
+                ):
+                    continue
+                sf_type = _unwrap_gql_type(sf.get("type")) if sf.get("type") else {"kind": "", "name": ""}
+                if sf_type["kind"] in ("OBJECT", "INTERFACE") and sf_type["name"] in types_by_name:
+                    sub_scalars = _collect_scalars(types_by_name[sf_type["name"]])
+                    if sub_scalars:
+                        nested_fields.append({"name": sf_name, "scalars": sub_scalars[:4]})
 
         details.append({
             "name": fname,
@@ -511,25 +533,95 @@ def _extract_gql_query_details(schema: dict) -> list:
             "return_type": rtinfo["name"],
             "return_kind": rtinfo["kind"],
             "scalar_fields": scalar_fields,
+            "nested_fields": nested_fields,
         })
         if len(details) >= 40:
             break
     return details
 
 
+def _build_gql_depth_probe(schema: dict, target_depth: int = 8) -> str:
+    """Build a bounded read-only GraphQL query of depth `target_depth` on a cyclic schema reference."""
+    types = [t for t in (schema.get("types") or []) if isinstance(t, dict) and t.get("name")]
+    types_by_name = {t["name"]: t for t in types}
+    q_type = schema.get("queryType") or {}
+    root_fields = q_type.get("fields") or []
+    if not root_fields and q_type.get("name") in types_by_name:
+        root_fields = types_by_name[q_type["name"]].get("fields") or []
+
+    def _has_required_arg(fld: dict) -> bool:
+        return any(
+            isinstance(a, dict) and str((a.get("type") or {}).get("kind") or "").upper() == "NON_NULL"
+            for a in (fld.get("args") or [])
+        )
+
+    def _object_edges(type_name: str) -> list:
+        tdef = types_by_name.get(type_name) or {}
+        edges = []
+        for sf in (tdef.get("fields") or []):
+            if not isinstance(sf, dict) or not sf.get("name"):
+                continue
+            sf_name = str(sf["name"])
+            if sf_name.startswith("__") or _has_required_arg(sf):
+                continue
+            sft = _unwrap_gql_type(sf.get("type")) if sf.get("type") else {"kind": "", "name": ""}
+            if sft["kind"] in ("OBJECT", "INTERFACE") and sft["name"] in types_by_name:
+                edges.append((sf_name, sft["name"]))
+        return edges
+
+    for rf in root_fields:
+        if not isinstance(rf, dict) or not rf.get("name") or str(rf["name"]).startswith("__"):
+            continue
+        if _has_required_arg(rf):
+            continue
+        rt = _unwrap_gql_type(rf.get("type")) if rf.get("type") else {"kind": "", "name": ""}
+        if rt["kind"] not in ("OBJECT", "INTERFACE") or rt["name"] not in types_by_name:
+            continue
+        start_type = rt["name"]
+        cycle_fields = []
+        # Check self-cycle (A -> A) or 2-step cycle (A -> B -> A)
+        edges_a = _object_edges(start_type)
+        for fname_a, next_type in edges_a:
+            if next_type == start_type:
+                cycle_fields = [fname_a]
+                break
+        if not cycle_fields:
+            for fname_a, type_b in edges_a:
+                for fname_b, back_type in _object_edges(type_b):
+                    if back_type == start_type:
+                        cycle_fields = [fname_a, fname_b]
+                        break
+                if cycle_fields:
+                    break
+        if cycle_fields:
+            chain = [str(rf["name"])]
+            idx = 0
+            while len(chain) < max(4, int(target_depth)):
+                chain.append(cycle_fields[idx % len(cycle_fields)])
+                idx += 1
+            inner = "{ __typename }"
+            for seg in reversed(chain):
+                inner = f"{{ {seg} {inner} }}"
+            return inner
+    return ""
+
+
 def audit_graphql_endpoint(session: PersistentSession, gql_url: str) -> dict:
-    """Deep-audit a GraphQL endpoint for introspection, field suggestions, and batching."""
+    """Deep-audit a GraphQL endpoint for introspection, field suggestions, batching, alias limits, and depth limits."""
     findings = []
     info = {
         "url": gql_url,
         "introspection": False,
         "field_suggestions": False,
         "batching": False,
+        "alias_overloading": False,
+        "no_depth_limit": False,
         "types_count": 0,
         "queries": [],
         "query_details": [],
         "mutations": [],
     }
+    schema_doc = {}
     hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
 
     # 1. Introspection check (rich argument/subfield query with compact fallback)
@@ -546,6 +638,7 @@ def audit_graphql_endpoint(session: PersistentSession, gql_url: str) -> dict:
             data = json.loads(resp["body"])
             schema = ((data.get("data") or {}).get("__schema")) or {}
             if schema:
+                schema_doc = schema
                 types = schema.get("types") or []
                 q_type = schema.get("queryType") or {}
                 m_type = schema.get("mutationType") or {}
@@ -624,6 +717,61 @@ def audit_graphql_endpoint(session: PersistentSession, gql_url: str) -> dict:
         raise
     except Exception:
         pass
+
+    # 4. GraphQL Alias Limit check (10 harmless __typename aliases)
+    alias_expr = " ".join(f"a{i}:__typename" for i in range(10))
+    alias_body = json.dumps({"query": f"{{ {alias_expr} }}"})
+    try:
+        a_resp = session.request("POST", gql_url, headers=hdrs, body=alias_body, follow_redirects=False)
+        if a_resp["status"] == 200 and a_resp.get("body"):
+            a_data = json.loads(a_resp["body"])
+            if (
+                isinstance(a_data, dict)
+                and not a_data.get("errors")
+                and isinstance(a_data.get("data"), dict)
+                and all(f"a{i}" in a_data["data"] for i in range(10))
+            ):
+                info["alias_overloading"] = True
+                findings.append({
+                    "name": "GraphQL Alias Limit Not Enforced",
+                    "severity": "LOW",
+                    "url": gql_url,
+                    "confidence": "confirmed",
+                    "evidence": "GraphQL endpoint resolved 10 aliased selections in one operation without an alias-count policy.",
+                    "poc_curl": build_curl_reproducer("POST", gql_url, headers=hdrs, body=alias_body),
+                })
+    except ScanCancelled:
+        raise
+    except Exception:
+        pass
+
+    # 5. GraphQL Query Depth Limit check (bounded depth=8 on cyclic schema object)
+    if schema_doc:
+        depth_q = _build_gql_depth_probe(schema_doc, target_depth=8)
+        if depth_q:
+            depth_body = json.dumps({"query": depth_q})
+            try:
+                d_resp = session.request("POST", gql_url, headers=hdrs, body=depth_body, follow_redirects=False)
+                if d_resp["status"] == 200 and d_resp.get("body"):
+                    d_data = json.loads(d_resp["body"])
+                    if (
+                        isinstance(d_data, dict)
+                        and not d_data.get("errors")
+                        and isinstance(d_data.get("data"), dict)
+                    ):
+                        info["no_depth_limit"] = True
+                        findings.append({
+                            "name": "GraphQL Query Depth Limit Not Enforced",
+                            "severity": "MEDIUM",
+                            "url": gql_url,
+                            "confidence": "confirmed",
+                            "evidence": "GraphQL endpoint accepted a cyclic nested query at depth 8 without a max-depth guard.",
+                            "poc_curl": build_curl_reproducer("POST", gql_url, headers=hdrs, body=depth_body),
+                        })
+            except ScanCancelled:
+                raise
+            except Exception:
+                pass
 
     return {"detected": True, "info": info, "findings": findings}
 
@@ -766,6 +914,39 @@ def run_api_discovery(
                     f"(introspection={res['info']['introspection']}, batching={res['info']['batching']}, "
                     f"suggestions={res['info']['field_suggestions']})"
                 )
+
+    all_endpoints = list(dict.fromkeys(all_endpoints))
+    dedup_vectors, seen_v = [], set()
+    for v in all_vectors:
+        vk = (v.get("method"), v.get("url"), v.get("param"), v.get("content_type"))
+        if vk not in seen_v:
+            seen_v.add(vk)
+            dedup_vectors.append(v)
+    all_vectors = dedup_vectors
+
+    dedup_tpls, seen_t = [], set()
+    for t in all_templates:
+        tk = t.get("template")
+        if tk and tk not in seen_t:
+            seen_t.add(tk)
+            dedup_tpls.append(t)
+    all_templates = dedup_tpls
+
+    dedup_wops, seen_w = [], set()
+    for w in all_write_ops:
+        wk = (w.get("method"), w.get("url"))
+        if wk not in seen_w:
+            seen_w.add(wk)
+            dedup_wops.append(w)
+    all_write_ops = dedup_wops
+
+    dedup_wh, seen_wh = [], set()
+    for wh in all_webhooks:
+        whk = (wh.get("name"), wh.get("method"))
+        if whk not in seen_wh:
+            seen_wh.add(whk)
+            dedup_wh.append(wh)
+    all_webhooks = dedup_wh
 
     if specs_found or graphql_found:
         print_success(

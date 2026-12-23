@@ -175,6 +175,28 @@ def _parse_node(tokens: list, idx: int, min_indent: int):
     return _parse_dict(tokens, idx, indent)
 
 
+def _consume_multiline_scalar(tokens: list, idx: int, base_indent: int, first_val: str) -> tuple:
+    """Fold subsequent deeper-indented plain continuation lines into a YAML scalar."""
+    if not first_val or first_val.startswith(("[", "{")):
+        return first_val, idx
+    parts = [first_val]
+    while idx < len(tokens):
+        ind, content, _ = tokens[idx]
+        if ind <= base_indent:
+            break
+        if content.startswith("- ") or content == "-":
+            break
+        if _find_colon(content) != -1 and not (first_val.startswith(("'", '"')) and not first_val.endswith(first_val[0])):
+            break
+        parts.append(content.strip())
+        idx += 1
+    return " ".join(parts), idx
+
+
+def _is_block_scalar_header(val_part: str) -> bool:
+    return val_part in ("|", ">", "|-", ">-", "|+", ">+")
+
+
 def _parse_list(tokens: list, idx: int, list_indent: int):
     items = []
     while idx < len(tokens):
@@ -198,9 +220,10 @@ def _parse_list(tokens: list, idx: int, list_indent: int):
             key = str(_parse_scalar(rest[:ci])).strip()
             val_part = rest[ci + 1:].strip()
             item_dict = {}
-            if val_part in ("|", ">"):
-                item_dict[key], idx = _parse_block_scalar(tokens, idx, list_indent, folded=(val_part == ">"))
+            if _is_block_scalar_header(val_part):
+                item_dict[key], idx = _parse_block_scalar(tokens, idx, list_indent, folded=val_part.startswith(">"))
             elif val_part:
+                val_part, idx = _consume_multiline_scalar(tokens, idx, list_indent + 2, val_part)
                 item_dict[key] = _parse_scalar(val_part)
             else:
                 item_dict[key], idx = _parse_node(tokens, idx, list_indent + 2)
@@ -213,6 +236,7 @@ def _parse_list(tokens: list, idx: int, list_indent: int):
                         item_dict.update(extra)
             items.append(item_dict)
         else:
+            rest, idx = _consume_multiline_scalar(tokens, idx, list_indent, rest)
             items.append(_parse_scalar(rest))
     return items, idx
 
@@ -232,9 +256,10 @@ def _parse_dict(tokens: list, idx: int, dict_indent: int):
         key = str(_parse_scalar(content[:ci])).strip()
         val_part = content[ci + 1:].strip()
         idx += 1
-        if val_part in ("|", ">"):
-            out[key], idx = _parse_block_scalar(tokens, idx, dict_indent, folded=(val_part == ">"))
+        if _is_block_scalar_header(val_part):
+            out[key], idx = _parse_block_scalar(tokens, idx, dict_indent, folded=val_part.startswith(">"))
         elif val_part:
+            val_part, idx = _consume_multiline_scalar(tokens, idx, dict_indent, val_part)
             out[key] = _parse_scalar(val_part)
         else:
             if idx < len(tokens) and tokens[idx][0] > dict_indent:

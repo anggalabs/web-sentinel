@@ -5,6 +5,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 
 ## [Unreleased]
 
+## [5.9.0] - 2026-12-23 — OAuth2/OIDC & JWKS Audit, SPA Lazy Chunks, Deep GraphQL & Node 24 CI
+
+### Added
+- **Passive OAuth2 / OIDC Discovery & JWKS Hygiene Audit (`modules/auth_audit.py`, `core/knowledge.py`, `webui/static/app.js`)**:
+  - Automatically probes `/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server`, same-host `jwks_uri`, and `/.well-known/jwks.json` (read-only `GET`, content-hash deduplicated).
+  - Detects unsigned JWT `alg:none` advertisement (`CRITICAL`), deprecated Implicit Flow (`token` response type, `MEDIUM`), missing or weak/`plain` PKCE policies (`MEDIUM`/`LOW`), cleartext `http://` endpoints advertised under an HTTPS issuer (`HIGH`, `CWE-319`), legacy ROPC `password` grant (`LOW`), private RSA/EC or symmetric `oct` key parameters leaked in JWKS (`CRITICAL`, `CWE-321`), and duplicate `kid` collisions (`LOW`); surfaces `OIDC / JWKS` probe counts in Module 12 Web UI stats.
+- **SPA Lazy-Loaded JS Chunk Discovery (`modules/crawler.py`)**:
+  - Captures `<link rel="modulepreload">` and `<link rel="preload" as="script">` bundles plus Next.js (`/_next/static/chunks/*`, `_buildManifest.js`/`_ssgManifest.js`), Vite (`/assets/*.js`, dynamic `import()`), and Webpack (`*.chunk.m?js`) chunk references, fetching a bounded Wave 2 batch (async or threaded) to uncover routes, query parameters, secrets, and `.map` files inside code-split chunks.
+- **Deep GraphQL Auditing (`modules/api_audit.py`, `modules/auth_audit.py`)**:
+  - Added 1-level nested object subfield extraction (`nested_fields`) in GraphQL schema analysis and read-only GraphQL AuthZ query generation (e.g., `viewer { profile { id email } }`) with scalar/`__typename` fallbacks.
+  - Added non-destructive **GraphQL Alias Limit** (`10` `__typename` aliases, `LOW`) and **GraphQL Query Depth Limit** (bounded depth `8` on cyclic object schemas, `MEDIUM`) configuration checks.
+- **CI / DevSecOps Hygiene (`.github/workflows/{ci,release,docker}.yml`, `action.yml`)**:
+  - Upgraded all GitHub Actions (`checkout@v7`, `setup-python@v7`, `upload-artifact@v7`, `download-artifact@v8`, `docker/*`, `codeql-action/upload-sarif@v4`) to native Node.js 24 releases.
+  - Added `--validate-templates`, `-W error::ResourceWarning` unit tests, `benchmarks/accuracy_benchmark.py`, and `benchmarks/realworld_benchmark.py --suite all` quality gates directly into `.github/workflows/ci.yml`.
+
+### Improved (Validated Live Against VAmPI Docker)
+- **Pure-Stdlib YAML Multiline OpenAPI Parsing (`core/yaml_lite.py`)**: Added support for wrapped multi-line plain scalars and chomped block scalars (`|-`, `>-`, `|+`, `>+`), unlocking full route/parameter extraction on multi-line OpenAPI YAML specs without `PyYAML`.
+- **REST API Tuning (`modules/api_audit.py`, `modules/auth_audit.py`, `core/reporter.py`)**:
+  - Prioritized OpenAPI path-parameter names (e.g., `{book_title}`, `{username}`) during parent-collection object ID harvesting for cross-account BOLA detection.
+  - Deduplicated endpoints, DAST vectors, resource templates, write operations, and webhooks across multiple discovered spec formats (e.g., `/openapi.json` + `/openapi.yaml`).
+  - Added cross-module corroboration merging overlapping OpenAPI/Swagger and GraphQL Introspection findings on the exact same URL between `API Security Audit` and `Template Vulnerability Audit`.
+
+### Verification
+- `169/169 tests OK` (added `tests/test_v59_oidc_spa_graphql_ci.py`), `63/63 templates valid`, `accuracy_benchmark.py` `100% Precision / 100% Recall / 100% Trap Suppression`, `realworld_benchmark.py` `100% Precision / 100% Recall / 100% Trap Suppression`, live VAmPI Docker validation, `0 ResourceWarnings`, Python 3.8 AST OK.
+
 ## [5.8.0] - 2026-12-22 — Real-World Benchmark Tuning, GraphQL Arg-Aware AuthZ, Multi-Step/Replay Auth & Web UI
 
 ### Added

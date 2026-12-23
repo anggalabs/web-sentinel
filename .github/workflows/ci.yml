@@ -10,25 +10,25 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
-        python-version: "3.11"
+        python-version: "3.12"
 
-    - name: Verify Python Syntax
+    - name: Verify Python Syntax & Template Schema
       run: |
-        python3 -m py_compile sentinel.py
-        python3 -m py_compile core/*.py
-        python3 -m py_compile modules/*.py
-        python3 -m py_compile webui/*.py
-        python3 -m py_compile tests/*.py
-
-    - name: Test Help & Argument Parsing
-      run: |
-        python3 sentinel.py --help
+        python3 -m compileall -q sentinel.py core modules webui benchmarks tests scripts
+        python3 sentinel.py --version
+        python3 sentinel.py --help > /dev/null
+        python3 sentinel.py --validate-templates
 
     - name: Run Offline Unit & End-to-End Tests
       run: |
-        python3 -m unittest discover -s tests -v
+        python3 -W error::ResourceWarning -m unittest discover -s tests -v
+
+    - name: Run Scientific Accuracy & Real-World Benchmarks
+      run: |
+        python3 -W error::ResourceWarning benchmarks/accuracy_benchmark.py --min-precision 95 --min-recall 90 --no-color
+        python3 -W error::ResourceWarning benchmarks/realworld_benchmark.py --suite all --min-precision 95 --min-recall 95 --no-color

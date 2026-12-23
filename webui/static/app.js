@@ -1755,6 +1755,7 @@
         stats([
           ['JWT diperiksa', d.jwt_tokens_checked ?? 0],
           ['JWT Active Probes', d.jwt_active_tested ?? 0],
+          ['OIDC / JWKS', d.oauth_oidc_checked ?? 0],
           ['Endpoint di-replay', d.differential_endpoints_tested ?? diffs.length],
           ['BOLA/IDOR Probes', d.bola_tested ?? 0],
           ['GraphQL AuthZ', d.graphql_authz_tested ?? 0],

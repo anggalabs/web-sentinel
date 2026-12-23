@@ -120,6 +120,46 @@ def correlate_cross_module_findings(findings: list) -> list:
                     primary["detail"] = f"{detail} {note}".strip()
             merged_indices.add(idx)
 
+    # Pass 1b: Correlate overlapping OpenAPI/Swagger & GraphQL Introspection hits on the exact same URL
+    # between API Security Audit (richer schema metrics) and Template Vulnerability Audit.
+    def _schema_kind(title: str) -> str:
+        low = str(title or "").lower()
+        if ("openapi" in low or "swagger" in low) and "missing" not in low:
+            return "openapi"
+        if "graphql" in low and "introspection" in low:
+            return "graphql_introspection"
+        return ""
+
+    api_schema_by_key = {}
+    for idx, f in enumerate(findings):
+        if idx in merged_indices or f.get("module") != "API Security Audit":
+            continue
+        loc = _normalize_finding_url(f.get("location", ""))
+        kind = _schema_kind(f.get("title", ""))
+        if loc.startswith(("http://", "https://")) and kind:
+            api_schema_by_key[(loc, kind)] = idx
+
+    for idx, f in enumerate(findings):
+        if idx in merged_indices or f.get("module") != "Template Vulnerability Audit":
+            continue
+        loc = _normalize_finding_url(f.get("location", ""))
+        kind = _schema_kind(f.get("title", ""))
+        target_idx = api_schema_by_key.get((loc, kind)) if kind else None
+        if target_idx is not None and target_idx != idx:
+            primary = findings[target_idx]
+            corrob = list(primary.get("corroborated_by") or [])
+            if "Template Vulnerability Audit" not in corrob:
+                corrob.append("Template Vulnerability Audit")
+                primary["corroborated_by"] = corrob
+                primary["confidence"] = "confirmed"
+                detail = str(primary.get("detail") or "")
+                note = "[Corroborated by Template Vulnerability Audit]"
+                if note not in detail:
+                    primary["detail"] = f"{detail} {note}".strip()
+            if sev_rank.get(str(f.get("severity", "INFO")).upper(), 5) < sev_rank.get(str(primary.get("severity", "INFO")).upper(), 5):
+                primary["severity"] = f["severity"]
+            merged_indices.add(idx)
+
     # Pass 2: Deduplicate exact same (normalized_url, title) across Subdomain Deep Scan & root modules
     seen_exact = {}
     out = []
