@@ -1,0 +1,19 @@
+id: vite_dev_server_exposure
+info:
+  name: Vite Development Server Exposed
+  severity: high
+  category: Debug / Frontend Exposure
+  tags: vite,frontend,spa,debug,exposure,dsl
+  description: Vite HMR development client (/@vite/client) is reachable, indicating a non-production dev server that may expose source files and internal workspace paths.
+  classification:
+    cwe-id: CWE-489
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/@vite/client"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && (contains(body, "createHotContext") || contains(body, "@vite/env"))'
+          - 'icontains(header_value("content-type"), "javascript")'

@@ -1,0 +1,26 @@
+id: mcp_server_manifest_exposure
+info:
+  name: AI Agent / MCP Public Manifest Discovered
+  severity: info
+  category: AI / LLM Exposure
+  tags: ai,mcp,agent,api,exposure,dsl
+  description: Publicly accessible Agent Card or Model Context Protocol (MCP) manifest exposes tool schemas and capabilities; review authentication and scope boundaries.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    attack: batteringram
+    payloads:
+      endpoint:
+        - /.well-known/agent.json
+        - /.well-known/mcp.json
+        - /mcp/manifest.json
+    path:
+      - "{{BaseURL}}{{endpoint}}"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && startswith(trim(body), "{") && json_field(body, "name") != ""'
+          - 'contains_any(body, "capabilities", "tools", "skills")'
+          - '!icontains(header_value("content-type"), "text/html")'

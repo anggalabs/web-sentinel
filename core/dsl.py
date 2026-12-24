@@ -124,7 +124,7 @@ def _translate_dsl_ops(expr: str) -> str:
         out.append(ch)
         i += 1
 
-    return "".join(out)
+    return "".join(out).strip()
 
 
 def _parse_and_validate(expr: str) -> ast.Expression:

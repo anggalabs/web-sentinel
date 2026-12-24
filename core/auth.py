@@ -238,10 +238,12 @@ def _execute_multi_step_macro(
             req_headers.update(_interpolate_vars(raw_step["headers"], variables))
 
         body = None
-        if raw_step.get("body") is not None:
-            body = _interpolate_vars(str(raw_step["body"]), variables)
-        elif raw_step.get("payload") is not None or raw_step.get("credentials") is not None:
-            payload_data = _interpolate_vars(dict(raw_step.get("payload") or raw_step.get("credentials") or {}), variables)
+        raw_body = raw_step.get("body")
+        if raw_body is not None and not isinstance(raw_body, dict):
+            body = _interpolate_vars(str(raw_body), variables)
+        elif isinstance(raw_body, dict) or raw_step.get("payload") is not None or raw_step.get("credentials") is not None:
+            raw_dict = raw_body if isinstance(raw_body, dict) else (raw_step.get("payload") or raw_step.get("credentials") or {})
+            payload_data = _interpolate_vars(dict(raw_dict), variables)
             ctype = str(raw_step.get("content_type") or ("json" if raw_step.get("json") else "form")).lower()
             if "json" in ctype:
                 body = json.dumps(payload_data)
@@ -466,8 +468,16 @@ def authenticate_session(
         full_ver = verify_url if verify_url.startswith(("http://", "https://")) else urljoin(base_url, verify_url)
         try:
             vresp = session.request("GET", full_ver, follow_redirects=True, allow_reauth=False)
-            if vresp["status"] >= 400 or (verify_indicator and verify_indicator not in vresp.get("body", "")):
-                msg = f"Auth verification failed at {full_ver} (HTTP {vresp['status']})"
+            req_path = (urlparse(full_ver).path or "").lower()
+            final_path = (urlparse(vresp.get("url") or full_ver).path or "").lower()
+            redirected_to_login = (
+                final_path != req_path
+                and not any(tok in req_path for tok in ("login", "signin", "sign-in", "sign_in"))
+                and any(tok in final_path for tok in ("login", "signin", "sign-in", "sign_in"))
+            )
+            if redirected_to_login or vresp["status"] >= 400 or (verify_indicator and verify_indicator not in vresp.get("body", "")):
+                reason = f"redirected to {final_path}" if redirected_to_login else f"HTTP {vresp['status']}"
+                msg = f"Auth verification failed at {full_ver} ({reason})"
                 if not quiet:
                     print_warning(msg)
                 return {"authenticated": False, "type": ptype, "detail": msg, "tokens": []}

@@ -465,16 +465,22 @@ class Reporter:
 
         mis = modules.get("Misconfiguration Audit", {})
         if isinstance(mis, dict):
+            _mis_titles = {
+                "host_header": "Host Header Reflection (X-Forwarded-Host)",
+                "cache_control": "Cache-Control Hygiene on Authenticated Response",
+            }
             for check_name, item in mis.items():
                 if isinstance(item, dict) and item.get("vulnerable"):
                     entry = {
                         "severity": str(item.get("severity", "MEDIUM")).upper(),
                         "module": "Misconfiguration Audit",
-                        "title": check_name.replace("_", " ").title(),
+                        "title": _mis_titles.get(check_name, check_name.replace("_", " ").title()),
                         "location": self.target,
                         "detail": item.get("detail", "-"),
-                        "confidence": "confirmed",
+                        "confidence": item.get("confidence", "confirmed"),
                     }
+                    if item.get("cwe"):
+                        entry["cwe"] = item["cwe"]
                     if item.get("poc_curl"):
                         entry["poc_curl"] = item["poc_curl"]
                     findings.append(entry)

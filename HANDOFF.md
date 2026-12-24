@@ -4,29 +4,29 @@
 > Read this first at session start. Updated automatically before ending any session/turn that changes files.
 
 ## Snapshot
-- **Version / Branch**: **`v5.9.0`** released on `master` (GitHub + PyPI + GHCR Docker)
-- **Last Verified**: `2026-12-23` (`169/169 tests OK`, `63/63 templates valid`, `accuracy_benchmark 100%`, `realworld_benchmark 100%`, live VAmPI Docker validation, `0 ResourceWarnings`, Python 3.8 AST OK)
-- **Last Session**: `2026-12-23 07:18 WIB` | Agent: `Gemini (Antigravity)` | Device: `Cloud-VM-Linux`
+- **Version / Branch**: **`v5.10.0`** released on `master` (GitHub + PyPI + GHCR Docker)
+- **Last Verified**: `2026-12-24` (`176/176 tests OK`, `75/75 templates valid` incl. `40/40` under `yaml_lite`, `accuracy_benchmark 100%`, `realworld_benchmark 100%`, `0 ResourceWarnings`, Python 3.8 AST OK)
+- **Last Session**: `2026-12-24 22:17 WIB` | Agent: `Gemini (Antigravity)` | Device: `Cloud-VM-Linux`
 
-## Completed in Last Session (`v5.9.0` — OAuth2/OIDC & JWKS Audit, SPA Lazy Chunks, Deep GraphQL & Node 24 CI)
-- **Live VAmPI Docker Validation & Core Tuning** (`core/yaml_lite.py`, `modules/api_audit.py`, `modules/auth_audit.py`, `core/reporter.py`):
-  - Added multi-line wrapped plain scalar & chomped block scalar (`|-`/`>-`/`|+`/`>+`) support to pure-stdlib `yaml_lite`.
-  - Prioritized OpenAPI path-param names (`{book_title}`, `{username}`) in `_harvest_object_urls()` (3 live BOLA hits on VAmPI), deduplicated multi-spec outputs in `run_api_discovery()`, and added cross-module API↔Template corroboration for OpenAPI & GraphQL on matching URLs.
-- **Passive OAuth2 / OIDC & JWKS Hygiene Audit** (`modules/auth_audit.py`, `core/knowledge.py`, `webui/static/app.js`):
-  - Added `audit_oauth_oidc()` & `_audit_jwks_doc()` checking `alg:none`, Implicit Flow, missing/`plain` PKCE, cleartext `http://` endpoints on HTTPS issuers (`CWE-319`), ROPC `password` grant, leaked private/symmetric JWK params (`CWE-321`), and duplicate `kid`s (with JWKS content-hash dedup & Web UI Module 12 counter).
-- **SPA Lazy-Loaded JS Chunk Discovery** (`modules/crawler.py`):
-  - Captured `<link rel="modulepreload">` / `<link rel="preload" as="script">`, Next.js (`_next/static/chunks`, `_buildManifest.js`/`_ssgManifest.js`), Vite (`/assets`, dynamic `import()`), and Webpack (`*.chunk.m?js`) references with bounded Wave 2 fetching (async & threaded).
-- **Deep GraphQL Auditing** (`modules/api_audit.py`, `modules/auth_audit.py`):
-  - Added 1-level `nested_fields` extraction + GraphQL AuthZ query generation (`viewer { profile { id email } }`) plus non-destructive Alias Limit (`10` `__typename` aliases) & cyclic Query Depth Limit (`depth=8`) configuration checks.
-- **CI / DevSecOps Hygiene & Release** (`.github/workflows/{ci,release,docker}.yml`, `action.yml`, `tests/test_v59_oidc_spa_graphql_ci.py`):
-  - Upgraded all GitHub Actions to native Node.js 24 releases, added `--validate-templates` + `-W error::ResourceWarning` + `accuracy_benchmark.py` + `realworld_benchmark.py` gates in `ci.yml`, added 13 offline tests, bumped to `5.9.0`, tagged `v5.9.0`, and published to GitHub + PyPI + GHCR Docker.
+## Completed in Last Session (`v5.10.0` — WebSocket CSWSH Audit, API3 BOPLA, Host/Cache Hygiene & 75 Modern Templates)
+- **Live DVWA Validation & Core Auth/DSL Fixes** (`core/auth.py`, `core/dsl.py`):
+  - Fixed `multi_step` dict `body` form/JSON encoding and `verify_url` redirect-to-login detection (ephemeral `ws-dvwa` cleaned up).
+  - Fixed leading unary `!` whitespace bug in `core/dsl.py` `_translate_dsl_ops()`.
+- **Active RFC 6455 WebSocket Security Audit** (`modules/api_audit.py`, `sentinel.py`, `core/knowledge.py`):
+  - Added pure-stdlib `_ws_handshake_check()` & `audit_websocket_endpoints()` testing CSWSH (`CWE-1385`) cross-origin upgrades and unauthenticated upgrades on sensitive WS paths, wired from crawler into Module 4 API audit.
+- **API3:2023 BOPLA + Host Header & Cache-Control Hygiene** (`modules/auth_audit.py`, `modules/misconfigs.py`, `core/reporter.py`, `core/knowledge.py`):
+  - Added recursive JSON sensitive-property scanner (`scan_json_excessive_exposure`, `audit_excessive_data_exposure`, `CWE-213`, redacted values + schema/placeholder FP suppression).
+  - Added `test_host_header()` (`CWE-644`) and authenticated `test_cache_control()` (`CWE-524`) to Module 6 & Reporter.
+- **Modern Template Expansion, Web UI & Release** (`templates/`, `modules/templates_scanner.py`, `webui/static/app.js`, `tests/test_v510_ws_bopla_host_templates.py`):
+  - Expanded bundled library from `63` to **`75` rules** (`35` JSON + `40` YAML) with 12 Cloud/SPA/AI-LLM rules + 9th pack `modern-cloud-ai`.
+  - Surfaced `SPA Lazy Chunks`, `WebSockets Audited`, GraphQL Alias/Depth badges, `Host Header`/`Cache-Control` cards, and `BOPLA JSON` counter in Web UI; added 7 offline tests, bumped to `5.10.0`, tagged `v5.10.0`, and published to GitHub + PyPI + GHCR Docker.
 
 ## Next Up (Start Here)
-1. On Laptop or Termux: `git pull` and run `python scripts/verify.py`.
+1. On Laptop or Termux: `git pull --tags && python scripts/verify.py`.
 2. Next milestone (**v6.0.0** candidates):
-   - Live Docker benchmark tuning against OWASP crAPI & DVWA containers using `benchmarks/realworld_benchmark.py --url`.
-   - WebSocket active handshake/origin hygiene audit (`Origin` CSWSH check) or gRPC-Web reflection discovery.
+   - Optional DevOps: configure PyPI Trusted Publishing (OIDC) on pypi.org and migrate `.github/workflows/release.yml` off `PYPI_API_TOKEN`.
+   - Interactive Attack Surface Topology / Dependency Graph in Web Dashboard or OWASP crAPI live multi-container Docker benchmark validation.
 
 ## Active Decisions & Environment Notes
-- **Core Invariants**: 100% stdlib core (`dependencies = []`, Python `>=3.8`), `0 ResourceWarnings`, strict Web UI CSP + `el()`/`textContent`, and strictly authorized **non-destructive** auditing (GraphQL AuthZ read-only; OIDC/JWKS passive GET; alias/depth probes bounded).
+- **Core Invariants**: 100% stdlib core (`dependencies = []`, Python `>=3.8`), `0 ResourceWarnings`, strict Web UI CSP + `el()`/`textContent`, and strictly authorized **non-destructive** auditing.
 - **Auto-Handoff**: `.agents/hooks.json`, `.claude/settings.json`, and `.gemini/settings.json` enforce `HANDOFF.md` updates automatically.

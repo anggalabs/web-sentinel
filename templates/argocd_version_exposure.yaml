@@ -1,0 +1,24 @@
+id: argocd_version_exposure
+info:
+  name: Argo CD API Version & Settings Exposure
+  severity: medium
+  category: Infrastructure Exposure
+  tags: argocd,kubernetes,cloud,devops,exposure,dsl
+  description: Unauthenticated Argo CD API metadata reveals cluster deployment version, Kustomize/Helm versions, and GitOps controller configuration.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    attack: batteringram
+    payloads:
+      endpoint:
+        - /api/version
+        - /api/v1/settings
+    path:
+      - "{{BaseURL}}{{endpoint}}"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && startswith(trim(body), "{") && !icontains(header_value("content-type"), "text/html")'
+          - '(json_field(body, "KustomizeVersion") != "" && json_field(body, "HelmVersion") != "") || (contains(body, "clusterTitle") && contains(body, "dexConfig"))'

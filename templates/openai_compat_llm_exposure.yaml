@@ -1,0 +1,20 @@
+id: openai_compat_llm_exposure
+info:
+  name: OpenAI-Compatible LLM Models Endpoint Exposed
+  severity: medium
+  category: AI / LLM Exposure
+  tags: ai,llm,vllm,api,exposure,dsl
+  description: Unauthenticated /v1/models endpoint discloses hosted LLM model identifiers (vLLM, LiteLLM, LocalAI, OpenAI-compatible gateway) without authentication.
+  classification:
+    cwe-id: CWE-306
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/v1/models"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && json_field(body, "object") == "list"'
+          - 'contains(body, "data") && contains(body, "model")'
+          - '!icontains(header_value("content-type"), "text/html")'

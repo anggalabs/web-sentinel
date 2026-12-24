@@ -236,6 +236,62 @@ KB = {
             "https://datatracker.ietf.org/doc/html/rfc9700",
         ],
     },
+    "websocket origin": {
+        "cwe": "CWE-1385",
+        "owasp": "A01:2021 Broken Access Control",
+        "owasp_api": "API2:2023 Broken Authentication",
+        "asvs": "V13.1.5",
+        "cvss_score": 7.5,
+        "remediation": (
+            "Validasi header Origin secara ketat terhadap allowlist origin tepercaya pada setiap handshake WebSocket "
+            "(HTTP 101 Upgrade), serta terapkan token autentikasi atau anti-CSRF token selain cookie sesi."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html",
+        ],
+    },
+    "excessive data exposure": {
+        "cwe": "CWE-213",
+        "owasp": "A01:2021 Broken Access Control",
+        "owasp_api": "API3:2023 Broken Object Property Level Authorization",
+        "asvs": "V8.2.3",
+        "cvss_score": 7.5,
+        "remediation": (
+            "Gunakan DTO / allowlist field respons secara eksplisit pada setiap serializer API agar properti internal "
+            "atau sensitif (password hash, secret, token, PII internal) tidak ikut dikembalikan ke klien."
+        ),
+        "references": [
+            "https://owasp.org/API-Security/editions/2023/en/0xa3-broken-object-property-level-authorization/",
+        ],
+    },
+    "host header": {
+        "cwe": "CWE-644",
+        "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V14.4.7",
+        "cvss_score": 5.4,
+        "remediation": (
+            "Validasi header Host terhadap allowlist hostname resmi di reverse proxy/aplikasi, abaikan header "
+            "X-Forwarded-Host dari sumber tidak tepercaya, dan gunakan base URL terkonfigurasi untuk link absolut."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/HTTP_Headers_Cheat_Sheet.html",
+        ],
+    },
+    "cache control": {
+        "cwe": "CWE-524",
+        "owasp": "A05:2021 Security Misconfiguration",
+        "owasp_api": "API8:2023 Security Misconfiguration",
+        "asvs": "V8.2.1",
+        "cvss_score": 4.3,
+        "remediation": (
+            "Tambahkan header 'Cache-Control: no-store, private' pada seluruh respons API atau halaman terautentikasi "
+            "yang memuat data pengguna sensitif agar tidak tersimpan di cache perantara atau browser bersama."
+        ),
+        "references": [
+            "https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html",
+        ],
+    },
     "open redirect": {
         "cwe": "CWE-601",
         "owasp": "A01:2021 Broken Access Control",
@@ -500,9 +556,13 @@ _MATCH_ORDER = [
     ("jwt hygiene", ("jwt", "json web token")),
     ("session fixation", ("session fixation", "session id not rotated")),
     ("session replay", ("session expiration", "session replay", "token replay", "post-logout")),
+    ("websocket origin", ("websocket origin", "cswsh", "cross-site websocket", "unauthenticated websocket")),
+    ("excessive data exposure", ("excessive data exposure", "bopla", "sensitive api property", "object property level")),
     ("broken access control", ("broken access control", "access control")),
     ("open redirect", ("open redirect",)),
     ("csrf", ("csrf", "anti-csrf", "cross-site request forgery")),
+    ("host header", ("host header", "x-forwarded-host")),
+    ("cache control", ("cache-control", "cacheable sensitive", "missing cache-control")),
     ("cors", ("cors",)),
     ("clickjacking", ("clickjacking",)),
     ("http methods", ("http method", "trace method")),

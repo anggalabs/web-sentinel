@@ -1,0 +1,29 @@
+id: graphql_altair_playground_exposure
+info:
+  name: GraphQL Playground / Altair IDE Exposed
+  severity: low
+  category: API Exposure
+  tags: graphql,api,docs,exposure
+  description: Interactive GraphQL Playground or Altair GraphQL IDE is publicly accessible in this environment; restrict developer consoles in production.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    attack: batteringram
+    payloads:
+      endpoint:
+        - /playground
+        - /graphql/playground
+        - /altair
+    path:
+      - "{{BaseURL}}{{endpoint}}"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: or
+        words:
+          - "GraphQLPlayground.init"
+          - "<title>GraphQL Playground</title>"
+          - "AltairGraphQL"

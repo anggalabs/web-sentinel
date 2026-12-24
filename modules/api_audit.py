@@ -12,8 +12,12 @@ Capabilities:
 - Attaches redacted `poc_curl` reproducers to every finding
 """
 
+import base64
 import json
+import os
 import re
+import socket
+import ssl
 from urllib.parse import urljoin, urlparse
 
 from core.config import DEFAULT_TIMEOUT
@@ -776,9 +780,227 @@ def audit_graphql_endpoint(session: PersistentSession, gql_url: str) -> dict:
     return {"detected": True, "info": info, "findings": findings}
 
 
+_WS_SENSITIVE_HINTS = (
+    "/admin", "/internal", "/private", "/user", "/account", "/profile",
+    "/chat", "/message", "/notify", "/notification", "/order", "/stream",
+    "/events", "/socket.io", "/cable", "/graphql", "/ws/auth", "/ws/me",
+)
+
+
+def _ws_handshake_check(
+    ws_url: str,
+    headers: dict = None,
+    origin: str = "",
+    timeout: float = DEFAULT_TIMEOUT,
+) -> dict:
+    """Perform a non-destructive RFC 6455 HTTP/1.1 WebSocket Upgrade handshake check (closes immediately)."""
+    parsed = urlparse(ws_url)
+    scheme = (parsed.scheme or "ws").lower()
+    if scheme == "http":
+        scheme = "ws"
+    elif scheme == "https":
+        scheme = "wss"
+    if scheme not in ("ws", "wss") or not parsed.hostname:
+        return {"status": 0, "headers": {}, "upgraded": False}
+
+    host = parsed.hostname
+    port = parsed.port or (443 if scheme == "wss" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    host_hdr = host if (port == 80 and scheme == "ws") or (port == 443 and scheme == "wss") else f"{host}:{port}"
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+
+    req_lines = [
+        f"GET {path} HTTP/1.1",
+        f"Host: {host_hdr}",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        f"Sec-WebSocket-Key: {ws_key}",
+        "Sec-WebSocket-Version: 13",
+    ]
+    if origin:
+        req_lines.append(f"Origin: {origin}")
+    for hk, hv in (headers or {}).items():
+        lk = str(hk).lower()
+        if lk in ("host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version", "origin"):
+            continue
+        safe_v = str(hv).replace("\r", "").replace("\n", "")
+        req_lines.append(f"{hk}: {safe_v}")
+    raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8", errors="replace")
+
+    sock = None
+    try:
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        if scheme == "wss":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        else:
+            sock = raw_sock
+        sock.settimeout(timeout)
+        sock.sendall(raw_req)
+        chunks = []
+        total = 0
+        while total < 4096:
+            data = sock.recv(1024)
+            if not data:
+                break
+            chunks.append(data)
+            total += len(data)
+            if b"\r\n\r\n" in b"".join(chunks):
+                break
+        head_raw = b"".join(chunks).split(b"\r\n\r\n", 1)[0].decode("iso-8859-1", errors="replace")
+        lines = head_raw.split("\r\n")
+        if not lines or not lines[0].upper().startswith("HTTP/"):
+            return {"status": 0, "headers": {}, "upgraded": False}
+        parts = lines[0].split(" ", 2)
+        status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        resp_hdrs = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                resp_hdrs[k.strip().lower()] = v.strip()
+        upgraded = (
+            status == 101
+            and "websocket" in resp_hdrs.get("upgrade", "").lower()
+            and bool(resp_hdrs.get("sec-websocket-accept"))
+        )
+        return {"status": status, "headers": resp_hdrs, "upgraded": upgraded}
+    except Exception:
+        return {"status": 0, "headers": {}, "upgraded": False}
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def audit_websocket_endpoints(
+    session: PersistentSession,
+    ws_urls: list,
+    base_url: str,
+    timeout: float = DEFAULT_TIMEOUT,
+    cancel_event=None,
+) -> dict:
+    """Audit discovered WebSocket endpoints for Origin validation (CSWSH) and unauthenticated handshake acceptance."""
+    audited = []
+    findings = []
+    if not ws_urls:
+        return {"audited": audited, "findings": findings}
+
+    parsed_base = urlparse(base_url)
+    target_host = (parsed_base.hostname or "").lower()
+    trusted_origin = f"{parsed_base.scheme or 'https'}://{parsed_base.netloc}" if parsed_base.netloc else ""
+    untrusted_origin = "https://ws-origin-check.example"
+
+    auth_headers = dict(session.default_headers or {}) if session else {}
+    cookie_jar = session.get_cookies(target_host) if (session and target_host) else {}
+    cookie_header = auth_headers.get("Cookie", "")
+    if cookie_jar:
+        jar_str = "; ".join(f"{k}={v}" for k, v in cookie_jar.items())
+        cookie_header = f"{cookie_header}; {jar_str}".strip("; ") if cookie_header else jar_str
+        auth_headers["Cookie"] = cookie_header
+
+    has_cookies = bool(cookie_header)
+    has_auth = has_cookies or any(k.lower() in ("authorization", "x-api-key") for k in auth_headers)
+
+    seen = set()
+    for raw_ws in list(ws_urls):
+        if len(audited) >= 10 or (cancel_event is not None and cancel_event.is_set()):
+            break
+        ws_u = str(raw_ws or "").strip()
+        if not ws_u or ws_u in seen:
+            continue
+        wp = urlparse(ws_u)
+        ws_host = (wp.hostname or "").lower()
+        if target_host and ws_host and ws_host != target_host and not ws_host.endswith("." + target_host):
+            continue
+        seen.add(ws_u)
+
+        # 1. Baseline trusted-origin handshake check
+        base_hs = _ws_handshake_check(ws_u, headers=auth_headers, origin=trusted_origin, timeout=timeout)
+        if not base_hs["upgraded"]:
+            continue
+        audited.append(ws_u)
+
+        # 2. Cross-origin handshake check (CSWSH / Origin header policy)
+        cross_hdrs = {"Cookie": cookie_header} if has_cookies else {}
+        cross_hs = _ws_handshake_check(ws_u, headers=cross_hdrs, origin=untrusted_origin, timeout=timeout)
+        if cross_hs["upgraded"]:
+            http_equiv = ws_u.replace("wss://", "https://", 1).replace("ws://", "http://", 1)
+            poc_hdrs = {
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Version": "13",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+                "Origin": untrusted_origin,
+            }
+            if has_cookies:
+                poc_hdrs["Cookie"] = cookie_header
+                findings.append({
+                    "name": "WebSocket Missing Origin Validation (CSWSH)",
+                    "severity": "HIGH",
+                    "url": ws_u,
+                    "confidence": "confirmed",
+                    "cwe": "CWE-1385",
+                    "evidence": (
+                        f"Cookie-authenticated WebSocket handshake accepted untrusted Origin '{untrusted_origin}' "
+                        "with HTTP 101 Switching Protocols."
+                    ),
+                    "poc_curl": build_curl_reproducer("GET", http_equiv, headers=poc_hdrs),
+                })
+            else:
+                findings.append({
+                    "name": "WebSocket Permissive Cross-Origin Handshake",
+                    "severity": "MEDIUM",
+                    "url": ws_u,
+                    "confidence": "firm",
+                    "cwe": "CWE-1385",
+                    "evidence": (
+                        f"WebSocket handshake accepted untrusted Origin '{untrusted_origin}' "
+                        "with HTTP 101 Switching Protocols; enforce an explicit Origin allowlist."
+                    ),
+                    "poc_curl": build_curl_reproducer("GET", http_equiv, headers=poc_hdrs),
+                })
+
+        # 3. Unauthenticated handshake check on sensitive paths when session is authenticated
+        path_low = (wp.path or "/").lower()
+        if has_auth and any(h in path_low for h in _WS_SENSITIVE_HINTS):
+            unauth_hs = _ws_handshake_check(ws_u, headers={}, origin=trusted_origin, timeout=timeout)
+            if unauth_hs["upgraded"]:
+                http_equiv = ws_u.replace("wss://", "https://", 1).replace("ws://", "http://", 1)
+                findings.append({
+                    "name": "Unauthenticated WebSocket Handshake Accepted",
+                    "severity": "MEDIUM",
+                    "url": ws_u,
+                    "confidence": "firm",
+                    "cwe": "CWE-1385",
+                    "evidence": (
+                        f"Sensitive WebSocket path '{wp.path}' accepted HTTP 101 Upgrade without session cookies "
+                        "or Authorization headers."
+                    ),
+                    "poc_curl": build_curl_reproducer(
+                        "GET",
+                        http_equiv,
+                        headers={
+                            "Upgrade": "websocket",
+                            "Connection": "Upgrade",
+                            "Sec-WebSocket-Version": "13",
+                            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+                        },
+                    ),
+                })
+
+    return {"audited": audited, "findings": findings}
+
+
 def run_api_discovery(
     base_url: str,
     candidate_urls: list = None,
+    websocket_urls: list = None,
     proxy: str = None,
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -915,6 +1137,20 @@ def run_api_discovery(
                     f"suggestions={res['info']['field_suggestions']})"
                 )
 
+        # Active WebSocket handshake security audit (Origin / CSWSH & unauthenticated upgrade)
+        ws_targets = list(websocket_urls or [])
+        for u in (candidate_urls or []):
+            if str(u).lower().startswith(("ws://", "wss://")) and u not in ws_targets:
+                ws_targets.append(u)
+        ws_audit = audit_websocket_endpoints(
+            sess, ws_targets, base_url, timeout=timeout, cancel_event=cancel_event
+        )
+        ws_audited = ws_audit.get("audited", [])
+        if ws_audit.get("findings"):
+            findings.extend(ws_audit["findings"])
+        if ws_audited:
+            print_info(f"Audited {len(ws_audited)} live WebSocket endpoint(s) for Origin/Auth handshake hygiene.")
+
     all_endpoints = list(dict.fromkeys(all_endpoints))
     dedup_vectors, seen_v = [], set()
     for v in all_vectors:
@@ -948,10 +1184,10 @@ def run_api_discovery(
             dedup_wh.append(wh)
     all_webhooks = dedup_wh
 
-    if specs_found or graphql_found:
+    if specs_found or graphql_found or ws_audited:
         print_success(
             f"API discovery complete: {len(specs_found)} OpenAPI spec(s), "
-            f"{len(graphql_found)} GraphQL endpoint(s), {len(all_vectors)} DAST vector(s)."
+            f"{len(graphql_found)} GraphQL endpoint(s), {len(ws_audited)} WebSocket(s), {len(all_vectors)} DAST vector(s)."
         )
     else:
         print_info("No public OpenAPI/Swagger specification or GraphQL endpoint discovered.")
@@ -960,6 +1196,8 @@ def run_api_discovery(
         "mode": spec_mode,
         "specs_found": specs_found,
         "graphql_endpoints": graphql_found,
+        "websockets_audited": len(ws_audited),
+        "websocket_endpoints_audited": ws_audited,
         "webhooks": all_webhooks[:40],
         "endpoints": all_endpoints[:150],
         "api_vectors": all_vectors[:100],

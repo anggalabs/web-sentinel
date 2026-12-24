@@ -1,0 +1,19 @@
+id: traefik_dashboard_exposure
+info:
+  name: Traefik Reverse Proxy API / Dashboard Exposed
+  severity: high
+  category: Infrastructure Exposure
+  tags: traefik,cloud,devops,exposure,dsl
+  description: Unauthenticated Traefik /api/http/routers endpoint discloses internal backend service routes, TLS rules, middlewares, and upstream hosts.
+  classification:
+    cwe-id: CWE-306
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/http/routers"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && startswith(trim(body), "[") && contains_all(body, "entryPoints", "service", "rule")'
+          - '!icontains(header_value("content-type"), "text/html")'

@@ -672,6 +672,7 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
             api_res = run_api_discovery(
                 ctx.url,
                 candidate_urls=c_res.get("endpoints", []),
+                websocket_urls=c_res.get("websocket_endpoints", []),
                 session=sess,
                 timeout=ctx.timeout,
                 cancel_event=ctx.cancel_event,
@@ -713,7 +714,7 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
                 g for g in api_res["graphql_endpoints"] if ctx.in_scope(g.get("url", ""))
             ]
         ctx.reporter.add_result("Web Crawler", c_res)
-        if api_res.get("specs_found") or api_res.get("graphql_endpoints"):
+        if api_res.get("specs_found") or api_res.get("graphql_endpoints") or api_res.get("websockets_audited"):
             ctx.reporter.add_result("API Security Audit", api_res)
 
         if ctx.enable_spa:

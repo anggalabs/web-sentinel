@@ -1,0 +1,22 @@
+id: minio_metrics_health_exposure
+info:
+  name: MinIO Object Storage Cluster Metrics Exposed
+  severity: medium
+  category: Infrastructure Exposure
+  tags: minio,s3,cloud,monitoring,exposure
+  description: Unauthenticated MinIO Prometheus cluster metrics endpoint discloses storage buckets, node health, and internal deployment telemetry.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/minio/v2/metrics/cluster"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: and
+        words:
+          - "minio_cluster_"
+          - "# HELP"

@@ -1,0 +1,20 @@
+id: ollama_api_exposure
+info:
+  name: Ollama LLM API Unauthenticated Exposure
+  severity: high
+  category: AI / LLM Exposure
+  tags: ai,llm,ollama,api,exposure,dsl
+  description: Unauthenticated Ollama /api/tags endpoint exposes installed LLM models and allows unauthorized inference or model management if left internet-facing.
+  classification:
+    cwe-id: CWE-306
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/tags"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && startswith(trim(body), "{") && contains(body, "models")'
+          - 'contains(body, "digest") || contains(body, "modified_at")'
+          - '!icontains(header_value("content-type"), "text/html")'

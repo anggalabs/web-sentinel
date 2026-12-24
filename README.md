@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-5.9.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.10.0-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -83,11 +83,13 @@ on Linux, macOS, Windows, and Termux (Android).
   `_next/static/chunks`, Vite `modulepreload` / dynamic `import()`, Webpack `*.chunk.js`),
   exposed source maps (`.js.map`), hardcoded secrets (with Shannon entropy filtering), hidden
   query parameters (Arjun-style mining), **OpenAPI/Swagger schemas**, **GraphQL deep audit**
-  (introspection, field suggestions, batching, alias-limit & cyclic query-depth checks), and
-  optional **Playwright SPA rendering** (`--spa`) + DOM sink checks.
+  (introspection, field suggestions, batching, alias-limit & cyclic query-depth checks),
+  **active RFC 6455 WebSocket audit** (CSWSH `Origin` validation & unauthenticated handshake),
+  and optional **Playwright SPA rendering** (`--spa`) + DOM sink checks.
 - **Sensitive-file & directory fuzzing** with Soft-404 calibration and connection pooling.
-- **Misconfiguration audit**: CORS reflection, clickjacking protection, and risky HTTP
-  methods (`OPTIONS`/`TRACE`).
+- **Misconfiguration audit**: CORS reflection, clickjacking protection, risky HTTP methods
+  (`OPTIONS`/`TRACE`), **Host Header / `X-Forwarded-Host` reflection**, and **authenticated
+  `Cache-Control` hygiene**.
 
 ### Vulnerability & Auth Detection
 - **Template engine v4** supporting both `.json` and Nuclei-compatible `.yaml`/`.yml` rules
@@ -95,8 +97,9 @@ on Linux, macOS, Windows, and Termux (Android).
   `duration`, `oast`, safe AST-based **`dsl`** matchers (`contains`, `icontains`, `regex`,
   `header_value`, `json_field`, `&&`/`||`/`!`), `negative` matchers, **`payloads` matrix**
   (`batteringram`, `pitchfork`, `clusterbomb`), **extractors**, **multi-step chained requests**,
-  dynamic variables (`{{oast-url}}`), `--tags`/`--severity` filters, `--update-templates`,
-  custom `--templates-dir`, and strict schema/DSL validation — **63 bundled rules** (35 JSON + 28 YAML).
+  dynamic variables (`{{oast-url}}`), `--tags`/`--severity` filters, 9 curated packs (incl.
+  `modern-cloud-ai`), `--update-templates`, custom `--templates-dir`, and strict schema/DSL
+  validation — **75 bundled rules** (35 JSON + 40 YAML).
 - **Threat intelligence**: Shodan InternetDB (keyless) and OSV.dev, with CVE severity
   derived from real CVSS scores.
 - **Active DAST** against discovered parameters, forms (`GET`/`POST`), **REST path parameters**,
@@ -112,10 +115,11 @@ on Linux, macOS, Windows, and Termux (Android).
   extraction & auto-`401` refresh, passive + **active JWT verification** (`alg:none`/tampered
   signature replay, `jwk`/`jku`/`x5u`), passive **OAuth2 / OIDC Discovery & JWKS hygiene**
   (`alg:none`, Implicit Flow, PKCE `S256`/`plain`, cleartext endpoints, private/symmetric JWK leaks),
-  multi-context differential replay, **cross-account BOLA/IDOR**, optional **BFLA** write-method checks
-  (`--authz-write-probes`), **GraphQL argument & nested-field access-control differential** (read-only
-  query replay with primary ID harvesting), **active CSRF verification** (SameSite hygiene + opt-in
-  `--csrf-verify`), and isolated **Session Fixation & Post-Logout Replay** checks (`--session-replay`).
+  **API3:2023 Excessive Data Exposure (BOPLA)** sensitive property auditing, multi-context differential
+  replay, **cross-account BOLA/IDOR**, optional **BFLA** write-method checks (`--authz-write-probes`),
+  **GraphQL argument & nested-field access-control differential** (read-only query replay with primary
+  ID harvesting), **active CSRF verification** (SameSite hygiene + opt-in `--csrf-verify`), and isolated
+  **Session Fixation & Post-Logout Replay** checks (`--session-replay`).
 
 ### Reporting, Persistence & Extensibility
 - Executive reports in **Markdown, JSON, HTML, SARIF 2.1.0, JUnit XML, and formula-safe CSV**

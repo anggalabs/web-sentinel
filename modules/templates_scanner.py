@@ -47,15 +47,21 @@ TEMPLATE_PACKS = {
     },
     "cloud-devops": {
         "name": "Cloud, Containers & DevOps",
-        "description": "Cloud storage, Kubernetes, Docker, CI/CD, Terraform, Consul, Jenkins & observability.",
-        "tags": ["cloud", "devops", "docker", "kubernetes", "cicd", "terraform", "helm", "consul", "s3", "monitoring"],
-        "id_tokens": ["docker", "kube", "helm", "terraform", "consul", "jenkins", "gitlab_ci", "github_actions", "travis_ci", "ansible", "grafana", "kibana", "prometheus", "firebase", "s3_bucket", "aws_credentials"],
+        "description": "Cloud storage, Kubernetes, Docker, CI/CD, Terraform, Consul, Vault, Argo CD, Traefik, MinIO & observability.",
+        "tags": ["cloud", "devops", "docker", "kubernetes", "cicd", "terraform", "helm", "consul", "vault", "argocd", "traefik", "minio", "s3", "monitoring"],
+        "id_tokens": ["docker", "kube", "helm", "terraform", "consul", "vault", "argocd", "traefik", "minio", "jenkins", "gitlab_ci", "github_actions", "travis_ci", "ansible", "grafana", "kibana", "prometheus", "firebase", "s3_bucket", "aws_credentials"],
     },
     "api-graphql": {
         "name": "API, OpenAPI & GraphQL",
-        "description": "Swagger/OpenAPI specs, GraphQL introspection, GraphiQL, FastAPI & API docs.",
-        "tags": ["api", "graphql", "swagger", "openapi", "docs"],
-        "id_tokens": ["swagger", "openapi", "graphql", "graphiql", "fastapi", "actuator_mappings"],
+        "description": "Swagger/OpenAPI specs, GraphQL introspection, GraphiQL, Playground/Altair, PostgREST, FastAPI & API docs.",
+        "tags": ["api", "graphql", "swagger", "openapi", "docs", "postgrest", "supabase"],
+        "id_tokens": ["swagger", "openapi", "graphql", "graphiql", "fastapi", "supabase", "actuator_mappings"],
+    },
+    "modern-cloud-ai": {
+        "name": "Modern Stack, SPA & AI/LLM",
+        "description": "AI/LLM endpoints (Ollama, vLLM/OpenAI, MCP), Next.js/Vite dev leaks, Argo CD, Vault, Keycloak, Supabase & Traefik.",
+        "tags": ["ai", "llm", "mcp", "vite", "nextjs", "keycloak", "supabase", "argocd", "vault", "traefik", "minio"],
+        "id_tokens": ["ollama", "openai_compat", "mcp_", "argocd", "vault", "keycloak", "supabase", "nextjs", "vite", "traefik", "minio"],
     },
     "java-spring": {
         "name": "Java & Spring Boot",

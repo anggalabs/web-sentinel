@@ -1,0 +1,24 @@
+id: keycloak_realm_exposure
+info:
+  name: Keycloak Master Realm OIDC Metadata Exposed
+  severity: low
+  category: Identity & Auth Configuration
+  tags: keycloak,oauth,oidc,identity,cloud,exposure,dsl
+  description: Publicly exposed Keycloak master realm OpenID discovery endpoint reveals administrative realm endpoints and supported grant types.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    attack: batteringram
+    payloads:
+      endpoint:
+        - /realms/master/.well-known/openid-configuration
+        - /auth/realms/master/.well-known/openid-configuration
+    path:
+      - "{{BaseURL}}{{endpoint}}"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && contains(json_field(body, "issuer"), "/realms/master")'
+          - 'json_field(body, "token_endpoint") != "" && !icontains(header_value("content-type"), "text/html")'

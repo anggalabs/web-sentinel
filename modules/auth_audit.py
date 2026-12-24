@@ -1816,6 +1816,166 @@ def audit_oauth_oidc(
     return findings, checked
 
 
+_BOPLA_HIGH_KEYS = frozenset({
+    "password", "passwd", "passwordhash", "hashedpassword", "pwdhash", "passhash",
+    "totpsecret", "mfasecret", "twofactorsecret", "otpsecret", "2fasecret",
+    "privatekey", "clientsecret", "apisecret", "secretkey", "signingkey",
+    "recoverycodes", "backupcodes", "resettoken", "passwordresettoken",
+    "ssn", "socialsecurity", "socialsecuritynumber", "creditcard", "cardnumber", "cvv", "cvc",
+})
+_BOPLA_MED_KEYS = frozenset({
+    "salt", "passwordsalt", "securityanswer", "secretanswer",
+    "internalnotes", "adminnotes", "bankaccount", "iban", "routingnumber",
+})
+_BOPLA_REDACTED_MARKERS = frozenset({
+    "", "none", "null", "n/a", "na", "redacted", "<redacted>", "[redacted]",
+    "hidden", "masked", "changeme", "placeholder", "example",
+})
+_BOPLA_URL_HINTS = (
+    "/api/", "/rest/", "/v1/", "/v2/", "/v3/", "/me", "/profile",
+    "/user", "/users", "/account", "/accounts", "/whoami", "/order", "/orders", "/admin",
+)
+
+
+def _is_meaningful_sensitive_val(val) -> bool:
+    """Return True if a JSON property value carries non-empty, non-redacted sensitive data (not a schema def)."""
+    if val is None or isinstance(val, bool):
+        return False
+    if isinstance(val, dict):
+        # Ignore JSON Schema / OpenAPI property descriptors like {"type": "string", "format": "password"}
+        if "type" in val and set(val.keys()) <= {"type", "format", "description", "example", "nullable", "minLength", "maxLength", "default"}:
+            return False
+        return bool(val)
+    if isinstance(val, list):
+        return any(_is_meaningful_sensitive_val(x) for x in val[:5])
+    s = str(val).strip()
+    low = s.lower()
+    if low in _BOPLA_REDACTED_MARKERS:
+        return False
+    if set(s) <= {"*", "•", "x", "X", "-"}:
+        return False
+    return len(s) >= 2
+
+
+def scan_json_excessive_exposure(data, max_depth: int = 5) -> list:
+    """Recursively scan parsed JSON API payload for API3:2023 Excessive Data Exposure (BOPLA) properties."""
+    if isinstance(data, dict) and any(k in data for k in ("openapi", "swagger", "$schema")):
+        return []
+
+    hits = []
+    seen_paths = set()
+
+    def _walk(node, path: str, depth: int):
+        if depth > max_depth or len(hits) >= 12:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                key_str = str(k)
+                norm = re.sub(r"[^a-z0-9]", "", key_str.lower())
+                child_path = f"{path}.{key_str}" if path else key_str
+                if norm in _BOPLA_HIGH_KEYS and _is_meaningful_sensitive_val(v):
+                    if child_path not in seen_paths:
+                        seen_paths.add(child_path)
+                        hits.append({"path": child_path, "key": key_str, "severity": "HIGH"})
+                    continue
+                if norm in _BOPLA_MED_KEYS and _is_meaningful_sensitive_val(v):
+                    if child_path not in seen_paths:
+                        seen_paths.add(child_path)
+                        hits.append({"path": child_path, "key": key_str, "severity": "MEDIUM"})
+                    continue
+                if isinstance(v, (dict, list)):
+                    _walk(v, child_path, depth + 1)
+        elif isinstance(node, list):
+            for idx, item in enumerate(node[:5]):
+                if isinstance(item, (dict, list)):
+                    _walk(item, f"{path}[{idx}]" if path else f"[{idx}]", depth + 1)
+
+    _walk(data, "", 0)
+    return hits
+
+
+def audit_excessive_data_exposure(
+    session: PersistentSession,
+    candidate_urls: list,
+    base_url: str,
+    max_checks: int = 12,
+    cancel_event=None,
+) -> tuple:
+    """Inspect discovered JSON API responses for leaked sensitive internal/credential properties (API3:2023 BOPLA)."""
+    findings = []
+    checked = []
+    if not candidate_urls:
+        return findings, checked
+
+    parsed_base = urlparse(base_url)
+    target_host = (parsed_base.hostname or "").lower()
+
+    def _priority(u: str) -> tuple:
+        p = urlparse(u).path.lower()
+        is_user = any(tok in p for tok in ("/me", "/whoami", "/profile", "/user", "/account"))
+        is_api = any(tok in p for tok in _BOPLA_URL_HINTS)
+        return (0 if is_user else 1 if is_api else 2, u)
+
+    filtered = []
+    seen_u = set()
+    for u in sorted(candidate_urls, key=_priority):
+        u_clean = str(u or "").strip()
+        if not u_clean or u_clean in seen_u:
+            continue
+        pu = urlparse(u_clean)
+        if pu.scheme not in ("http", "https"):
+            continue
+        if target_host and (pu.hostname or "").lower() != target_host:
+            continue
+        low_path = (pu.path or "").lower()
+        if any(low_path.endswith(ext) for ext in (".js", ".mjs", ".css", ".png", ".jpg", ".svg", ".ico", ".map", ".yaml", ".yml")):
+            continue
+        if any(tok in low_path for tok in ("openapi", "swagger", "api-docs", "well-known", "logout")):
+            continue
+        if not any(tok in low_path for tok in _BOPLA_URL_HINTS):
+            continue
+        seen_u.add(u_clean)
+        filtered.append(u_clean)
+
+    hdrs = {"Accept": "application/json"}
+    for u in filtered[:max_checks]:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        try:
+            resp = session.request("GET", u, headers=hdrs, follow_redirects=False, allow_reauth=False)
+        except ScanCancelled:
+            raise
+        except Exception:
+            continue
+        body = (resp.get("body") or "").lstrip()
+        if resp["status"] != 200 or not body.startswith(("{", "[")):
+            continue
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            continue
+        checked.append(u)
+        hits = scan_json_excessive_exposure(parsed)
+        if not hits:
+            continue
+        top_sev = "HIGH" if any(h["severity"] == "HIGH" for h in hits) else "MEDIUM"
+        field_paths = ", ".join(h["path"] for h in hits[:6])
+        findings.append({
+            "name": "API Excessive Data Exposure (BOPLA / Sensitive Properties)",
+            "severity": top_sev,
+            "url": u,
+            "confidence": "confirmed",
+            "cwe": "CWE-213",
+            "evidence": (
+                f"JSON API response exposes {len(hits)} sensitive internal/credential property field(s): "
+                f"{field_paths} (values redacted)."
+            ),
+            "poc_curl": build_curl_reproducer("GET", u, headers=session.default_headers),
+        })
+
+    return findings, checked
+
+
 def run_auth_audit(
     target_url: str,
     primary_session: PersistentSession = None,
@@ -1834,7 +1994,7 @@ def run_auth_audit(
     timeout: float = DEFAULT_TIMEOUT,
     cancel_event=None,
 ) -> dict:
-    """Main runner for Module 12: JWT Hygiene, Active JWT Proof, OAuth2/OIDC/JWKS, BOLA/IDOR, GraphQL AuthZ, CSRF & Session Replay."""
+    """Main runner for Module 12: JWT Hygiene, Active JWT Proof, OAuth2/OIDC/JWKS, BOPLA, BOLA/IDOR, GraphQL AuthZ, CSRF & Session Replay."""
     target_url = normalize_url(target_url)
     print_info(f"Auditing Authentication, JWT Hygiene & Access Control on: {Colors.BOLD}{target_url}{Colors.RESET}")
 
@@ -1847,6 +2007,7 @@ def run_auth_audit(
     csrf_tested = []
     replay_tested = []
     oidc_checked = []
+    bopla_checked = []
     auth_enforcing_urls = []
 
     with managed_session(primary_session, timeout=timeout, proxy_url=proxy, cancel_event=cancel_event) as p_sess:
@@ -1931,6 +2092,14 @@ def run_auth_audit(
         oidc_findings, oidc_checked = audit_oauth_oidc(p_sess, target_url, cancel_event=cancel_event)
         findings.extend(oidc_findings)
 
+        # API3:2023 Excessive Data Exposure (BOPLA / Sensitive Properties) JSON response check
+        bopla_urls = list(dict.fromkeys(list(api_endpoints or []) + list(candidate_urls or [])))
+        if bopla_urls:
+            bopla_findings, bopla_checked = audit_excessive_data_exposure(
+                p_sess, bopla_urls, target_url, cancel_event=cancel_event
+            )
+            findings.extend(bopla_findings)
+
         # CSRF hygiene (SameSite) + optional active anti-CSRF enforcement probe (v5.7.0)
         csrf_findings, csrf_tested = audit_csrf(
             p_sess,
@@ -1993,15 +2162,17 @@ def run_auth_audit(
     else:
         print_success(
             f"Auth audit complete ({jwt_checked} JWT checked, {jwt_active_tested} active JWT probes, "
-            f"{len(oidc_checked)} OIDC/JWKS docs, {len(diff_tested)} endpoints replayed, "
-            f"{len(bola_tested)} BOLA probes, {gql_tested_count} GraphQL AuthZ probes, "
-            f"{len(csrf_tested)} CSRF probes, {len(replay_tested)} session replay checks): no issues flagged."
+            f"{len(oidc_checked)} OIDC/JWKS docs, {len(bopla_checked)} BOPLA JSON checks, "
+            f"{len(diff_tested)} endpoints replayed, {len(bola_tested)} BOLA probes, "
+            f"{gql_tested_count} GraphQL AuthZ probes, {len(csrf_tested)} CSRF probes, "
+            f"{len(replay_tested)} session replay checks): no issues flagged."
         )
 
     return {
         "jwt_tokens_checked": jwt_checked,
         "jwt_active_tested": jwt_active_tested,
         "oauth_oidc_checked": len(oidc_checked),
+        "bopla_checked": len(bopla_checked),
         "differential_endpoints_tested": len(diff_tested),
         "differential_results": diff_tested,
         "bola_tested": len(bola_tested),

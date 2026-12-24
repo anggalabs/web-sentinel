@@ -1,0 +1,19 @@
+id: nextjs_build_manifest_exposure
+info:
+  name: Next.js Development Pages Manifest Exposed
+  severity: low
+  category: Debug / Frontend Exposure
+  tags: nextjs,frontend,spa,debug,exposure,dsl
+  description: Next.js development manifest (_devPagesManifest.json) is accessible, indicating development server mode and disclosing all internal application routes.
+  classification:
+    cwe-id: CWE-489
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/_next/static/development/_devPagesManifest.json"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 200 && startswith(trim(body), "{") && contains(body, "pages")'
+          - '!icontains(header_value("content-type"), "text/html")'

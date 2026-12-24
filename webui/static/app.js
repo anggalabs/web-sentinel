@@ -1441,7 +1441,7 @@
       'Web Crawler': d.total_endpoints, 'Directory Fuzzer': d.found_count, 'Misconfiguration Audit': '✓',
       'Template Vulnerability Audit': d.vulnerabilities_found, 'Threat Intelligence & CVE Hunter': d.cve_count, 'DAST Injection Audit': d.total_vulnerabilities,
       'TLS/SSL Audit': (d.findings || []).length, 'DNS & Email Security': (d.findings || []).length,
-      'API Security Audit': (d.specs_found || []).length + (d.graphql_endpoints || []).length,
+      'API Security Audit': (d.specs_found || []).length + (d.graphql_endpoints || []).length + (d.websockets_audited || 0),
       'Authentication & Access Control': (d.findings || []).length,
       'SPA Crawler': d.pages_rendered,
     };
@@ -1578,6 +1578,7 @@
         stats([
           ['Halaman', d.pages_visited], ['Endpoint', d.total_endpoints ?? (d.endpoints || []).length],
           ['Form', forms.length], ['Parameter', (d.parameters || []).length],
+          ['SPA Lazy Chunks', d.lazy_chunks_discovered ?? 0],
           ['Secret ditemukan', secrets.length, secrets.length ? 'bad' : 'good'],
           ['Hidden param', mined.length, mined.length ? 'warn' : null],
           ['SourceMap', maps.length, maps.length ? 'bad' : 'good'],
@@ -1618,7 +1619,13 @@
     },
 
     'Misconfiguration Audit'(d) {
-      const labels = { cors: 'CORS', clickjacking: 'Clickjacking', http_methods: 'HTTP Methods' };
+      const labels = {
+        cors: 'CORS',
+        clickjacking: 'Clickjacking',
+        http_methods: 'HTTP Methods',
+        host_header: 'Host Header',
+        cache_control: 'Cache-Control',
+      };
       const items = Object.entries(d).filter(([, v]) => v && typeof v === 'object');
       const vuln = items.filter(([, v]) => v.vulnerable).length;
       return [
@@ -1727,23 +1734,31 @@
       const gqls = d.graphql_endpoints || [];
       const eps = d.endpoints || [];
       const whs = d.webhooks || [];
+      const wsAud = d.websocket_endpoints_audited || [];
+      const fs = d.findings || [];
       return [
         stats([
           ['OpenAPI Specs', specs.length, specs.length ? 'warn' : 'good'],
           ['GraphQL Endpoints', gqls.length, gqls.length ? 'warn' : 'good'],
+          ['WebSockets Audited', d.websockets_audited ?? wsAud.length],
           ['Operasi API', eps.length],
           ['Vektor DAST JSON', (d.api_vectors || []).length],
           ['Webhooks (3.1)', whs.length, whs.length ? 'warn' : null],
+          ['Temuan API / WS', fs.length, fs.length ? 'bad' : 'good'],
         ]),
+        fs.length ? section('Temuan API, GraphQL & WebSocket', fs.length, dataTable(['Severity', 'Temuan', 'Lokasi', 'Bukti'],
+          fs.map((f) => [sevBadge(f.severity), el('strong', {}, f.name), copyable(f.url || '-'), f.evidence || '-']))) : null,
         specs.length ? section('OpenAPI / Swagger Specs', specs.length, dataTable(['Judul', 'Versi', 'Endpoint', 'Vektor', 'Tanpa Auth', 'URL'],
           specs.map((s) => [el('strong', {}, s.title), mono(s.version), s.endpoints_count, s.vectors_count, s.unauthenticated_ops_count ?? 0, extLink(s.url)]))) : null,
         whs.length ? section('OpenAPI 3.1 Webhooks', whs.length, dataTable(['Webhook', 'Method', 'Security'],
           whs.map((w) => [mono(w.name), mono(w.method), w.has_security ? el('span', { class: 'badge sev-SECURE' }, 'DECLARED') : sevBadge('LOW')]))) : null,
-        gqls.length ? section('GraphQL Deep Audit', gqls.length, dataTable(['Endpoint', 'Introspection', 'Field Suggestions', 'Batching', 'Types / Mutations'],
+        gqls.length ? section('GraphQL Deep Audit', gqls.length, dataTable(['Endpoint', 'Introspection', 'Suggestions', 'Batching', 'Alias / Depth', 'Types'],
           gqls.map((g) => [extLink(g.url), g.introspection ? sevBadge('MEDIUM') : el('span', { class: 'badge sev-SECURE' }, 'OFF'),
             g.field_suggestions ? sevBadge('LOW') : el('span', { class: 'badge sev-SECURE' }, 'OFF'),
             g.batching ? sevBadge('LOW') : el('span', { class: 'badge sev-SECURE' }, 'OFF'),
+            (g.no_depth_limit ? sevBadge('MEDIUM') : g.alias_overloading ? sevBadge('LOW') : el('span', { class: 'badge sev-SECURE' }, 'OK')),
             `${g.types_count || 0}${(g.mutations && g.mutations.length) ? ` (${g.mutations.length} mut)` : ''}`]))) : null,
+        wsAud.length ? section('WebSocket Endpoints Diaudit', wsAud.length, listBox(wsAud)) : null,
         eps.length ? section('Operasi API terdeteksi', eps.length, listBox(eps, { placeholder: 'Filter operasi API…' })) : null,
       ];
     },
@@ -1756,6 +1771,7 @@
           ['JWT diperiksa', d.jwt_tokens_checked ?? 0],
           ['JWT Active Probes', d.jwt_active_tested ?? 0],
           ['OIDC / JWKS', d.oauth_oidc_checked ?? 0],
+          ['BOPLA JSON', d.bopla_checked ?? 0],
           ['Endpoint di-replay', d.differential_endpoints_tested ?? diffs.length],
           ['BOLA/IDOR Probes', d.bola_tested ?? 0],
           ['GraphQL AuthZ', d.graphql_authz_tested ?? 0],

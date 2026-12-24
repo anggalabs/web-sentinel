@@ -1,7 +1,10 @@
 """
-Common Web Misconfigurations Module (CORS, Clickjacking, Dangerous HTTP Methods).
+Common Web Misconfigurations Module (CORS, Clickjacking, HTTP Methods, Host Header, Cache-Control).
 Uses PersistentSession so upstream proxy, cookies, and custom headers apply consistently.
 """
+
+import re
+from urllib.parse import urlparse
 
 from core.ui import print_info, print_table, Colors
 from core.config import DEFAULT_TIMEOUT
@@ -111,13 +114,108 @@ def test_http_methods(session: PersistentSession, url: str) -> dict:
     return {"vulnerable": False, "severity": "SECURE", "detail": "No risky HTTP methods detected."}
 
 
+_HOST_REFLECT_HTML_RE = re.compile(
+    r"""(?:<(?:base|link|script|a|form)\b[^>]+(?:href|src|action)=["'][^"']*ws-host-check\.example)""",
+    re.I,
+)
+
+
+def test_host_header(session: PersistentSession, url: str) -> dict:
+    """Check whether untrusted X-Forwarded-Host is reflected in redirects or HTML canonical/base/script URLs."""
+    probe_host = "ws-host-check.example"
+    try:
+        resp = session.request(
+            "GET",
+            url,
+            headers={"X-Forwarded-Host": probe_host},
+            follow_redirects=False,
+        )
+        hdrs = resp.get("headers_lower") or {}
+        loc = hdrs.get("location", "")
+        refresh = hdrs.get("refresh", "")
+        body = resp.get("body", "") or ""
+
+        if probe_host in loc.lower() or probe_host in refresh.lower():
+            return {
+                "vulnerable": True,
+                "severity": "HIGH",
+                "cwe": "CWE-644",
+                "confidence": "confirmed",
+                "detail": f"Untrusted X-Forwarded-Host ('{probe_host}') reflected in redirect header ({loc or refresh}).",
+                "poc_curl": build_curl_reproducer("GET", url, headers={"X-Forwarded-Host": probe_host}),
+            }
+        if probe_host in body.lower() and _HOST_REFLECT_HTML_RE.search(body[:65536]):
+            return {
+                "vulnerable": True,
+                "severity": "MEDIUM",
+                "cwe": "CWE-644",
+                "confidence": "confirmed",
+                "detail": f"Untrusted X-Forwarded-Host ('{probe_host}') reflected in HTML base/canonical/script/form URL.",
+                "poc_curl": build_curl_reproducer("GET", url, headers={"X-Forwarded-Host": probe_host}),
+            }
+    except Exception as e:
+        return {"vulnerable": False, "severity": "ERROR", "detail": str(e)}
+
+    return {"vulnerable": False, "severity": "SECURE", "detail": "X-Forwarded-Host not reflected in redirects or HTML URLs."}
+
+
+def test_cache_control(session: PersistentSession, url: str) -> dict:
+    """Audit Cache-Control hygiene on authenticated or session-issuing responses (CWE-524)."""
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        has_auth = bool(session.get_cookies(host)) or any(
+            k.lower() in ("authorization", "cookie", "x-api-key") for k in (session.default_headers or {})
+        )
+        resp = session.request("GET", url, follow_redirects=True)
+        hdrs = resp.get("headers_lower") or {}
+        has_set_cookie = bool(hdrs.get("set-cookie"))
+        if not has_auth and not has_set_cookie:
+            return {
+                "vulnerable": False,
+                "severity": "INFO",
+                "detail": "Public unauthenticated response (no session cookies/Authorization); sensitive cache check skipped.",
+            }
+        if resp["status"] != 200 or len(resp.get("body", "") or "") < 32:
+            return {"vulnerable": False, "severity": "SECURE", "detail": f"Non-200 or empty response (HTTP {resp['status']})."}
+
+        cc = hdrs.get("cache-control", "").lower()
+        tokens = {tok.strip().split("=", 1)[0] for tok in cc.split(",") if tok.strip()}
+        if "no-store" in tokens:
+            return {"vulnerable": False, "severity": "SECURE", "detail": f"Protected with Cache-Control: {hdrs.get('cache-control')}."}
+        if "public" in tokens:
+            return {
+                "vulnerable": True,
+                "severity": "MEDIUM",
+                "cwe": "CWE-524",
+                "confidence": "confirmed",
+                "detail": f"Authenticated/session response explicitly sets 'Cache-Control: {hdrs.get('cache-control')}' (public).",
+                "poc_curl": build_curl_reproducer("GET", url),
+            }
+        if "private" in tokens and "no-cache" in tokens:
+            return {"vulnerable": False, "severity": "SECURE", "detail": f"Protected with Cache-Control: {hdrs.get('cache-control')}."}
+        return {
+            "vulnerable": True,
+            "severity": "LOW",
+            "cwe": "CWE-524",
+            "confidence": "firm",
+            "detail": (
+                f"Authenticated/session response omits 'no-store' in Cache-Control "
+                f"(current: '{hdrs.get('cache-control') or 'missing'}')."
+            ),
+            "poc_curl": build_curl_reproducer("GET", url),
+        }
+    except Exception as e:
+        return {"vulnerable": False, "severity": "ERROR", "detail": str(e)}
+
+
 def run_misconfig_auditor(
     url: str,
     proxy: str = None,
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
 ):
-    """Main runner for Web Misconfiguration Checks (CORS, Clickjacking, HTTP Methods)."""
+    """Main runner for Web Misconfiguration Checks (CORS, Clickjacking, HTTP Methods, Host Header, Cache-Control)."""
     url = normalize_url(url)
     print_info(f"Auditing common misconfigurations for: {Colors.BOLD}{url}{Colors.RESET}")
 
@@ -131,10 +229,18 @@ def run_misconfig_auditor(
         print_info("Testing dangerous HTTP methods (OPTIONS / TRACE)...")
         methods_res = test_http_methods(sess, url)
 
+        print_info("Testing Host Header / X-Forwarded-Host reflection...")
+        host_res = test_host_header(sess, url)
+
+        print_info("Testing authenticated Cache-Control hygiene...")
+        cache_res = test_cache_control(sess, url)
+
     results_table = [
         ["CORS Reflection", cors_res["severity"], cors_res["detail"]],
         ["Clickjacking Check", click_res["severity"], click_res["detail"]],
         ["HTTP Methods / TRACE", methods_res["severity"], methods_res["detail"]],
+        ["Host Header Reflection", host_res["severity"], host_res["detail"]],
+        ["Cache-Control Hygiene", cache_res["severity"], cache_res["detail"]],
     ]
 
     print_table(["Test Name", "Verdict", "Observation"], results_table)
@@ -143,4 +249,6 @@ def run_misconfig_auditor(
         "cors": cors_res,
         "clickjacking": click_res,
         "http_methods": methods_res,
+        "host_header": host_res,
+        "cache_control": cache_res,
     }

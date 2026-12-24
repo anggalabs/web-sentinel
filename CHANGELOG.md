@@ -5,6 +5,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/) and the proje
 
 ## [Unreleased]
 
+## [5.10.0] - 2026-12-24 — WebSocket CSWSH Audit, API3 BOPLA, Host/Cache Hygiene & 75 Modern Templates
+
+### Added
+- **Active RFC 6455 WebSocket Security Audit (`modules/api_audit.py`, `sentinel.py`, `core/knowledge.py`)**:
+  - Pure-stdlib RFC 6455 HTTP/1.1 Upgrade handshake auditor (`_ws_handshake_check`, `audit_websocket_endpoints`) testing discovered `ws://`/`wss://` endpoints for **Cross-Site WebSocket Hijacking (CSWSH, `CWE-1385`)** with untrusted cross-site `Origin` + session cookies (`HIGH` / `confirmed`, or `MEDIUM` / `firm` when permissive without cookies) and **Unauthenticated WebSocket Handshake** acceptance on sensitive paths (`/ws/admin`, `/chat`, `/socket.io`, etc.).
+- **API3:2023 Excessive Data Exposure (BOPLA) Audit (`modules/auth_audit.py`, `core/knowledge.py`)**:
+  - Added recursive JSON response property auditor (`scan_json_excessive_exposure`, `audit_excessive_data_exposure`) detecting leaked sensitive internal/credential properties (`passwordHash`, `totpSecret`, `privateKey`, `clientSecret`, `ssn`, `creditCard`, `salt`, `internalNotes`, etc.) with strict OpenAPI-schema and redacted-placeholder false-positive suppression, reporting only property paths (`CWE-213`) without ever echoing raw values.
+- **Host Header Reflection & Authenticated Cache-Control Hygiene (`modules/misconfigs.py`, `core/reporter.py`, `core/knowledge.py`)**:
+  - Added `test_host_header()` verifying untrusted `X-Forwarded-Host` reflection in redirect headers (`Location`/`Refresh`, `HIGH`, `CWE-644`) or HTML `<base>`/`<link rel="canonical">`/`<script>`/`<form>` URLs (`MEDIUM`).
+  - Added `test_cache_control()` auditing authenticated/session-issuing responses for `Cache-Control: public` (`MEDIUM`, `CWE-524`) or missing `no-store` (`LOW`) while skipping public unauthenticated pages (`0` FP).
+- **Modern Template Expansion (`templates/`, `modules/templates_scanner.py`)**:
+  - Added 12 Engine v4 YAML rules bringing the bundled library from `63` to **75 rules** (`35` JSON + `40` YAML) and added the 9th curated pack **`modern-cloud-ai`** covering Ollama (`/api/tags`), OpenAI-compatible/vLLM (`/v1/models`), AI Agent/MCP manifests, Argo CD, HashiCorp Vault, Keycloak master realm, Supabase/PostgREST, Next.js dev manifest, Vite dev server (`/@vite/client`), GraphQL Playground/Altair, Traefik routers API, and MinIO cluster metrics.
+- **Web Dashboard Metrics Upgrade (`webui/static/app.js`)**:
+  - Surfaced `SPA Lazy Chunks` in Web Crawler, `WebSockets Audited`, GraphQL Alias/Depth badges & API/WS findings table in API Security Audit, `Host Header` & `Cache-Control` cards in Misconfiguration Audit, and `BOPLA JSON` counter in Module 12.
+
+### Fixed (Validated Live Against DVWA Docker)
+- **Multi-Step Auth Macro & Login-Redirect Verification (`core/auth.py`)**: Fixed `_execute_multi_step_macro()` so `dict` step `body` payloads are encoded via `urlencode`/`json.dumps` identically to `payload`, and hardened `verify_url` verification to fail when the target redirects back to a login/signin page.
+- **Engine v4 DSL Leading Unary `!` (`core/dsl.py`)**: Stripped leading whitespace after translating unary `!` in `_translate_dsl_ops()` so standalone negated DSL expressions (e.g., `!icontains(...)`) parse cleanly without `IndentationError`.
+
+### Verification
+- `176/176 tests OK` (added `tests/test_v510_ws_bopla_host_templates.py`), `75/75 templates valid` (`40/40` YAML validated under pure-stdlib `yaml_lite`), `accuracy_benchmark.py` `100%`, `realworld_benchmark.py` `100%`, `0 ResourceWarnings`, Python 3.8 AST OK.
+
 ## [5.9.0] - 2026-12-23 — OAuth2/OIDC & JWKS Audit, SPA Lazy Chunks, Deep GraphQL & Node 24 CI
 
 ### Added

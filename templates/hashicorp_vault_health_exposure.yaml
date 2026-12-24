@@ -1,0 +1,20 @@
+id: hashicorp_vault_health_exposure
+info:
+  name: HashiCorp Vault Health & Cluster Status Exposure
+  severity: medium
+  category: Infrastructure Exposure
+  tags: vault,hashicorp,cloud,devops,exposure,dsl
+  description: HashiCorp Vault /v1/sys/health endpoint is reachable externally and reveals seal status, cluster ID, and Vault server version.
+  classification:
+    cwe-id: CWE-200
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/v1/sys/health"
+    matchers-condition: and
+    matchers:
+      - type: dsl
+        dsl:
+          - '(status_code == 200 || status_code == 429 || status_code == 472 || status_code == 503)'
+          - 'startswith(trim(body), "{") && contains_all(body, "initialized", "sealed", "cluster_name")'
+          - '!icontains(header_value("content-type"), "text/html")'
