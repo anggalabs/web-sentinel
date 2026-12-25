@@ -17,6 +17,11 @@ import xml.etree.ElementTree as ET
 from urllib.parse import parse_qs, urlparse
 
 from core.auth import extract_bearer_or_jwt_tokens
+from core.discovery import (
+    discovery_from_traffic_bundle,
+    extract_object_ids_from_url,
+    harvest_object_ids,
+)
 
 MAX_TRAFFIC_BYTES = 25 * 1024 * 1024  # 25 MiB safety cap
 _STATIC_EXTS = (
@@ -37,6 +42,9 @@ def _new_bundle(source_type: str) -> dict:
         "params": [],
         "hosts": [],
         "tokens": [],
+        "object_ids": [],
+        "discovery": {},
+        "discovery_stats": {},
     }
 
 
@@ -102,6 +110,12 @@ def _record_request(
                 ct_low = str(v).lower()
                 break
 
+    for oid in extract_object_ids_from_url(url, source=bundle["source_type"]):
+        okey = (oid["param"], oid["value"], oid["url"])
+        if okey not in seen["object_ids"]:
+            seen["object_ids"].add(okey)
+            bundle["object_ids"].append(oid)
+
     base_ep = f"{method} {parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
     if method in ("POST", "PUT", "PATCH", "DELETE") or "json" in ct_low or "/api/" in (parsed.path or "").lower():
         if base_ep not in seen["api_eps"]:
@@ -117,6 +131,35 @@ def _record_request(
         except Exception:
             obj = None
         if isinstance(obj, dict) and obj:
+            # GraphQL-over-HTTP: operation variables are the real inputs.
+            gql_query = obj.get("query") or obj.get("mutation")
+            if isinstance(gql_query, str) and ("graphql" in (parsed.path or "").lower()
+                                               or "{" in gql_query):
+                gql_vars = obj.get("variables") if isinstance(obj.get("variables"), dict) else {}
+                for vname in list(gql_vars)[:25]:
+                    if vname not in seen["params"]:
+                        seen["params"].add(vname)
+                        bundle["params"].append(vname)
+                    vec_key = (method, f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}", vname, "graphql")
+                    if vec_key not in seen["vectors"]:
+                        seen["vectors"].add(vec_key)
+                        bundle["api_vectors"].append({
+                            "url": f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}",
+                            "method": "POST", "param": vname, "kind": "graphql",
+                            "json_template": {"variables": gql_vars},
+                            "source": bundle["source_type"],
+                        })
+                for oid in harvest_object_ids(gql_vars, url=url, source=bundle["source_type"]):
+                    okey = (oid["param"], oid["value"], oid["url"])
+                    if okey not in seen["object_ids"]:
+                        seen["object_ids"].add(okey)
+                        bundle["object_ids"].append(oid)
+                return
+            for oid in harvest_object_ids(obj, url=url, source=bundle["source_type"]):
+                okey = (oid["param"], oid["value"], oid["url"])
+                if okey not in seen["object_ids"]:
+                    seen["object_ids"].add(okey)
+                    bundle["object_ids"].append(oid)
             flat_template = {}
             for k, v in obj.items():
                 if isinstance(v, (str, int, float, bool)) or v is None:
@@ -178,7 +221,36 @@ def _init_seen() -> dict:
         "api_eps": set(),
         "vectors": set(),
         "forms": set(),
+        "object_ids": set(),
     }
+
+
+def _harvest_response_json(bundle: dict, seen: dict, url: str, body_text: str):
+    """Harvest object IDs from a JSON response body (bounded, id-fields only)."""
+    text = str(body_text or "").strip()
+    if not text or text[:1] not in ("{", "["):
+        return
+    try:
+        obj = json.loads(text[:512 * 1024])
+    except Exception:
+        return
+    for oid in harvest_object_ids(obj, url=url, source=bundle["source_type"]):
+        okey = (oid["param"], oid["value"], oid["url"])
+        if okey not in seen["object_ids"]:
+            seen["object_ids"].add(okey)
+            bundle["object_ids"].append(oid)
+
+
+def _finalize_bundle(bundle: dict) -> dict:
+    """Attach scored/deduped discovery vectors + per-source stats."""
+    anchor = (bundle.get("urls") or [""])[0]
+    discovery = discovery_from_traffic_bundle(bundle, base_url=anchor,
+                                              target_domain="*")
+    bundle["discovery"] = discovery
+    bundle["discovery_stats"] = discovery["discovery_stats"]
+    # Scored DAST-ready vectors (graphql excluded there, kept in discovery).
+    bundle["scored_vectors"] = discovery["api_vectors"]
+    return bundle
 
 
 def parse_har_data(raw_text: str) -> dict:
@@ -224,8 +296,12 @@ def parse_har_data(raw_text: str) -> dict:
             content_type=mime,
             form_fields=form_fields or None,
         )
+        resp_obj = entry.get("response") if isinstance(entry.get("response"), dict) else {}
+        content_obj = resp_obj.get("content") if isinstance(resp_obj.get("content"), dict) else {}
+        if content_obj.get("text"):
+            _harvest_response_json(bundle, seen, url, str(content_obj["text"]))
 
-    return bundle
+    return _finalize_bundle(bundle)
 
 
 def load_har_file(path: str) -> dict:
@@ -324,8 +400,19 @@ def parse_burp_xml_data(raw_text: str) -> dict:
                 headers=headers,
                 body_text=body,
             )
+            resp_el = item.find("response")
+            if resp_el is not None and resp_el.text:
+                raw_resp = resp_el.text
+                if str(resp_el.attrib.get("base64", "")).lower() == "true":
+                    try:
+                        raw_resp = base64.b64decode(raw_resp.strip()).decode(
+                            "utf-8", errors="replace")
+                    except Exception:
+                        raw_resp = ""
+                _head, _sep, resp_body = raw_resp.replace("\r\n", "\n").partition("\n\n")
+                _harvest_response_json(bundle, seen, url, resp_body)
 
-    return bundle
+    return _finalize_bundle(bundle)
 
 
 def load_burp_xml_file(path: str) -> dict:
@@ -353,4 +440,6 @@ def summarize_traffic_bundle(bundle: dict) -> dict:
         "params": len(b.get("params") or []),
         "hosts": list(b.get("hosts") or [])[:25],
         "tokens_detected": len(b.get("tokens") or []),
+        "object_ids": len(b.get("object_ids") or []),
+        "discovery_stats": b.get("discovery_stats") or {},
     }

@@ -17,6 +17,12 @@ from concurrent.futures import as_completed
 from core.config import DEFAULT_TIMEOUT
 from core.concurrency import ScanThreadPool, ScanCancelled
 from core.http_client import PersistentSession, managed_session, normalize_url
+from core.discovery import (
+    DiscoveryCollector,
+    extract_sourcemap_discovery,
+    extract_text_routes,
+    run_authenticated_crawl,  # noqa: F401  (re-exported for the coordinator)
+)
 from core.scope import is_excluded as _scope_excluded
 from core.secrets import scan_secrets
 from core.ui import print_info, print_success, print_warning, print_table, Colors
@@ -94,7 +100,10 @@ class LinkExtractor(HTMLParser):
         elif tag == "form":
             action = urljoin(self.base_url, attrs_dict.get("action", "") or "")
             method = attrs_dict.get("method", "GET").upper()
-            self._current_form = {"action": action, "method": method, "inputs": []}
+            # Preserve enctype so DAST can route multipart/file forms to the
+            # dedicated upload checker instead of generic form probes.
+            enctype = str(attrs_dict.get("enctype", "") or "").strip().lower()
+            self._current_form = {"action": action, "method": method, "enctype": enctype, "inputs": []}
             self.forms.append(self._current_form)
 
         elif tag in ("input", "textarea", "select") and self._current_form is not None:
@@ -203,15 +212,22 @@ def _seed_robots_and_sitemap(session: PersistentSession, base_url: str, target_d
 
 
 def extract_js_routes(text: str, base_url: str, target_domain: str) -> tuple:
-    """Extract relative API/app routes, normalized template-literal paths, and in-scope URLs from JS."""
+    """Extract relative API/app routes, normalized template-literal paths, and in-scope URLs from JS.
+
+    Backed by ``core.discovery.extract_text_routes`` (fetch/axios/XHR call
+    sites with method+body keys, template literals, string concatenation,
+    router paths, GraphQL variables); legacy regexes remain as a fallback.
+    Returns ``(endpoints, hosts)`` sorted by discovery score.
+    """
     if not text:
         return [], []
     endpoints = []
     hosts = []
     seen_ep = set()
     seen_hosts = set()
+    scored = {}
 
-    def _add_ep(raw_route: str):
+    def _add_ep(raw_route: str, score: int = 0):
         cleaned = TEMPLATE_VAR_REGEX.sub("1", raw_route.strip())
         path_only = cleaned.split("?", 1)[0].lower()
         if any(path_only.endswith(ext) for ext in STATIC_EXTENSIONS):
@@ -219,9 +235,15 @@ def extract_js_routes(text: str, base_url: str, target_domain: str) -> tuple:
         if path_only in _MIME_PREFIXES or path_only.startswith("//"):
             return
         full = urljoin(base_url, cleaned)
-        if is_same_domain(full, target_domain) and full not in seen_ep:
-            seen_ep.add(full)
-            endpoints.append(full)
+        if is_same_domain(full, target_domain):
+            if full not in seen_ep:
+                seen_ep.add(full)
+                endpoints.append(full)
+            scored[full] = max(scored.get(full, 0), score)
+
+    for vec in extract_text_routes(text, base_url, target_domain=target_domain,
+                                   source="js", max_routes=200):
+        _add_ep(vec["url"], score=vec.get("score", 0))
 
     for tm in JS_TEMPLATE_ROUTE_REGEX.findall(text):
         _add_ep(tm)
@@ -246,14 +268,7 @@ def extract_js_routes(text: str, base_url: str, target_domain: str) -> tuple:
                     seen_ep.add(full_u)
                     endpoints.append(full_u)
 
-    def _route_priority(u: str) -> tuple:
-        p = urlparse(u)
-        low_path = (p.path or "").lower()
-        is_api = any(tok in low_path for tok in ("/api/", "/rest/", "/graphql", "/v1/", "/v2/", "/v3/", "/auth/"))
-        has_q = bool(p.query)
-        return (0 if (is_api and has_q) else 1 if has_q else 2 if is_api else 3, u)
-
-    endpoints.sort(key=_route_priority)
+    endpoints.sort(key=lambda u: (-scored.get(u, 0), u))
     return endpoints[:120], hosts
 
 
@@ -378,12 +393,21 @@ def _analyze_script_and_map(js_url: str, dom: str, js_resp: dict = None, map_res
         "websockets": [],
         "grpc_endpoints": [],
         "chunks": [],
+        "vectors": [],
+        "parameters": [],
+        "object_ids": [],
     }
     if js_resp and js_resp.get("status") == 200:
         body = js_resp.get("body", "")
         eps, hosts = extract_js_routes(body, js_url, dom)
         out["endpoints"].extend(eps)
         out["hosts"].extend(hosts)
+        for vec in extract_text_routes(body, js_url, target_domain=dom,
+                                       source="js", max_routes=150):
+            if vec.get("param"):
+                out["vectors"].append(vec)
+                if vec["param"] not in out["parameters"]:
+                    out["parameters"].append(vec["param"])
         out["chunks"].extend(extract_js_chunk_urls(body, js_url, dom))
         ws_list, grpc_list = extract_realtime_endpoints(body, js_url, dom)
         out["websockets"].extend(ws_list)
@@ -429,6 +453,15 @@ def _analyze_script_and_map(js_url: str, dom: str, js_resp: dict = None, map_res
                     for g in m_grpc:
                         if g not in out["grpc_endpoints"]:
                             out["grpc_endpoints"].append(g)
+                sm_discovery = extract_sourcemap_discovery(mbody, js_url, target_domain=dom)
+                for vec in sm_discovery["vectors"]:
+                    out["vectors"].append(vec)
+                    if vec.get("param") and vec["param"] not in out["parameters"]:
+                        out["parameters"].append(vec["param"])
+                for ep in sm_discovery["endpoints"]:
+                    if ep not in out["endpoints"]:
+                        out["endpoints"].append(ep)
+                out["object_ids"].extend(sm_discovery["object_ids"])
             except Exception:
                 pass
     return out
@@ -447,8 +480,17 @@ def _inspect_single_script(session: PersistentSession, js_url: str, target_domai
     except Exception:
         pass
 
-    if js_url.split("?")[0].lower().endswith((".js", ".mjs")):
+    map_url = ""
+    if js_resp and js_resp.get("body"):
+        m_map = re.search(r"//#\s*sourceMappingURL=([^\s\"']+)",
+                          js_resp["body"][-8192:])
+        if m_map and not m_map.group(1).startswith("data:"):
+            candidate = urljoin(js_url, m_map.group(1).strip())
+            if is_same_domain(candidate, dom):
+                map_url = candidate
+    if not map_url and js_url.split("?")[0].lower().endswith((".js", ".mjs")):
         map_url = js_url.split("?")[0] + ".map"
+    if map_url:
         try:
             map_resp = session.request("GET", map_url, follow_redirects=False)
         except ScanCancelled:
@@ -475,6 +517,7 @@ def _inspect_external_scripts(
     threads: int = 8,
     cancel_event=None,
     use_async: bool = False,
+    discovery_collector=None,
 ) -> list:
     """Concurrently fetch in-scope external JS bundles (plus bounded Wave 2 lazy SPA chunks)
     to harvest API endpoints, hosts, secrets, library versions, and exposed .js.map files."""
@@ -523,6 +566,12 @@ def _inspect_external_scripts(
                     seen_secret_keys.add(key)
                     exposed_secrets.append(sec)
                     print_warning(f"Hardcoded secret in JS: {sec['type']} ({sec['evidence']}) @ {sec.get('source', js_url)}")
+        if discovery_collector is not None:
+            for vec in res.get("vectors") or []:
+                src = (vec.get("sources") or ["js"])[0]
+                discovery_collector.add_vector(vec, source=src)
+            for oid in res.get("object_ids") or []:
+                discovery_collector.add_object_id(oid)
         if res["sourcemap"]:
             sm = res["sourcemap"]
             exposed_sourcemaps.append(sm)
@@ -652,6 +701,7 @@ def run_web_crawler(
     seen_dir_listings = set()
     detected_packages = {}
     robots_seeds = []
+    discovery = DiscoveryCollector(target_url, target_domain=target_domain, exclude=exclude)
 
     visited = set()
     queued = set()
@@ -729,6 +779,7 @@ def run_web_crawler(
                             seen_csrf_actions.add(csrf["action"])
                             csrf_issues.append(csrf)
                     discovered_endpoints.add(form["action"])
+                    discovery.add_form(form, source="crawl")
                     for inp in form["inputs"]:
                         discovered_params.add(inp["name"])
 
@@ -745,6 +796,14 @@ def run_web_crawler(
                         exposed_secrets.append(sec)
                         print_warning(f"Hardcoded secret in __NEXT_DATA__: {sec['type']} ({sec['evidence']}) @ {final_url}")
 
+                for vec in extract_text_routes(body, final_url,
+                                               target_domain=target_domain,
+                                               source="js", max_routes=80):
+                    if vec.get("param"):
+                        discovery.add_vector(vec, source="js")
+                    else:
+                        discovery.add_url(vec["url"], source="js",
+                                          method=vec.get("method", "GET"))
                 js_eps, js_hosts = extract_js_routes(body, final_url, target_domain)
                 for full_api_route in js_eps:
                     discovered_endpoints.add(full_api_route)
@@ -780,6 +839,7 @@ def run_web_crawler(
                         continue
 
                     discovered_endpoints.add(link_clean)
+                    discovery.add_url(link_clean, source="crawl")
                     _extract_query_params(link_clean, discovered_params)
                     if urlparse(link_clean).query:
                         parameterized_endpoints.add(link_clean)
@@ -874,6 +934,7 @@ def run_web_crawler(
             threads=threads,
             cancel_event=cancel_event,
             use_async=can_async,
+            discovery_collector=discovery,
         )
         for ch in lazy_chunks_discovered:
             discovered_scripts.add(ch)
@@ -934,6 +995,7 @@ def run_web_crawler(
             f"{len(discovered_grpc)} gRPC-Web service(s)."
         )
 
+    discovery_result = discovery.finalize()
     return {
         "pages_visited": len(visited),
         "robots_sitemap_seeds": len(robots_seeds),
@@ -955,4 +1017,11 @@ def run_web_crawler(
         "exposed_secrets": exposed_secrets,
         "directory_listings": directory_listings,
         "mined_parameters": mined_discovered,
+        # Aggressive discovery layer (core.discovery): scored, deduped
+        # vectors with per-source stats (crawl/js/sourcemap) for the
+        # coordinator to merge with openapi/graphql/har/burp/auth-crawl.
+        "discovery": discovery_result,
+        "discovery_stats": discovery_result["discovery_stats"],
+        "discovery_vectors": discovery_result["api_vectors"],
+        "object_ids": discovery_result["object_ids"],
     }

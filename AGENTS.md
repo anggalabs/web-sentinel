@@ -7,7 +7,7 @@ This file carries persistent architectural context, invariants, and workflow con
 ## 1. Project Overview & Positioning
 
 - **Repository**: `https://github.com/anggalabs/web-sentinel`
-- **PyPI Package**: `web-sentinel` (latest published: **`v5.10.0`**)
+- **PyPI Package**: `web-sentinel` (latest published: **`v6.0.0`**)
 - **Container Image**: `ghcr.io/anggalabs/web-sentinel`
 - **Positioning**: Industry-grade modular Web/API Security Audit & Reconnaissance Platform serving **both Pentesters/Bug Bounty Hunters and AppSec/DevSecOps CI teams**.
 - **User Preferences**:
@@ -28,13 +28,18 @@ This file carries persistent architectural context, invariants, and workflow con
 
 ---
 
-## 3. Codebase Map (v5.10.0)
+## 3. Codebase Map (v6.0.0)
 
 ### Entry Point
-- `sentinel.py` — CLI entry point, grouped `--help` (`build_arg_parser`), `ScanContext`, Modules 1–12 pipeline, grouped interactive menu, `--list-modules`, `-q`/`--quiet`, `--no-color`, `--profile bugbounty`/`--bounty`, `--import-subdomains`/`--import-urls`/`--import-har`/`--import-burp` (`ingest_subdomains`/`ingest_urls`/`ingest_har`/`ingest_burp`), `--scope-file`, `--wordlist-profile`/`--list-wordlists`, `--config`, `--ignore`, `--export-ignore`/`--from-report`, `--ignore-add`/`--ignore-reason`, `--diff`/`--diff-reports`/`--fail-on-new`, `--summary-md`/`--github-summary`, `--workspace`/`--list-workspaces`/`--workspace-report`/`--workspace-trends`/`--workspace-digest`, `--export-issues`/`--issues-min-severity`/`--issues-dry-run`/`--issues-from-report`, `--org-name`/`--report-title`, `--resume`, `--plugins-dir`/`--plugin`/`--list-plugins`/`--validate-plugins`/`--new-plugin`, `--template-pack`/`--packs-dir`/`--list-packs`/`--new-template`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--csrf-verify`, `--session-replay`, `--async-http`, `--profile-scan`, `--watch`, `--web`.
+- `sentinel.py` — CLI entry point, grouped `--help` (`build_arg_parser`), `ScanContext`, Modules 1–12 pipeline, grouped interactive menu, `--list-modules`, `-q`/`--quiet`, `--no-color`, `--profile bugbounty`/`--bounty`, `--profile critical`/`--critical-hunt` (Critical Hunt: modules 1,3,4,5,6,7,9,11,12, template severities critical/high, prioritised DAST vectors/hosts, `finalize_critical_hunt` chaining+summary into reports), `--import-subdomains`/`--import-urls`/`--import-har`/`--import-burp` (`ingest_subdomains`/`ingest_urls`/`ingest_har`/`ingest_burp`), `--scope-file`, `--wordlist-profile`/`--list-wordlists`, `--config`, `--ignore`, `--export-ignore`/`--from-report`, `--ignore-add`/`--ignore-reason`, `--diff`/`--diff-reports`/`--fail-on-new`, `--summary-md`/`--github-summary`, `--workspace`/`--list-workspaces`/`--workspace-report`/`--workspace-trends`/`--workspace-digest`, `--export-issues`/`--issues-min-severity`/`--issues-dry-run`/`--issues-from-report`, `--org-name`/`--report-title`, `--resume`, `--plugins-dir`/`--plugin`/`--list-plugins`/`--validate-plugins`/`--new-plugin`, `--template-pack`/`--packs-dir`/`--list-packs`/`--new-template`, `--update-templates`, `--validate-templates`, `--oast-url`/`--oast-listen`, `--authz-write-probes`, `--csrf-verify`, `--session-replay`, `--async-http`, `--profile-scan`, `--watch`, `--web`.
 
 ### Core Engine (`core/`)
 - `core/ui.py` — Pure-stdlib responsive terminal UI design system (`banner`, `print_header`, `print_kv_panel`, `print_audit_summary`, width-aware ANSI-safe `print_table`, `LiveProgress` TTY bar, semantic `severity_badge`, `configure_ui`, `NO_COLOR`/`--no-color`/`--quiet` support preserving ANSI for Web UI `StdoutRouter`).
+- `core/critical.py` — Pure-stdlib Critical Hunt logic (no probing): profile data (`critical_hunt_profile`), host/DAST-vector prioritisation, exploit chaining over existing findings (`build_critical_chains`, confidence capped, deduped, evidence-required), and summary/coverage notes (`build_critical_summary`, explicit BOLA-not-tested note without two auth contexts) + Markdown renderer.
+- `core/topology.py` — Pure-stdlib read-only attack-surface graph builder (`build_topology`) mapping existing module results + aggregated findings to `{nodes, edges, summary}` (target/host/ip/service/endpoint/finding/group, severity rollup, 140-node cap with "+N lainnya" groups); served via `GET /api/jobs/<id>/topology` & `GET /api/reports/<name>/topology`, rendered as zero-CDN SVG (`#/topology`, Topologi result tab) with `createElementNS`/`textContent` only.
+- `core/discovery.py` — Authenticated deep crawl (`run_authenticated_crawl`, GET-only, bounded refresh, auth-only/primary-object harvesting) + aggressive JS/source-map/OpenAPI/GraphQL/HAR/Burp discovery (`DiscoveryCollector`, `merge_discovery_results`, per-source stats, value scoring); wired via `--auth-crawl` (auto in Critical Hunt with auth profiles).
+- `modules/critical_checks.py` — Bounded non-destructive differential critical checks (`run_critical_checks`): race (declared benign candidates only), cache poisoning (unique cache-buster), password-reset poisoning (GET-only, no reset requested), OAuth flow, GraphQL mutation authz (benign allowlist only), WebSocket authz, JWT weak secret (offline, masked), second-order injection; runs in Module 12 (`--no-critical-checks` skips), findings aggregate via the `Critical Checks` reporter module.
+- `core/nuclei_import.py` + `core/oast.py` — Safe read-only Nuclei subset import (`--nuclei-templates`, rejects unsafe/unsupported with reasons, dedupes vs bundled, `{{interactsh-url}}` -> operator OAST) and operator-configured external OAST (`--oast-server`/`--oast-token-env`, token redacted, off by default).
 - `core/sbom.py` — Pure-stdlib CycloneDX 1.5 SBOM + VEX JSON exporter (`build_cyclonedx_sbom`, `.cdx.json`) mapping JS libs (`pkg:npm`), server banners, tech stack, OpenAPI/GraphQL/WebSocket `services[]`, OSV CVEs & high-signal findings.
 - `core/traffic_import.py` — Pure-stdlib HAR 1.2 JSON & Burp Suite XML traffic importer (`parse_har_data`, `parse_burp_xml_data`, `summarize_traffic_bundle`, `<!ENTITY>` guard) extracting authenticated URLs, forms, JSON API vectors, params & JWTs.
 - `core/config.py` — `VERSION` (keep in sync with `pyproject.toml`), default timeouts/threads, ports, WAF signatures, built-in wordlists & 5 curated tech-adaptive `WORDLIST_PROFILES` (`get_wordlist_profile`, `list_wordlist_profiles`).
@@ -81,7 +86,7 @@ This file carries persistent architectural context, invariants, and workflow con
 
 ### DevSecOps Distribution & Benchmarks
 - `benchmarks/accuracy_benchmark.py` — Pure-stdlib offline Scientific Accuracy Benchmark measuring Precision %, Recall %, F1 %, Trap Suppression Rate %, and WAF coverage alerting (`--json`, `--min-precision`, `--min-recall`).
-- `benchmarks/realworld_benchmark.py` — Pure-stdlib Real-World Benchmark Harness targeting OWASP Juice Shop, OWASP crAPI, and DVWA across both live external targets (`--url`) and offline faithful behavioral suites (`--suite all`, `--min-precision`, `--min-recall`, `--json`).
+- `benchmarks/realworld_benchmark.py` — Pure-stdlib Real-World Benchmark Harness targeting OWASP Juice Shop, OWASP crAPI, and DVWA across both live external targets (`--url`) and offline faithful behavioral suites (`--suite all`, `--min-precision`, `--min-recall`, `--min-critical-recall`, `--json`); crAPI suite is a 13-expected/4-trap offline replica with severity-aware critical scoring, live `--url` mode targets a user-run crAPI (harness never starts Docker).
 - `Dockerfile`, `.dockerignore` — Non-root multi-stage Python 3.12 image (`ARG EXTRAS=""`).
 - `action.yml` — Reusable composite GitHub Action (Node 24 actions) with safe `env:` wiring, `--template-pack`, `--async-http`, `--diff`/`--fail-on-new`, Delta SARIF upload, and automatic `$GITHUB_STEP_SUMMARY`.
 - `.github/workflows/`: `ci.yml` (Node 24 actions, syntax/templates, `-W error::ResourceWarning` unit tests, `accuracy_benchmark.py` & `realworld_benchmark.py` gates), `release.yml` (PyPI publish on `v*` tag), `docker.yml` (GHCR push on `v*` tag).
@@ -94,6 +99,7 @@ This file carries persistent architectural context, invariants, and workflow con
 - **Keep-Alive Truncation**: When `PersistentSession._read_bounded` truncates a response (`truncated=True`), always drop the pooled socket so unread trailing bytes never corrupt subsequent requests.
 - **Atomic Job Completion in Web UI**: In `JobManager._run()`, set `job.status = final_status` inside `finally:` *after* final `snapshot_results()`, `flush_log()`, `save_scan()`, and `clear_scan_checkpoint()`.
 - **DAST Deduplication & Timing**: Deduplicate findings by `(type, method, path, param)` (never drop distinct endpoints sharing a param name). Keep blind time-based checks sequential so latency baselines remain accurate.
+- **Dashboard Bind/Host/Auth Safety**: Default bind is localhost-only; `--lan` (or any non-loopback bind) must always require an auth token (auto-generated if none configured, never silently open on LAN), and Host validation must stay mode-aware (LAN: private/link-local IPs + `*.local` with the dashboard port; public/rebinding Hosts rejected). The printed Phone URL must use the detected LAN IP, not `127.0.0.1`.
 - **Dashboard XSS Safety**: Never inject scan output via `innerHTML` in `webui/static/app.js`; always use `el()` / `textContent`.
 - **CSV Formula Neutralization**: Always sanitize CSV cells with `csv_safe()` in `core/reporter.py`.
 - **Safe DSL Sandbox**: `core/dsl.py` must NEVER use `eval()`/`exec()` or allow `ast.Attribute`, `ast.Subscript`, lambdas, comprehensions, or dunder identifiers; always enforce AST node count, expression length, and repeat-length caps.
@@ -118,7 +124,7 @@ python sentinel.py --validate-templates
 python benchmarks/accuracy_benchmark.py --min-precision 95 --min-recall 90
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
-*(Baseline `v5.10.0`: **176/176 tests OK**, **75/75 templates valid**, **100% Precision / 100% Recall / 100% Trap Suppression** across `accuracy_benchmark.py` & `realworld_benchmark.py`, **0 ResourceWarnings**.)*
+*(Baseline `v6.0.0`: **304/304 tests OK**, **75/75 templates valid**, **100% Precision / 100% Recall / 100% Trap Suppression / 100% Critical Recall** across `accuracy_benchmark.py` & `realworld_benchmark.py`, **0 ResourceWarnings**.)*
 
 ### Release Checklist (GitHub + PyPI + GHCR Docker)
 1. Bump version in both `pyproject.toml` and `core/config.py` (`VERSION`).

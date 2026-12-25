@@ -31,9 +31,19 @@ from core.config_profile import (
     export_ignore_from_report,
 )
 from core.auth import load_auth_profile, authenticate_session, extract_bearer_or_jwt_tokens, refresh_session_profile
-from core.oast import OastClient
+from core.oast import OastClient, build_external_oast_client
+from core.discovery import run_authenticated_crawl, merge_discovery_results
+from core.nuclei_import import import_nuclei_templates
 from core.profiler import ScanProfiler
 from core.coverage import assess_scan_coverage
+from core.critical import (
+    build_critical_chains,
+    build_critical_summary,
+    critical_hunt_profile,
+    prioritize_dast_vectors,
+    prioritize_hosts,
+    render_critical_summary_markdown,
+)
 from core.checkpoint import save_scan_checkpoint, restore_context_state, clear_scan_checkpoint
 from core.plugin_loader import discover_plugins, execute_plugin, scaffold_plugin, validate_plugins
 from core.traffic_import import (
@@ -86,7 +96,8 @@ from modules.templates_scanner import (
 )
 from modules.threat_intel import run_threat_intel_hunter
 from modules.crawler import run_web_crawler
-from modules.dast_scanner import run_dast_audit
+from modules.dast_scanner import run_dast_audit, _build_audit_vectors
+from modules.critical_checks import run_critical_checks
 from modules.tls_audit import run_tls_audit
 from modules.dns_audit import run_dns_audit
 from modules.api_audit import run_api_discovery
@@ -187,6 +198,15 @@ class ScanContext:
     api_write_ops: list = field(default_factory=list)
     graphql_endpoints: list = field(default_factory=list)
     discovered_tokens: list = field(default_factory=list)
+    auth_crawl: bool = False
+    critical_checks: bool = True
+    extra_templates: list = field(default_factory=list)
+    nuclei_import_summary: dict = field(default_factory=dict)
+    websocket_urls: list = field(default_factory=list)
+    discovery_stats: dict = field(default_factory=dict)
+    auth_only_endpoints: list = field(default_factory=list)
+    primary_object_urls: list = field(default_factory=list)
+    discovery_coverage_notes: list = field(default_factory=list)
     _reauth_callback: object = None
 
     def build_session(self, follow_redirects: bool = False) -> PersistentSession:
@@ -427,6 +447,8 @@ def ingest_traffic_bundle(ctx: ScanContext, bundle: dict, label: str = None) -> 
             ctx.discovered_tokens.append(tok)
             added["tokens"] += 1
 
+    if b.get("discovery_stats"):
+        ctx.discovery_stats = b["discovery_stats"]
     if any(added.values()):
         src_desc = label or b.get("source_type", "traffic")
         print_info(
@@ -503,13 +525,20 @@ def build_context(
     cli_headers = parse_cli_headers(args.header, args.cookie)
     auth_prof = load_auth_profile(getattr(args, "auth_profile", None)) if getattr(args, "auth_profile", None) else {}
     sec_prof = load_auth_profile(getattr(args, "auth_profile_secondary", None)) if getattr(args, "auth_profile_secondary", None) else {}
-    profile = "bugbounty" if getattr(args, "bounty", False) else str(getattr(args, "profile", "appsec") or "appsec").lower()
+    if getattr(args, "critical_hunt", False):
+        profile = "critical"
+    elif getattr(args, "bounty", False):
+        profile = "bugbounty"
+    else:
+        profile = str(getattr(args, "profile", "appsec") or "appsec").lower()
+    if profile not in ("appsec", "bugbounty", "critical"):
+        profile = "appsec"
 
     raw_max_sub = getattr(args, "max_sub_scan", 5)
-    if profile == "bugbounty" and raw_max_sub == 5:
+    if profile in ("bugbounty", "critical") and raw_max_sub == 5:
         raw_max_sub = 15
     raw_max_pages = getattr(args, "max_pages", 30)
-    if profile == "bugbounty" and raw_max_pages == 30:
+    if profile in ("bugbounty", "critical") and raw_max_pages == 30:
         raw_max_pages = 60
 
     workspace = normalize_workspace(getattr(args, "workspace", DEFAULT_WORKSPACE))
@@ -522,6 +551,32 @@ def build_context(
         if pe not in merged_excludes:
             merged_excludes.append(pe)
 
+    _crit = critical_hunt_profile() if profile == "critical" else {}
+    _crit_flags = _crit.get("flags") or {}
+    _tpl_severities = _split_csv(getattr(args, "severity", None))
+    if profile == "critical" and not _tpl_severities:
+        _tpl_severities = list(_crit_flags.get("severity") or ["critical", "high"])
+    _tpl_packs = _split_csv(getattr(args, "template_pack", None))
+    if profile == "critical" and not _tpl_packs:
+        _tpl_packs = list(_crit_flags.get("template_pack") or [])
+    _wordlist_profile = getattr(args, "wordlist_profile", None)
+    if profile == "critical" and not _wordlist_profile and not getattr(args, "wordlist", None):
+        _wordlist_profile = _crit_flags.get("wordlist_profile")
+
+    _extra_templates = []
+    _nuclei_summary = {}
+    _nuclei_paths = getattr(args, "nuclei_templates", None) or []
+    if _nuclei_paths:
+        _imp = import_nuclei_templates(list(_nuclei_paths))
+        _extra_templates = _imp.get("templates") or []
+        _nuclei_summary = _imp.get("summary") or {}
+        print_info(
+            "Nuclei import: {imported} imported, {rejected} rejected, "
+            "{duplicates} duplicate(s), {skipped} skipped.".format(**{
+                k: _nuclei_summary.get(k, 0)
+                for k in ("imported", "rejected", "duplicates", "skipped")}))
+        for _rej in (_imp.get("rejected") or [])[:10]:
+            print_warning(f"Nuclei template rejected ({_rej.get('source')}): {'; '.join(_rej.get('errors') or [])}")
     ctx = ScanContext(
         domain=domain,
         url=url,
@@ -536,7 +591,7 @@ def build_context(
         ),
         proxy=args.proxy,
         wordlist=args.wordlist,
-        wordlist_profile=getattr(args, "wordlist_profile", None),
+        wordlist_profile=_wordlist_profile,
         default_headers=cli_headers,
         threads=args.threads,
         timeout=args.timeout,
@@ -556,11 +611,11 @@ def build_context(
         templates_dir=getattr(args, "templates_dir", None),
         packs_dir=getattr(args, "packs_dir", None),
         template_packs=resolve_template_packs(
-            _split_csv(getattr(args, "template_pack", None)),
+            _tpl_packs,
             packs_dirs=[getattr(args, "packs_dir", None)] if getattr(args, "packs_dir", None) else None,
         ),
         template_tags=_split_csv(getattr(args, "tags", None)),
-        template_severities=_split_csv(getattr(args, "severity", None)),
+        template_severities=_tpl_severities,
         http2=bool(getattr(args, "http2", False)),
         async_http=bool(getattr(args, "async_http", False)),
         profile_scan=bool(getattr(args, "profile_scan", False)),
@@ -571,6 +626,11 @@ def build_context(
         csrf_active_probes=bool(getattr(args, "csrf_verify", False)),
         session_replay_probes=bool(getattr(args, "session_replay", False)),
         oast_client=oast_client,
+        auth_crawl=bool(getattr(args, "auth_crawl", False))
+        or (profile == "critical" and bool(auth_prof or sec_prof)),
+        critical_checks=not bool(getattr(args, "no_critical_checks", False)),
+        extra_templates=_extra_templates,
+        nuclei_import_summary=_nuclei_summary,
         plugins_dir=getattr(args, "plugins_dir", None),
         enabled_plugins=_split_csv(getattr(args, "plugin", None)),
     )
@@ -713,6 +773,61 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
             ctx.graphql_endpoints = [
                 g for g in api_res["graphql_endpoints"] if ctx.in_scope(g.get("url", ""))
             ]
+        ctx.websocket_urls = list(c_res.get("websocket_endpoints") or [])
+        # Merge aggressive discovery (crawl/JS/sourcemap/OpenAPI/GraphQL/SPA)
+        # and, when enabled, the authenticated deep crawl of both accounts.
+        _disc_parts = [c_res.get("discovery"), api_res.get("discovery")]
+        _auth_res = None
+        if ctx.auth_crawl:
+            _auth_res = run_authenticated_crawl(
+                ctx.url,
+                primary_profile=ctx.auth_profile or None,
+                secondary_profile=ctx.secondary_auth_profile or None,
+                known_endpoints=list(ctx.discovered_endpoints) + list(ctx.api_endpoints),
+                exclude=ctx.exclude or None,
+                scope_policy=ctx.scope_policy,
+                timeout=ctx.timeout,
+                proxy=ctx.proxy,
+                cancel_event=ctx.cancel_event,
+                session_factory=lambda: ctx.build_session(),
+            )
+            _disc_parts.append(_auth_res)
+            ctx.auth_only_endpoints = list(_auth_res.get("auth_only_endpoints") or [])
+            ctx.primary_object_urls = list(_auth_res.get("primary_object_urls") or [])
+            ctx.discovery_coverage_notes = list(_auth_res.get("coverage_notes") or [])
+            for _note in ctx.discovery_coverage_notes:
+                print_warning(f"Auth crawl coverage: {_note}")
+        _merged = merge_discovery_results(
+            [d for d in _disc_parts if d],
+            base_url=ctx.url, target_domain=ctx.domain,
+            exclude=ctx.exclude or None, scope_policy=ctx.scope_policy,
+        )
+        ctx.discovery_stats = _merged.get("discovery_stats") or {}
+        _seen_vec = {(v.get("method"), v.get("url"), v.get("param"), v.get("kind")) for v in ctx.api_vectors}
+        for _v in _merged.get("api_vectors") or []:
+            _k = (_v.get("method"), _v.get("url"), _v.get("param"), _v.get("kind"))
+            if _k not in _seen_vec and ctx.in_scope(_v.get("url", "")):
+                _seen_vec.add(_k)
+                ctx.api_vectors.append(_v)
+        for _e in _merged.get("parameterized_endpoints") or []:
+            if ctx.in_scope(_e) and _e not in ctx.discovered_endpoints:
+                ctx.discovered_endpoints.append(_e)
+        for _pn in _merged.get("parameters") or []:
+            if _pn not in ctx.discovered_params:
+                ctx.discovered_params.append(_pn)
+        _seen_form = {(f.get("method"), f.get("action")) for f in ctx.discovered_forms}
+        for _f in _merged.get("forms") or []:
+            _fk = (_f.get("method"), _f.get("action"))
+            if _fk not in _seen_form and ctx.in_scope(_f.get("action", "")):
+                _seen_form.add(_fk)
+                ctx.discovered_forms.append(_f)
+        ctx.reporter.add_result("Attack Surface Discovery", {
+            "discovery_stats": ctx.discovery_stats,
+            "auth_only_endpoints": ctx.auth_only_endpoints,
+            "primary_object_urls": ctx.primary_object_urls,
+            "coverage_notes": ctx.discovery_coverage_notes,
+            "auth_crawl_enabled": bool(ctx.auth_crawl),
+        })
         ctx.reporter.add_result("Web Crawler", c_res)
         if api_res.get("specs_found") or api_res.get("graphql_endpoints") or api_res.get("websockets_audited"):
             ctx.reporter.add_result("API Security Audit", api_res)
@@ -776,6 +891,7 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
                 oast_client=ctx.oast_client,
                 cancel_event=ctx.cancel_event,
                 use_async=ctx.async_http,
+                extra_templates=ctx.extra_templates or None,
             )
         ctx.reporter.add_result("Template Vulnerability Audit", res)
 
@@ -796,14 +912,25 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
         if show_header:
             print_header("MODUL 9 · Active DAST Injection Audit", step=step, total=total)
         extra_urls = [u for u in ctx.historical_urls if ctx.in_scope(u)]
+        api_vectors = ctx.api_vectors
+        discovered_endpoints = ctx.discovered_endpoints
+        if ctx.profile == "critical":
+            # High-value vectors (id/url/file/cmd/upload/JSON-write) must not
+            # lose their bounded DAST budget to generic parameters.
+            api_vectors = prioritize_dast_vectors(list(api_vectors or []))
+            discovered_endpoints = [
+                v["url"] for v in prioritize_dast_vectors(
+                    [{"method": "GET", "url": u, "param": ""} for u in discovered_endpoints]
+                )
+            ]
         with ctx.build_session(follow_redirects=True) as sess:
             res = run_dast_audit(
                 ctx.url,
                 discovered_params=ctx.discovered_params,
-                discovered_endpoints=ctx.discovered_endpoints,
+                discovered_endpoints=discovered_endpoints,
                 discovered_forms=ctx.discovered_forms,
                 extra_urls=extra_urls,
-                api_vectors=ctx.api_vectors,
+                api_vectors=api_vectors,
                 session=sess,
                 timeout=ctx.timeout,
                 threads=ctx.threads,
@@ -838,7 +965,10 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
         if show_header:
             print_header("MODUL 12 · Auth, JWT & Access-Control Audit", step=step, total=total)
         crawl_eps = (ctx.reporter.report_data.get("modules", {}).get("Web Crawler") or {}).get("endpoints") or []
-        candidates = list(dict.fromkeys(list(crawl_eps) + list(ctx.discovered_endpoints)))
+        candidates = list(dict.fromkeys(
+            list(crawl_eps) + list(ctx.discovered_endpoints)
+            + [e.get("url") for e in ctx.auth_only_endpoints if isinstance(e, dict) and e.get("url")]
+            + list(ctx.primary_object_urls)))
         with ctx.build_session(follow_redirects=False) as sess:
             res = run_auth_audit(
                 ctx.url,
@@ -859,6 +989,23 @@ def _execute_module_body(mod_id: str, ctx: ScanContext, show_header: bool = True
                 cancel_event=ctx.cancel_event,
             )
         ctx.reporter.add_result("Authentication & Access Control", res)
+        if ctx.critical_checks:
+            _vectors = _build_audit_vectors(
+                ctx.url, ctx.discovered_params, ctx.discovered_endpoints,
+                ctx.discovered_forms, api_vectors=ctx.api_vectors)
+            with ctx.build_session(follow_redirects=False) as sess:
+                _cc = run_critical_checks(
+                    ctx.url, session=sess, vectors=_vectors,
+                    candidate_urls=candidates,
+                    graphql_endpoints=ctx.graphql_endpoints,
+                    websocket_urls=ctx.websocket_urls,
+                    observed_tokens=ctx.discovered_tokens,
+                    proxy=ctx.proxy, timeout=ctx.timeout,
+                    cancel_event=ctx.cancel_event)
+            ctx.reporter.add_result("Critical Checks", {
+                "findings": _cc, "total_findings": len(_cc)})
+            if _cc:
+                print_warning(f"Critical Checks: {len(_cc)} finding(s) from race/cache/reset/OAuth/GraphQL-mutation/WebSocket/JWT/second-order checks.")
 
 
 def deep_scan_subdomains(ctx: ScanContext):
@@ -894,8 +1041,10 @@ def deep_scan_subdomains(ctx: ScanContext):
         ]
         if not hosts:
             return
+        if ctx.profile == "critical":
+            hosts = prioritize_hosts(hosts)
         hosts = hosts[:limit]
-        mode_label = "Template" if ctx.profile == "bugbounty" else "Template + Headers"
+        mode_label = "Template" if ctx.profile in ("bugbounty", "critical") else "Template + Headers"
         print_header(f"SUBDOMAIN DEEP SCAN ({len(hosts)} prioritized host, {mode_label})")
 
         all_findings = []
@@ -912,9 +1061,11 @@ def deep_scan_subdomains(ctx: ScanContext):
                     tpl = run_template_scanner(
                         sub_url, threads=ctx.threads, session=sess, timeout=ctx.timeout,
                         packs=ctx.template_packs or None,
+                        severities=ctx.template_severities or None,
                         packs_dirs=[ctx.packs_dir] if ctx.packs_dir else None,
                         oast_client=ctx.oast_client, cancel_event=ctx.cancel_event,
                         use_async=ctx.async_http,
+                        extra_templates=ctx.extra_templates or None,
                     )
                 for f in tpl.get("findings", []):
                     all_findings.append({**f, "host": host_label, "url": f.get("url", sub_url)})
@@ -922,7 +1073,7 @@ def deep_scan_subdomains(ctx: ScanContext):
                 break
             except Exception as e:
                 print_warning(f"Template scan gagal untuk {host_label}: {e}")
-            if ctx.profile == "bugbounty":
+            if ctx.profile in ("bugbounty", "critical"):
                 continue
             try:
                 with ctx.build_session(follow_redirects=True) as sess:
@@ -958,8 +1109,52 @@ def _compute_scan_coverage(ctx: ScanContext, telemetry: dict = None) -> dict:
     return assess_scan_coverage(tel, profiler=ctx.profiler.summary(), waf_detected=waf_det)
 
 
+def finalize_critical_hunt(ctx: ScanContext) -> dict:
+    """Build explicit exploit chains + Critical Hunt summary (no new probing).
+
+    Runs over already-extracted findings (including profile-suppressed chain
+    ingredients such as cookie-scope evidence), stores the result as the
+    "Critical Hunt" module so chains flow into reports/topology, and returns
+    the summary dict. Idempotent: re-running replaces the previous result.
+    """
+    if ctx.profile != "critical":
+        return {}
+    modules = ctx.reporter.report_data.get("modules", {})
+    modules.pop("Critical Hunt", None)
+    findings = ctx.reporter.extract_security_findings(include_suppressed=True)
+    chains = build_critical_chains(findings)
+    auth_contexts = (1 if ctx.auth_profile else 0) + (1 if ctx.secondary_auth_profile else 0)
+    summary = build_critical_summary(
+        findings=findings,
+        modules=modules,
+        auth_contexts=auth_contexts,
+        coverage=_compute_scan_coverage(ctx),
+    )
+    # Summary counts must reflect the chains actually emitted.
+    summary["chains"] = chains
+    counts = summary.get("counts") or {}
+    counts["chains"] = len(chains)
+    counts["chains_critical"] = sum(1 for c in chains if str(c.get("severity", "")).upper() == "CRITICAL")
+    counts["chains_high"] = sum(1 for c in chains if str(c.get("severity", "")).upper() == "HIGH")
+    summary["counts"] = counts
+    ctx.reporter.add_result("Critical Hunt", {
+        "profile": "critical",
+        "findings": chains,
+        "total_chains": len(chains),
+        "summary": summary,
+        "summary_markdown": render_critical_summary_markdown(summary),
+        "coverage_notes": summary.get("coverage_notes") or [],
+    })
+    for note in summary.get("coverage_notes") or []:
+        print_warning(f"Critical Hunt coverage: {note}")
+    if chains:
+        print_warning(f"Critical Hunt: {len(chains)} exploit chain(s) correlated from existing findings.")
+    return summary
+
+
 def export_reports(ctx: ScanContext) -> list:
     """Save configured report formats and return created file paths."""
+    finalize_critical_hunt(ctx)
     tel = ctx.telemetry.snapshot()
     ctx.reporter.set_telemetry(tel)
     ctx.reporter.set_profile(ctx.profiler.summary())
@@ -1009,11 +1204,12 @@ def _apply_config_profile(args):
         "ignore": None, "diff": None, "summary_md": None, "db": None, "auth_profile": None, "auth_profile_secondary": None,
         "plugins_dir": None, "import_subdomains": None, "import_urls": None, "import_har": None, "import_burp": None,
         "oast_url": None, "oast_poll_url": None, "oast_listen": None, "oast_public_url": None,
+        "oast_server": None, "oast_token_env": None, "nuclei_templates": None,
     }
     for key, default_val in defaults.items():
         if key in profile and getattr(args, key, default_val) == default_val:
             setattr(args, key, profile[key])
-    for flag in ("all", "no_blind", "http2", "async_http", "profile_scan", "spa", "bounty", "authz_write_probes", "csrf_verify", "session_replay", "fail_on_new", "github_summary", "issues_dry_run", "quiet", "no_color"):
+    for flag in ("all", "auth_crawl", "no_critical_checks", "no_blind", "http2", "async_http", "profile_scan", "spa", "bounty", "critical_hunt", "authz_write_probes", "csrf_verify", "session_replay", "fail_on_new", "github_summary", "issues_dry_run", "quiet", "no_color"):
         if profile.get(flag) and not getattr(args, flag, False):
             setattr(args, flag, True)
     if profile.get("headers"):
@@ -1067,7 +1263,7 @@ def _print_scan_plan(ctx: ScanContext, planned_mods: list, target_idx: int = 1, 
         auth_kind = ctx.auth_profile.get("type", "headers") if ctx.auth_profile else "headers"
         items.append(("Auth", f"{auth_kind} ({len(ctx.default_headers)} header(s))"))
     if ctx.oast_client is not None:
-        items.append(("OAST", getattr(ctx.oast_client, "listen_url", None) or getattr(ctx.oast_client, "oast_url", "active")))
+        items.append(("OAST", (ctx.oast_client.safe_summary().get("listen_url") or ctx.oast_client.safe_summary().get("server_origin") or "active") if hasattr(ctx.oast_client, "safe_summary") else "active"))
     title = f"Scan Configuration ({target_idx}/{target_total})" if target_total > 1 else "Scan Configuration"
     print_kv_panel(title, items, accent=Colors.CYAN)
 
@@ -1176,22 +1372,34 @@ def interactive_menu(args, ignore_rules=None, triage_map=None):
 
 
 def _build_oast_client(args):
-    oast_url = getattr(args, "oast_url", None)
+    """Build the OAST client; external servers are operator-configured only."""
+    oast_server = getattr(args, "oast_server", None) or getattr(args, "oast_url", None)
     oast_listen = getattr(args, "oast_listen", None)
-    if not oast_url and not oast_listen:
+    if not oast_server and not oast_listen:
         return None
-    client = OastClient(
-        oast_url=oast_url,
-        poll_url=getattr(args, "oast_poll_url", None),
-        listen_addr=oast_listen,
-        public_url=getattr(args, "oast_public_url", None),
-        proxy_url=getattr(args, "proxy", None),
-        timeout=getattr(args, "timeout", DEFAULT_TIMEOUT),
-    )
-    if client.listen_url:
-        print_info(f"OAST callback listener active at {client.listen_url}")
-    elif client.oast_url:
-        print_info(f"OAST external callback configured: {client.oast_url}")
+    if oast_server and not oast_listen:
+        client = build_external_oast_client(
+            server_url=oast_server,
+            poll_url=getattr(args, "oast_poll_url", None),
+            auth_token_env=getattr(args, "oast_token_env", None),
+            poll_interval=getattr(args, "oast_poll_interval", None) or 0.25,
+            proxy_url=getattr(args, "proxy", None),
+            timeout=getattr(args, "timeout", DEFAULT_TIMEOUT),
+        )
+    else:
+        client = OastClient(
+            oast_url=oast_server,
+            poll_url=getattr(args, "oast_poll_url", None),
+            listen_addr=oast_listen,
+            public_url=getattr(args, "oast_public_url", None),
+            proxy_url=getattr(args, "proxy", None),
+            timeout=getattr(args, "timeout", DEFAULT_TIMEOUT),
+        )
+    _summary = client.safe_summary() if hasattr(client, "safe_summary") else {}
+    if _summary.get("listen_url"):
+        print_info(f"OAST callback listener active at {_summary['listen_url']}")
+    elif _summary.get("server_origin"):
+        print_info(f"OAST external callback configured: {_summary['server_origin']}")
     return client
 
 
@@ -1222,7 +1430,14 @@ def _run_batch(targets, selected, args, ignore_rules, store, watch_mode: bool = 
                 print_info(f"Resuming scan '{scan_id}' (completed: {', '.join(ran_mods) or 'none'})")
             else:
                 scan_id = uuid.uuid4().hex[:12]
-                planned_mods = [mid for mid in ALL_MODULE_IDS if args.all or mid in selected]
+                if args.all:
+                    planned_mods = list(ALL_MODULE_IDS)
+                elif selected:
+                    planned_mods = [mid for mid in ALL_MODULE_IDS if mid in selected]
+                elif getattr(args, "critical_hunt", False) or str(getattr(args, "profile", "")).lower() == "critical":
+                    planned_mods = list(critical_hunt_profile().get("modules") or [])
+                else:
+                    planned_mods = []
                 ran_mods = []
 
             _print_scan_plan(ctx, planned_mods, target_idx=idx, target_total=len(targets))
@@ -1413,9 +1628,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "  web-sentinel -t example.com --all\n"
         "  web-sentinel -t example.com -m 3,4,7 --async-http --profile-scan\n"
         "  web-sentinel -t example.com --bounty --scope-file scope.txt --wordlist-profile api\n"
+        "  web-sentinel -t example.com --critical-hunt --auth-profile primary.json --auth-profile-secondary secondary.json\n"
         "  web-sentinel -t https://api.site.com -m 7 --diff base.json --fail-on high --fail-on-new\n"
         "  web-sentinel --workspace acme --workspace-report acme --org-name 'Acme Corp'\n"
         "  web-sentinel --web --port 8765\n"
+        "  web-sentinel --web --lan   # open the printed Phone URL on Android/iPhone (same Wi-Fi)\n"
         "  web-sentinel --list-modules"
     )
     parser = argparse.ArgumentParser(
@@ -1442,12 +1659,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_mod.add_argument("--all", action="store_true", help="Run all 12 audit modules end-to-end")
     g_mod.add_argument("-m", "--modules", metavar="IDS", help="Comma-separated module IDs (e.g. 1,3,4,7,10,11,12)")
     g_mod.add_argument("--list-modules", action="store_true", help="List all 12 audit modules with descriptions and exit")
-    g_mod.add_argument("--profile", choices=["appsec", "bugbounty"], default="appsec", metavar="MODE", help="Reporting profile: appsec (full) or bugbounty (high-signal)")
+    g_mod.add_argument("--profile", choices=["appsec", "bugbounty", "critical"], default="appsec", metavar="MODE", help="Scan profile: appsec (full), bugbounty (high-signal), or critical (Critical Hunt: critical/high pathways + chaining)")
     g_mod.add_argument("--bounty", action="store_true", help="Shorthand for --profile bugbounty")
+    g_mod.add_argument("--critical-hunt", action="store_true", help="Critical Hunt Mode: template exposures (critical/high), prioritized DAST injection (incl. upload/mass-assignment/prototype-pollution), auth/BOLA audit, takeover, and exploit chaining; defaults to modules 1,3,4,5,6,7,9,11,12")
     g_mod.add_argument("--spa", action="store_true", help="Enable Playwright headless SPA crawler ([browser] extra)")
     g_mod.add_argument("--no-blind", action="store_true", help="Disable time-based blind DAST checks for faster runs")
-    g_mod.add_argument("--max-sub-scan", type=int, default=5, metavar="N", help="Max live subdomains to deep-scan (0=off, default: 5 / 15 bounty)")
-    g_mod.add_argument("--max-pages", type=int, default=30, metavar="N", help="Crawler page cap (default: 30 / 60 bounty)")
+    g_mod.add_argument("--max-sub-scan", type=int, default=5, metavar="N", help="Max live subdomains to deep-scan (0=off, default: 5 / 15 bounty+critical)")
+    g_mod.add_argument("--max-pages", type=int, default=30, metavar="N", help="Crawler page cap (default: 30 / 60 bounty+critical)")
     g_mod.add_argument("--max-scripts", type=int, default=40, metavar="N", help="Crawler JS bundle inspection cap (default: 40)")
 
     g_tpl = parser.add_argument_group("Templates, Fuzzing & Plugins")
@@ -1458,6 +1676,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_tpl.add_argument("--tags", metavar="TAGS", help="Filter templates by comma-separated tags (e.g. api,cloud)")
     g_tpl.add_argument("--severity", metavar="SEVS", help="Filter templates/baseline by severity (e.g. critical,high)")
     g_tpl.add_argument("--templates-dir", metavar="DIR", help="Extra directory of custom JSON/YAML templates")
+    g_tpl.add_argument("--nuclei-templates", action="append", default=[], metavar="PATH", help="Import Nuclei community templates (file/dir, repeatable); only the safe read-only subset is converted, unsafe/unsupported templates are rejected with reasons")
     g_tpl.add_argument("--update-templates", metavar="URL", help="Download & validate template pack from URL")
     g_tpl.add_argument("--validate-templates", action="store_true", help="Validate all JSON/YAML templates and exit")
     g_tpl.add_argument("-w", "--wordlist", metavar="FILE", help="Custom wordlist file for Module 5 directory fuzzing")
@@ -1472,6 +1691,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_auth = parser.add_argument_group("Authentication & OAST")
     g_auth.add_argument("--auth-profile", metavar="FILE", help="Primary JSON auth profile (multi_step, form/json_login, bearer, basic)")
     g_auth.add_argument("--auth-profile-secondary", metavar="FILE", help="Secondary JSON auth profile for BOLA/IDOR diff (Module 12)")
+    g_auth.add_argument("--auth-crawl", action="store_true", help="Authenticated deep crawl with primary/secondary profiles (auto-enabled in Critical Hunt when a profile is set); harvests auth-only endpoints and primary object IDs for DAST/BOLA")
+    g_auth.add_argument("--no-critical-checks", action="store_true", help="Skip the Critical Checks phase in Module 12 (race/cache/reset/OAuth/GraphQL-mutation/WebSocket/JWT-weak-secret/second-order)")
     g_auth.add_argument("--authz-write-probes", action="store_true", help="Probe OpenAPI write endpoints (POST/PUT/PATCH/DELETE) in Module 12")
     g_auth.add_argument("--csrf-verify", action="store_true", help="Active CSRF token-enforcement probe on state-changing endpoints (Module 12, opt-in)")
     g_auth.add_argument("--session-replay", action="store_true", help="Verify session fixation & post-logout token replay via isolated sessions (Module 12, opt-in)")
@@ -1481,6 +1702,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_auth.add_argument("--oast-poll-url", metavar="URL", help="Optional polling endpoint for external OAST callbacks")
     g_auth.add_argument("--oast-listen", metavar="HOST:PORT", help="Start built-in local OAST HTTP listener (e.g. 127.0.0.1:8899)")
     g_auth.add_argument("--oast-public-url", metavar="URL", help="Public advertised URL for local OAST listener behind NAT")
+    g_auth.add_argument("--oast-server", metavar="URL", help="Operator-owned external OAST server URL (modern alias of --oast-url; supports {{token}} placeholder); nothing is sent to any third party unless you configure this")
+    g_auth.add_argument("--oast-token-env", metavar="NAME", help="Name of the environment variable holding the OAST poll auth token (never pass the token itself on the command line)")
+    g_auth.add_argument("--oast-poll-interval", type=float, default=0.25, metavar="SEC", help="External OAST poll interval seconds (default: 0.25)")
 
     g_net = parser.add_argument_group("Performance & Network")
     g_net.add_argument("--threads", type=int, default=DEFAULT_THREADS, metavar="N", help=f"Concurrent worker threads (default: {DEFAULT_THREADS})")
@@ -1527,6 +1751,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_ui = parser.add_argument_group("Web Dashboard & Output")
     g_ui.add_argument("--web", action="store_true", help="Launch interactive browser Web Dashboard")
     g_ui.add_argument("--host", default="127.0.0.1", metavar="ADDR", help="Web Dashboard bind address (default: 127.0.0.1)")
+    g_ui.add_argument("--lan", action="store_true", help="LAN mode for phone access: bind 0.0.0.0, print the phone URL, auto-generate an auth token if none is set (same Wi-Fi required)")
     g_ui.add_argument("--port", type=int, default=8765, metavar="PORT", help="Web Dashboard port (default: 8765)")
     g_ui.add_argument("--auth-token", default=None, metavar="TOKEN", help="Optional Bearer token for Web Dashboard (or WEBSENTINEL_UI_TOKEN)")
     g_ui.add_argument("--no-browser", action="store_true", help="Do not auto-open browser when starting --web")
@@ -1858,6 +2083,7 @@ def main():
             auth_token=args.auth_token,
             db_path=args.db,
             plugins_dir=args.plugins_dir,
+            lan=args.lan,
         )
         return
 

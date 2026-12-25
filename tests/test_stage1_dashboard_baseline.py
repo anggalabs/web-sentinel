@@ -287,7 +287,7 @@ class WebDashboardStage1Tests(unittest.TestCase):
     def test_meta_contains_v52_profiles_bounty_preset_and_updated_modules(self):
         status, meta = self.get_json("/api/meta")
         self.assertEqual(status, 200)
-        self.assertEqual(meta["profiles"], ["appsec", "bugbounty"])
+        self.assertEqual(meta["profiles"], ["appsec", "bugbounty", "critical"])
         self.assertEqual(meta["defaults"]["profile"], "appsec")
         self.assertEqual(meta["defaults"]["max_pages"], 30)
         self.assertEqual(meta["defaults"]["max_scripts"], 40)

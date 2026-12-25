@@ -433,7 +433,7 @@ class Reporter:
         finding_list_mods = [
             "Template Vulnerability Audit", "DAST Injection Audit", "TLS/SSL Audit",
             "DNS & Email Security", "API Security Audit", "Authentication & Access Control",
-            "SPA Crawler",
+            "SPA Crawler", "Critical Hunt", "Critical Checks",
         ]
         for mk in modules.keys():
             if mk.startswith("Plugin:") and mk not in finding_list_mods:
@@ -461,6 +461,9 @@ class Reporter:
                     entry["cwe"] = f["cwe"]
                 if f.get("references"):
                     entry["references"] = list(f["references"])
+                for _k in ("chain_type", "chain_ingredients", "affected_locations", "affected_count", "remediation"):
+                    if f.get(_k):
+                        entry[_k] = f[_k]
                 findings.append(entry)
 
         mis = modules.get("Misconfiguration Audit", {})
@@ -645,12 +648,12 @@ class Reporter:
             f["fingerprint"] = finding_fingerprint(f)
 
         active, suppressed = apply_suppressions(findings, self.ignore_rules, self.triage_map)
-        if self.profile == "bugbounty":
+        if self.profile in ("bugbounty", "critical"):
             bounty_active = []
             for f in active:
                 if _is_bugbounty_noise(f):
                     f["suppressed"] = True
-                    f["suppressed_reason"] = "profile:bugbounty"
+                    f["suppressed_reason"] = f"profile:{self.profile}"
                     suppressed.append(f)
                 else:
                     bounty_active.append(f)
@@ -777,6 +780,11 @@ class Reporter:
                 md_lines.append("- **ASVS Controls Impacted:** " + ", ".join(f"`{k}` ({v})" for k, v in comp["asvs"].items()))
             md_lines.append("")
 
+        _crit_mod = self.report_data.get("modules", {}).get("Critical Hunt") or {}
+        if isinstance(_crit_mod, dict) and _crit_mod.get("summary_markdown"):
+            md_lines.append(str(_crit_mod["summary_markdown"]).rstrip())
+            md_lines.append("")
+
         if findings:
             md_lines.append("## Aggregated Findings")
             md_lines.append("| Severity | CVSS | Confidence | Module | Finding | OWASP / ASVS / CWE | Location | Detail |")
@@ -897,6 +905,20 @@ class Reporter:
             f"<span class='ref'>ASVS {esc(ctrl)}: <strong>{n}</strong></span> "
             for ctrl, n in comp["asvs"].items()
         )
+        crit_html = ""
+        _crit_mod = self.report_data.get("modules", {}).get("Critical Hunt") or {}
+        if isinstance(_crit_mod, dict) and _crit_mod.get("summary"):
+            _cs = _crit_mod["summary"]
+            _cc = _cs.get("counts") or {}
+            _notes = "".join(f"<li>{esc(n)}</li>" for n in (_cs.get("coverage_notes") or []))
+            _notes_ul = f"<ul>{_notes}</ul>" if _notes else ""
+            crit_html = (
+                "<section class='module-card'><strong>Critical Hunt</strong>"
+                f"<div style='margin-top:8px'>Confirmed critical: <strong>{esc(_cc.get('critical_confirmed', 0))}</strong>"
+                f" &nbsp;|&nbsp; Exploit chains: <strong>{esc(_cc.get('chains', 0))}</strong>"
+                f" (critical {esc(_cc.get('chains_critical', 0))}, high {esc(_cc.get('chains_high', 0))})"
+                f" &nbsp;|&nbsp; High: <strong>{esc(_cc.get('high', 0))}</strong></div>{_notes_ul}</section>"
+            )
         compliance_html = ""
         if comp_items or asvs_items:
             compliance_html = (
@@ -1052,6 +1074,7 @@ class Reporter:
     <div class="card"><div class="num" style="color:#60a5fa">{counts['LOW']}</div><div class="lbl">LOW</div></div>
     <div class="card"><div class="num" style="color:#94a3b8">{counts['INFO']}</div><div class="lbl">INFO</div></div>
   </section>
+  {crit_html}
   {compliance_html}
   {prof_html}
   <h2>Aggregated Security Findings</h2>

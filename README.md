@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-%E2%89%A5%203.8-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-success.svg)](#why-web-sentinel)
-[![Version](https://img.shields.io/badge/version-5.10.0-informational.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.0.0-informational.svg)](CHANGELOG.md)
 
 </div>
 
@@ -70,6 +70,35 @@ on Linux, macOS, Windows, and Termux (Android).
   matching, deprecated protocols/ciphers, and extracts SAN subdomains.
 - **DNS hygiene & verified subdomain takeover** (Module 11): checks SPF, DMARC, CAA, NS
   redundancy, dangling CNAMEs, and HTTP body takeover fingerprints across 15+ cloud services.
+- **Critical Hunt Mode (`--profile critical` / `--critical-hunt`)**: a high-signal pass over
+  only the critical/high pathways — template exposures filtered to `critical,high` (packs
+  `quick-wins/secrets-vcs/cloud-devops/api-graphql`), prioritised DAST injection (high-value
+  `id/url/file/cmd/upload`/JSON-write vectors first), auth/BOLA/BOPLA audit, subdomain takeover,
+  and explicit **exploit chaining** over existing findings (SSRF+cloud metadata, open
+  redirect+OAuth, takeover+cookie scope, exposed secret+service, BOLA+excessive data). Defaults
+  to modules `1,3,4,5,6,7,9,11,12`, 15 deep-scanned subdomains and 60 crawl pages; reports gain a
+  Critical Hunt section (confirmed criticals, chains, coverage notes). Without two auth profiles
+  (`--auth-profile` + `--auth-profile-secondary`) the report explicitly states cross-account
+  BOLA/IDOR was **not** tested. Also available as the **Critical Hunt** preset/profile in the
+  Web Dashboard.
+  ```bash
+  web-sentinel -t example.com --critical-hunt \
+    --auth-profile primary.json --auth-profile-secondary secondary.json
+  ```
+- **Authenticated deep crawl (`--auth-crawl`)**: with primary/secondary auth profiles,
+  crawls the post-login area (bounded, GET-only, destructive paths skipped) and harvests
+  auth-only endpoints plus primary object IDs for DAST and cross-account BOLA. Auto-enabled
+  in Critical Hunt when a profile is set. Discovery from JS bundles, lazy chunks, source
+  maps, OpenAPI, GraphQL, and HAR/Burp imports is deduped, value-scored, and reported with
+  per-source statistics.
+- **Critical Checks (Module 12 phase, `--no-critical-checks` to skip)**: race condition,
+  cache poisoning, password-reset poisoning, OAuth flow abuse, GraphQL mutation authz,
+  WebSocket authz, JWT weak-secret (offline, masked), and second-order injection — all
+  bounded, non-destructive, and differential/confirmed before claiming severity.
+- **Operator OAST + Nuclei import**: `--oast-server https://oast.example.net
+  --oast-token-env MY_OAST_TOKEN` polls an OAST server you own (nothing is sent anywhere
+  by default); `--nuclei-templates path/to/templates/` imports the safe read-only subset
+  of Nuclei community templates, rejecting unsafe/unsupported ones with reasons.
 - **Bug Bounty Mode (`--profile bugbounty` / `--bounty`) & Tool Interop**: suppresses
   informational compliance noise, prioritizes deep subdomain scanning, and imports output from
   external tools (`--import-subdomains`, `--import-urls` from `subfinder`/`katana`/`gau`).
@@ -109,6 +138,12 @@ on Linux, macOS, Windows, and Termux (Android).
   - **Server-Side Template Injection (SSTI)**
   - **OS command injection** (time-based)
   - **SSRF (Cloud IMDSv1 + OAST Blind SSRF)** & **OAST Blind XXE** (`--oast-listen` / `--oast-url`)
+  - **Critical-surface checks** (bounded, sequential, differential re-confirmation):
+    **unrestricted file upload** (inert text marker only, dangerous filename extensions;
+    never a webshell, RCE is never claimed without proof), **mass assignment** (benign marker
+    field only — privilege fields in the schema are stripped from probe bodies and never set),
+    and **prototype pollution** (`__proto__`/`constructor.prototype` with a unique inert key,
+    confirmed only on a fresh-object differential).
   - Fast checks run concurrently; blind/time-based tests remain sequential and re-confirmed.
 - **Authentication, JWT, OAuth2/OIDC & Access Control** (Module 12 + `core/auth.py`): declarative auth
   profiles (`headers`, `basic`, `bearer`, `form_login`, `json_login`, `multi_step`) with pre-login CSRF
@@ -198,25 +233,49 @@ web-sentinel
 ### Web dashboard
 
 ```bash
-web-sentinel --web                                 # http://127.0.0.1:8765
+web-sentinel --web                                 # http://127.0.0.1:8765 (this computer only)
+web-sentinel --web --lan                           # phone access: open the printed Phone URL
 web-sentinel --web --port 9000 --no-browser -o out # custom port, no auto-open
 ```
 
 The dashboard lets you choose modules via presets (including the high-signal **Bug Bounty**
-preset), select `appsec` or `bugbounty` audit profiles, configure OAST callbacks, declarative
+preset), select `appsec`, `bugbounty`, or `critical` (Critical Hunt) audit profiles, configure OAST callbacks, declarative
 auth profiles, external subdomain/URL imports, crawler limits, and scope exclusions, watch a
 **live console**, cancel running scans, browse aggregated findings (with OWASP/CWE, PoC `curl`,
 inline triage, and one-click `.websentinel-ignore.json` export), inspect per-module views
 (including the **Live Web Prober** table and active JWT/BOLA metrics), saved reports, and the
-template catalog. You can also **compare a report against a previous scan** to see new, fixed,
-and regressed findings.
+template catalog. The **Attack Surface Topology** view (`#/topology`, shortcut `G`, also a
+**Topologi** tab on every scan/report) draws target, subdomains, IPs, services, endpoints/APIs,
+and findings as an interactive severity-coloured graph built from existing results. You can also
+**compare a report against a previous scan** to see new, fixed, and regressed findings.
 
 Keyboard shortcuts: `N` new scan · `S` scans · `R` reports · `T` templates · `M` monitor ·
-`/` search · `1`–`4` switch result tabs · `?` help. The active tab and module are stored in
+`G` topology · `/` search · `1`–`5` switch result tabs · `?` help. The active tab and module are stored in
 the URL, so back, refresh, and bookmarks return to the same view.
 
-> **Note:** Enable authentication via `--auth-token <SECRET>` (or `WEBSENTINEL_UI_TOKEN`)
-> whenever binding beyond `127.0.0.1` (e.g. `--host 0.0.0.0`) on shared networks.
+#### Open the dashboard from your phone (Android / iPhone)
+
+The default `--web` binds `127.0.0.1`, so **only the same computer** can open it — a
+phone browser can never reach `127.0.0.1` on your laptop. For phone access use LAN mode:
+
+```bash
+web-sentinel --web --lan
+```
+
+Then open the printed **Phone URL** (for example
+`http://192.168.1.10:8765/?token=...`) in Chrome/Safari on the phone. Requirements:
+
+- Phone and computer must be on the **same Wi-Fi** (disable mobile data / VPN on the
+  phone if it will not connect, and avoid guest Wi-Fi with client isolation).
+- Allow the **firewall** prompt (Windows Defender / macOS) for Python on private networks.
+- LAN mode always requires a token: if you did not set `--auth-token <SECRET>` (or
+  `WEBSENTINEL_UI_TOKEN`), one is **auto-generated** and embedded in the Phone URL.
+  Opening that link once exchanges the token for an HttpOnly cookie and redirects to a
+  clean URL, so the token does not stay in the address bar. Treat the Phone URL like a
+  password — anyone on the Wi-Fi who has it can use the dashboard — and stop the server
+  (`Ctrl+C`) when you are done.
+- Host-header validation stays strict: private/LAN IPs and `*.local` names are accepted
+  in LAN mode, public domain names (DNS rebinding) are rejected with `421`.
 
 ### Command-line automation
 
@@ -361,7 +420,7 @@ v4.0 mapping, CWE identifier, location, evidence, redacted `curl` PoC, and remed
 | `--ignore` | Suppression baseline JSON file (`.websentinel-ignore.json`). |
 | `--export-ignore`, `--from-report` | Export `.websentinel-ignore.json` from SQLite triage DB or a saved Web-Sentinel JSON report (supports `--severity`). |
 | `--ignore-add`, `--ignore-reason` | Append finding fingerprint(s) (repeatable) to `--ignore` file (default `.websentinel-ignore.json`) and exit. |
-| `--profile`, `--bounty` | Report profile: `appsec` (full compliance) or `bugbounty` (`--bounty`, high-signal noise filter). |
+| `--profile`, `--bounty`, `--critical-hunt` | Scan profile: `appsec` (full compliance), `bugbounty` (`--bounty`, high-signal noise filter), or `critical` (`--critical-hunt`, critical/high pathways + exploit chaining; default modules 1,3,4,5,6,7,9,11,12). |
 | `--import-subdomains`, `--import-urls` | Ingest external subdomain/URL lists (`subfinder`, `amass`, `katana`, `gau`, `waymore`). |
 | `--import-har`, `--import-burp` | Import real browser **HAR 1.2** or **Burp Suite XML** traffic to extract authenticated endpoints, forms, JSON API vectors, params & JWTs directly into DAST/AuthZ. |
 | `--max-pages`, `--max-scripts` | Crawler page limit (default `30` / `60` in `bugbounty`) and JS bundle inspection cap (default `40`). |
@@ -491,9 +550,29 @@ The full unit suite and offline Precision/Recall accuracy benchmark run locally 
 python scripts/verify.py
 # Scientific Precision / Recall / False-Positive Trap Suppression scorecards:
 python benchmarks/accuracy_benchmark.py --min-precision 95 --min-recall 90
-python benchmarks/realworld_benchmark.py --suite all --min-precision 95 --min-recall 95
-# Live external target mode (e.g. Docker OWASP Juice Shop / crAPI / DVWA):
-# python benchmarks/realworld_benchmark.py --suite juiceshop --url http://127.0.0.1:3000
+python benchmarks/realworld_benchmark.py --suite all --min-precision 95 --min-recall 95 --min-critical-recall 100
+# Local live validation (localhost replica through the live path; not upstream):
+python benchmarks/realworld_benchmark.py --suite all --local-live --min-critical-recall 100
+# Live external target mode (run Juice Shop/DVWA/crAPI yourself, e.g. via Docker;
+# see --help for commands — the harness never starts Docker):
+# python benchmarks/realworld_benchmark.py --suite juiceshop --url http://127.0.0.1:3000 --min-critical-recall 80
+
+### crAPI critical-capture benchmark
+
+Offline (no Docker/internet, deterministic replica):
+`python benchmarks/realworld_benchmark.py --suite crapi --min-critical-recall 100`
+
+Live OWASP crAPI (run it yourself; the harness never starts Docker):
+1. Start crAPI per the upstream OWASP crAPI docs and create two test users.
+2. Save `primary.json` / `secondary.json` auth profiles, e.g.
+   `{"type": "json_login", "login_url": "/identity/api/auth/login", "payload": {"email": "alice@example.com", "password": "<password>"}, "token_json_path": "token", "verify_url": "/identity/api/v2/user/dashboard", "logout_url": "/identity/api/auth/logout", "logout_method": "POST"}`
+   (secondary: same shape for the second user, without logout).
+3. `python benchmarks/realworld_benchmark.py --suite crapi --url http://127.0.0.1:8888 --auth-profile primary.json --auth-profile-secondary secondary.json --min-critical-recall 80 --json reports/crapi-live.json`
+
+Live mode sends DAST probes and BFLA write probes; only point it at your own
+crAPI instance or another explicitly authorized target. The scorecard reports
+overall, critical-only, and high+critical Precision/Recall/F1;
+`--min-critical-recall` (default 80) exits non-zero below the gate.
 # or run unit tests directly:
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```

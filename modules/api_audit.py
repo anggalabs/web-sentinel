@@ -21,6 +21,11 @@ import ssl
 from urllib.parse import urljoin, urlparse
 
 from core.config import DEFAULT_TIMEOUT
+from core.discovery import (
+    DiscoveryCollector,
+    discovery_from_graphql,
+    discovery_from_openapi,
+)
 from core.concurrency import ScanCancelled
 from core.http_client import PersistentSession, managed_session, normalize_url, build_curl_reproducer
 from core.yaml_lite import load_yaml_text
@@ -343,6 +348,27 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
                         "content_type": "json",
                     })
 
+            # OpenAPI multipart/form-data: emit upload vectors for binary/file
+            # properties so the DAST file-upload checker can probe them with
+            # an inert text marker (field name comes from the schema, never guessed).
+            mp_media = content.get("multipart/form-data")
+            if isinstance(mp_media, dict) and isinstance(mp_media.get("schema"), dict):
+                mp_props, mp_siblings = _extract_schema_properties(spec, mp_media["schema"])
+                for prop_name, prop_schema in mp_props.items():
+                    fmt = str((prop_schema or {}).get("format") or "").lower()
+                    if fmt in ("binary", "byte") or any(
+                        hint in prop_name.lower() for hint in ("file", "upload", "avatar", "image", "picture", "attachment")
+                    ):
+                        vectors.append({
+                            "method": m_upper,
+                            "url": full_url,
+                            "param": prop_name,
+                            "sibling_fields": {
+                                k: v for k, v in mp_siblings.items() if k != prop_name
+                            },
+                            "content_type": "multipart",
+                        })
+
             if m_upper in ("POST", "PUT", "PATCH", "DELETE"):
                 write_operations.append({
                     "method": m_upper,
@@ -377,6 +403,21 @@ def parse_openapi_spec(spec: dict, base_url: str) -> dict:
         "write_operations": write_operations[:30],
         "webhooks": webhooks_out[:40],
     }
+
+
+def discovery_from_openapi_spec(spec: dict, base_url: str) -> dict:
+    """Scored/deduped discovery vectors from a raw OpenAPI/Swagger document.
+
+    Thin wrapper over ``core.discovery.discovery_from_openapi`` so the
+    coordinator can merge OpenAPI vectors with crawl/js/har/auth-crawl
+    vectors via ``core.discovery.merge_discovery_results``.
+    """
+    return discovery_from_openapi(spec, base_url)
+
+
+def discovery_from_graphql_info(info_or_schema: dict, gql_url: str) -> dict:
+    """Scored/deduped discovery vectors from a GraphQL schema or audit info."""
+    return discovery_from_graphql(info_or_schema, gql_url)
 
 
 _GQL_PREFERRED_SCALARS = (
@@ -1015,7 +1056,12 @@ def run_api_discovery(
     probe_urls = [urljoin(origin + "/", p.lstrip("/")) for p in COMMON_SPEC_PATHS]
     gql_urls = [urljoin(origin + "/", p.lstrip("/")) for p in COMMON_GRAPHQL_PATHS]
 
+    base_host = (parsed.hostname or "").lower()
     for u in (candidate_urls or []):
+        cand_host = (urlparse(str(u)).hostname or "").lower()
+        if cand_host and base_host and cand_host != base_host \
+                and not cand_host.endswith("." + base_host):
+            continue  # same-scope: never probe foreign spec/GraphQL URLs
         low = u.lower()
         if any(tok in low for tok in ("openapi", "swagger", "api-docs")) and u not in probe_urls:
             probe_urls.append(u)
@@ -1024,6 +1070,7 @@ def run_api_discovery(
 
     specs_found = []
     graphql_found = []
+    discovery = DiscoveryCollector(origin, target_domain=base_host)
     all_endpoints = []
     all_vectors = []
     all_templates = []
@@ -1040,6 +1087,9 @@ def run_api_discovery(
         ):
             return
         parsed_spec = parse_openapi_spec(doc, origin)
+        for vec in discovery_from_openapi(doc, origin)["vectors"]:
+            discovery.add_vector(vec, source="openapi",
+                                 auth_only=bool(vec.get("auth_only")))
         specs_found.append({
             "url": spec_url,
             "title": parsed_spec["title"],
@@ -1129,6 +1179,8 @@ def run_api_discovery(
                 break
             res = audit_graphql_endpoint(sess, gql_url)
             if res["detected"]:
+                for vec in discovery_from_graphql(res["info"], gql_url)["vectors"]:
+                    discovery.add_vector(vec, source="graphql")
                 graphql_found.append(res["info"])
                 findings.extend(res["findings"])
                 print_warning(
@@ -1192,6 +1244,7 @@ def run_api_discovery(
     else:
         print_info("No public OpenAPI/Swagger specification or GraphQL endpoint discovered.")
 
+    discovery_result = discovery.finalize()
     return {
         "mode": spec_mode,
         "specs_found": specs_found,
@@ -1204,4 +1257,9 @@ def run_api_discovery(
         "resource_templates": all_templates[:40],
         "write_operations": all_write_ops[:30],
         "findings": findings,
+        # Aggressive discovery layer: scored openapi/graphql vectors +
+        # per-source stats for coordinator merging.
+        "discovery": discovery_result,
+        "discovery_stats": discovery_result["discovery_stats"],
+        "discovery_vectors": discovery_result["api_vectors"],
     }

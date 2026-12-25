@@ -31,4 +31,4 @@ jobs:
     - name: Run Scientific Accuracy & Real-World Benchmarks
       run: |
         python3 -W error::ResourceWarning benchmarks/accuracy_benchmark.py --min-precision 95 --min-recall 90 --no-color
-        python3 -W error::ResourceWarning benchmarks/realworld_benchmark.py --suite all --min-precision 95 --min-recall 95 --no-color
+        python3 -W error::ResourceWarning benchmarks/realworld_benchmark.py --suite all --min-precision 95 --min-recall 95 --min-critical-recall 100 --no-color

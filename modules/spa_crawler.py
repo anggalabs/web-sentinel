@@ -12,6 +12,7 @@ import json
 from urllib.parse import urlparse, urljoin
 
 from core.capabilities import detect_capabilities
+from core.discovery import DiscoveryCollector, extract_text_routes
 from core.scope import is_excluded
 from core.ui import print_info, print_success, print_warning
 
@@ -115,6 +116,10 @@ def run_spa_crawler(
                 "endpoints": [],
                 "api_vectors": [],
                 "findings": [],
+                "discovery": {},
+                "discovery_stats": {},
+                "parameters": [],
+                "object_ids": [],
             }
 
         def _playwright_runner(url, limit, hdrs, prx, tout):
@@ -181,16 +186,28 @@ def run_spa_crawler(
     endpoints = set()
     api_vectors = []
     findings = []
+    discovery = DiscoveryCollector(target_url, target_domain=target_domain or None,
+                                   exclude=exclude)
 
     for pg in captured.get("pages") or []:
         p_url = pg.get("url", target_url)
         endpoints.add(p_url)
+        discovery.add_url(p_url, source="spa")
         findings.extend(scan_dom_sinks(pg.get("html", ""), source=p_url))
+        for vec in extract_text_routes(pg.get("html", ""), p_url,
+                                       target_domain=target_domain,
+                                       source="spa", max_routes=80):
+            if vec.get("param"):
+                discovery.add_vector(vec, source="spa")
+            else:
+                discovery.add_url(vec["url"], source="spa",
+                                  method=vec.get("method", "GET"))
         for link in pg.get("links") or []:
             full = urljoin(p_url, str(link)).split("#")[0]
             ph = (urlparse(full).hostname or "").lower()
             if (ph == target_domain or ph.endswith("." + target_domain)) and not is_excluded(full, exclude):
                 endpoints.add(full)
+                discovery.add_url(full, source="spa")
 
     for req in captured.get("requests") or []:
         r_url = req.get("url", "")
@@ -198,16 +215,26 @@ def run_spa_crawler(
         if not (ph == target_domain or ph.endswith("." + target_domain)) or is_excluded(r_url, exclude):
             continue
         endpoints.add(r_url)
-        api_vectors.extend(_extract_json_vectors_from_intercept(r_url, req.get("method", "GET"), req.get("post_data", "")))
+        discovery.add_url(r_url, source="spa",
+                          method=str(req.get("method", "GET")).upper())
+        for vec in _extract_json_vectors_from_intercept(r_url, req.get("method", "GET"), req.get("post_data", "")):
+            api_vectors.append(vec)
+            discovery.add_vector(vec, source="spa")
 
     print_success(
         f"SPA crawl complete: {len(captured.get('pages') or [])} pages rendered, "
         f"{len(endpoints)} routes/XHR endpoints, {len(api_vectors)} JSON vectors, {len(findings)} DOM sink finding(s)."
     )
+    discovery_result = discovery.finalize()
     return {
         "available": True,
         "pages_rendered": len(captured.get("pages") or []),
         "endpoints": sorted(endpoints),
         "api_vectors": api_vectors[:50],
         "findings": findings,
+        "discovery": discovery_result,
+        "discovery_stats": discovery_result["discovery_stats"],
+        "discovery_vectors": discovery_result["api_vectors"],
+        "parameters": discovery_result["parameters"],
+        "object_ids": discovery_result["object_ids"],
     }

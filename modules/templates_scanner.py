@@ -666,8 +666,15 @@ def load_templates(
     severities: list = None,
     packs: list = None,
     packs_dirs: list = None,
+    extra_templates: list = None,
 ) -> list:
-    """Load JSON & YAML templates from bundled + optional extra dirs with pack/tag/severity filtering."""
+    """Load JSON & YAML templates from bundled + optional extra dirs with pack/tag/severity filtering.
+
+    ``extra_templates`` are already-normalized template dicts (e.g. from
+    ``core.nuclei_import.import_nuclei_templates``); they are merged after
+    file templates (existing ids win) and before pack/tag/severity filters,
+    so imported rules participate in Critical Hunt selection like built-ins.
+    """
     dirs = []
     if templates_dir:
         dirs.append(os.path.expanduser(templates_dir))
@@ -704,6 +711,21 @@ def load_templates(
                 templates.append(tmpl)
             except Exception:
                 pass
+
+    for tmpl in extra_templates or []:
+        if not isinstance(tmpl, dict):
+            continue
+        norm = normalize_template(tmpl)
+        if not isinstance(norm, dict):
+            continue
+        tid = norm.get("id")
+        if not tid or str(tid).lower() in {str(x).lower() for x in seen_ids}:
+            continue
+        ok, _ = validate_template(norm)
+        if not ok:
+            continue
+        seen_ids.add(tid)
+        templates.append(norm)
 
     if packs:
         extra_pack_paths = list(packs_dirs or [])
@@ -1151,8 +1173,13 @@ def run_template_scanner(
     oast_client=None,
     cancel_event=None,
     use_async: bool = False,
+    extra_templates: list = None,
 ):
-    """Main runner for Template Vulnerability Scanner v4 (JSON + YAML · Payloads Matrix + DSL)."""
+    """Main runner for Template Vulnerability Scanner v4 (JSON + YAML · Payloads Matrix + DSL).
+
+    ``extra_templates``: normalized imported template dicts (see
+    ``core.nuclei_import``) merged via ``load_templates``.
+    """
     base_url = normalize_url(base_url)
     if not base_url.endswith("/"):
         base_url += "/"
@@ -1164,6 +1191,7 @@ def run_template_scanner(
         severities=severities,
         packs=packs,
         packs_dirs=packs_dirs,
+        extra_templates=extra_templates,
     )
     print_info(f"Loaded {len(templates)} security templates (Engine v4 · JSON + YAML).")
     print_info(f"Executing Template Vulnerability Audit on: {Colors.BOLD}{base_url}{Colors.RESET}")

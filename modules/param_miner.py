@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from concurrent.futures import as_completed
 
 from core.baseline import capture_endpoint_baseline, is_meaningful_diff
+from core.discovery import score_discovery_vector
 from core.config import DEFAULT_TIMEOUT
 from core.concurrency import ScanThreadPool, ScanCancelled
 from core.http_client import PersistentSession, managed_session, normalize_url
@@ -29,7 +30,42 @@ CANDIDATE_PARAMS = [
     "email", "name", "type", "format", "output", "mode", "sort", "order", "filter", "limit",
     "offset", "start", "count", "data", "json", "xml", "html", "content", "body", "message",
     "comment", "title", "desc", "value", "code", "hash", "sig", "signature", "ts", "time",
+    # Object-reference / tenancy inputs where BOLA & privilege bugs live.
+    "userId", "user_id", "accountId", "account_id", "orderId", "order_id",
+    "tenantId", "tenant_id", "orgId", "workspaceId", "invoiceId", "paymentId",
+    "documentId", "fileId", "customerId", "memberId", "ownerId", "role",
+    "isAdmin", "is_admin", "permission", "expand", "include", "fields",
 ]
+
+
+def rank_candidate_params(candidates=None, priority_params=None, target_url=""):
+    """Rank mining candidates by discovery value (id/url/file/cmd first).
+
+    ``priority_params`` (e.g. names harvested by auth-crawl/JS/OpenAPI
+    discovery) are always probed first.  Returns ``[{param, score, reasons}]``
+    sorted best-first; nothing is dropped.
+    """
+    ordered = []
+    seen = set()
+    for name in list(priority_params or []) + list(candidates or CANDIDATE_PARAMS):
+        name = str(name or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    priority = {str(n) for n in (priority_params or [])}
+    ranked = []
+    for idx, name in enumerate(ordered):
+        score, reasons = score_discovery_vector(
+            "GET", target_url or "/", name, "query")
+        if name in priority:
+            score = min(100, score + 25)
+            reasons = reasons + ["discovery-priority"]
+        ranked.append({"param": name, "score": score, "reasons": reasons,
+                       "_idx": idx})
+    ranked.sort(key=lambda r: (-r["score"], r["_idx"]))
+    for entry in ranked:
+        del entry["_idx"]
+    return ranked
 
 
 def _inject(url: str, param: str, value: str) -> str:
@@ -83,6 +119,8 @@ def _probe(session, url, param, canary, baseline):
 def mine_parameters(
     target_url: str,
     candidates: list = None,
+    priority_params: list = None,
+    max_candidates: int = None,
     proxy: str = None,
     session: PersistentSession = None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -91,7 +129,12 @@ def mine_parameters(
 ) -> dict:
     """Probe candidate parameters against target_url using 2-sample dynamic baseline calibration."""
     target_url = normalize_url(target_url)
-    candidates = list(dict.fromkeys(candidates or CANDIDATE_PARAMS))
+    ranked = rank_candidate_params(candidates, priority_params=priority_params,
+                                  target_url=target_url)
+    if max_candidates is not None:
+        ranked = ranked[:max(0, int(max_candidates))]
+    candidates = [entry["param"] for entry in ranked]
+    candidate_scores = {entry["param"]: entry for entry in ranked}
     canary = "wsmine" + uuid.uuid4().hex[:8]
     print_info(f"Mining {len(candidates)} candidate parameters on: {Colors.BOLD}{target_url}{Colors.RESET}")
 
@@ -156,7 +199,9 @@ def mine_parameters(
                 except ScanCancelled:
                     break
                 if res:
-                    entry = {"param": res[0], "signal": res[1], "url": target_url}
+                    entry = {"param": res[0], "signal": res[1], "url": target_url,
+                             "score": candidate_scores.get(res[0], {}).get("score", 0),
+                             "reasons": candidate_scores.get(res[0], {}).get("reasons", [])}
                     if res[2]:
                         entry["evidence_snippet"] = res[2]
                     discovered.append(entry)

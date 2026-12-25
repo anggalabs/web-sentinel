@@ -309,6 +309,47 @@ def _execute_multi_step_macro(
     return True, f"Authenticated via multi_step ({len(steps)} step(s))", last_resp
 
 
+def is_refreshable_profile(profile: dict) -> bool:
+    """True when an expired session can be refreshed without operator input
+    (``refresh_url`` or a re-runnable login macro).  Static header/bearer/
+    basic profiles cannot be refreshed."""
+    if not profile:
+        return False
+    if str(profile.get("refresh_url") or "").strip():
+        return True
+    ptype = str(profile.get("type") or ("multi_step" if profile.get("steps") else "headers")).lower().strip()
+    return ptype in ("form_login", "json_login", "multi_step", "macro")
+
+
+def profile_seed_urls(profile: dict, base_url: str) -> list:
+    """Post-login landing URLs declared by a profile, as absolute URLs.
+
+    Reads ``seed_urls`` / ``start_url`` / ``home_url`` / ``dashboard_url`` /
+    ``verify_url`` (in that order, deduped).  Login URLs are never seeds.
+    """
+    if not profile:
+        return []
+    raw = []
+    for key in ("seed_urls", "start_urls"):
+        val = profile.get(key)
+        if isinstance(val, (list, tuple)):
+            raw.extend(str(v) for v in val)
+        elif val:
+            raw.append(str(val))
+    for key in ("start_url", "home_url", "dashboard_url", "verify_url"):
+        if profile.get(key):
+            raw.append(str(profile[key]))
+    seeds = []
+    for item in raw:
+        item = item.strip()
+        if not item:
+            continue
+        full = item if item.startswith(("http://", "https://")) else urljoin(base_url, item)
+        if full not in seeds:
+            seeds.append(full)
+    return seeds[:12]
+
+
 def refresh_session_profile(session: PersistentSession, profile: dict, base_url: str) -> bool:
     """Refresh an expired session using `refresh_url` or by re-running the login macro."""
     if not profile:

@@ -280,6 +280,17 @@
   const TOKEN_KEY = 'ws.auth.token';
   function getAuthToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; } }
   function setAuthToken(tok) { try { if (tok) localStorage.setItem(TOKEN_KEY, tok); else localStorage.removeItem(TOKEN_KEY); } catch { /* ignore */ } }
+  // Phone/LAN login link carries ?token=... once; store it and strip it from
+  // the address bar so it does not linger in mobile browser history.
+  try {
+    const urlTok = new URLSearchParams(location.search).get('token');
+    if (urlTok) {
+      setAuthToken(urlTok);
+      const clean = new URL(location.href);
+      clean.searchParams.delete('token');
+      history.replaceState(null, '', clean.pathname + clean.search + clean.hash);
+    }
+  } catch { /* ignore */ }
   function withToken(url) {
     const tok = getAuthToken();
     if (!tok) return url;
@@ -417,6 +428,7 @@
     templates: 'Template & Playground',
     monitor: 'Monitoring & Workspaces',
     hub: 'Hub · Plugins, Traffic & Wordlists',
+    topology: 'Attack Surface Topology',
   };
   const routes = [
     [/^#\/overview$/, viewOverview, 'overview'],
@@ -428,6 +440,7 @@
     [/^#\/templates$/, viewTemplates, 'templates'],
     [/^#\/monitor$/, viewMonitor, 'monitor'],
     [/^#\/hub$/, viewHub, 'hub'],
+    [/^#\/topology$/, viewTopology, 'topology'],
   ];
 
   function render() {
@@ -535,6 +548,7 @@
         [
           ['appsec', 'AppSec / Compliance (Lengkap — termasuk hardening header, cookie, DNS)'],
           ['bugbounty', 'Bug Bounty (High-Signal — bebas noise N/A, prioritas target & takeover)'],
+          ['critical', 'Critical Hunt (critical/high saja — DAST prioritas, BOLA, takeover & exploit chaining)'],
         ].map(([v, l]) => el('option', { value: v, selected: initProfile === v }, l))),
       workspace: el('input', { type: 'text', id: 'f-workspace', placeholder: 'default (mis. acme-bounty, payments-q4)', value: prefs.workspace || d.workspace || 'default', spellcheck: 'false' }),
       threads: el('input', { type: 'number', id: 'f-threads', min: 1, max: 100, value: String(prefs.threads ?? d.threads) }),
@@ -543,8 +557,8 @@
       format: el('select', { id: 'f-format' },
         [['all', 'Standar (MD, JSON, HTML, SARIF)'], ['full', 'Lengkap (+ JUnit XML, CSV & CycloneDX SBOM)'], ['sbom', 'CycloneDX 1.5 SBOM (.cdx.json)'], ['html', 'HTML saja'], ['json', 'JSON saja'], ['md', 'Markdown saja'], ['sarif', 'SARIF saja'], ['junit', 'JUnit XML saja'], ['csv', 'CSV saja'], ['none', 'Jangan simpan']]
           .map(([v, l]) => el('option', { value: v, selected: (prefs.format ?? d.format) === v }, l))),
-      maxsub: el('input', { type: 'number', id: 'f-maxsub', min: 0, max: 50, value: String(prefs.maxsub ?? (initProfile === 'bugbounty' ? 15 : (d.max_sub_scan ?? 5))) }),
-      maxpages: el('input', { type: 'number', id: 'f-maxpages', min: 1, max: 500, value: String(prefs.maxpages ?? (initProfile === 'bugbounty' ? 60 : (d.max_pages ?? 30))) }),
+      maxsub: el('input', { type: 'number', id: 'f-maxsub', min: 0, max: 50, value: String(prefs.maxsub ?? ((initProfile === 'bugbounty' || initProfile === 'critical') ? 15 : (d.max_sub_scan ?? 5))) }),
+      maxpages: el('input', { type: 'number', id: 'f-maxpages', min: 1, max: 500, value: String(prefs.maxpages ?? ((initProfile === 'bugbounty' || initProfile === 'critical') ? 60 : (d.max_pages ?? 30))) }),
       maxscripts: el('input', { type: 'number', id: 'f-maxscripts', min: 1, max: 200, value: String(prefs.maxscripts ?? d.max_scripts ?? 40) }),
       proxy: el('input', { type: 'text', id: 'f-proxy', placeholder: 'http://127.0.0.1:8080', value: prefs.proxy || '', spellcheck: 'false' }),
       headers: el('textarea', { id: 'f-headers', rows: 3, placeholder: 'Authorization: Bearer eyJ...\nX-Api-Key: ...', spellcheck: 'false' }),
@@ -580,7 +594,7 @@
       sessionreplay: el('input', { type: 'checkbox', id: 'f-sessionreplay', checked: !!prefs.sessionreplay }),
     };
     function syncProfileDefaults(prof) {
-      if (prof === 'bugbounty') {
+      if (prof === 'bugbounty' || prof === 'critical') {
         if (String(f.maxsub.value) === '5') f.maxsub.value = '15';
         if (String(f.maxpages.value) === '30') f.maxpages.value = '60';
       } else {
@@ -593,7 +607,7 @@
       input,
       hint ? el('div', { class: 'hint' }, hint) : null);
     const profileField = el('div', { class: 'fields-grid' },
-      fld('f-profile', 'Profil Audit', f.profile, 'Bug Bounty menyaring noise informational/N/A dan memperluas batas crawl & subdomain.'),
+      fld('f-profile', 'Profil Audit', f.profile, 'Bug Bounty menyaring noise; Critical Hunt fokus jalur critical/high + chaining (isi dua auth profile agar BOLA lintas akun teruji).'),
       fld('f-workspace', 'Workspace / Project', f.workspace, 'Kelompokkan banyak target dalam 1 program SQLite untuk Risk Score & laporan konsolidasi.'));
     const advanced = el('details', { class: 'advanced', open: !!(prefill?.import_har || prefill?.import_burp || prefill?.wordlist_profile || prefs.proxy || prefs.wordlist || prefs.exclude || prefs.tags || prefs.oasturl || prefs.oastlisten) },
       el('summary', {}, 'Opsi lanjutan', el('span', { class: 'muted small' }, '— threads, crawl, OAST, external import, auth profile, proxy')),
@@ -871,7 +885,7 @@
   // ================================================================== VIEW: scan detail
   function viewScan(id, life) {
     const consoleView = ConsoleView();
-    const viewer = ResultsViewer({ extraTabs: [{ id: 'console', label: 'Konsol', node: consoleView.node }], initialTab: 'console', route: life });
+    const viewer = ResultsViewer({ extraTabs: [{ id: 'console', label: 'Konsol', node: consoleView.node }], initialTab: 'console', route: life, topologyLoader: () => api(`/api/jobs/${id}/topology`) });
     state.viewer = viewer;
 
     const title = el('h1', { class: 'mono' }, '…');
@@ -1098,10 +1112,346 @@
     };
   }
 
+  // ================================================================== Topology graph
+  const TOPO_TYPE_LABEL = {
+    target: 'Target', host: 'Subdomain / Host', ip: 'IP', service: 'Layanan / Port',
+    endpoint: 'Endpoint / API', finding: 'Temuan', group: 'Grup ringkasan',
+  };
+  const TOPO_LAYER = { target: 0, host: 1, ip: 2, service: 2, endpoint: 2, finding: 3, group: 3 };
+
+  function TopologyPanel(loader) {
+    const stage = el('div', { class: 'topology-stage' });
+    const detail = el('aside', { class: 'topology-detail', 'aria-label': 'Detail node topology' });
+    const summaryLbl = el('span', { class: 'muted small grow' }, 'Memuat peta attack surface…');
+    const sevSel = el('select', { 'aria-label': 'Filter severity topology' },
+      el('option', { value: '' }, 'Semua severity'),
+      ...[...SEVS, 'SECURE'].map((s) => el('option', { value: s }, s)));
+    const typeSel = el('select', { 'aria-label': 'Filter tipe node topology' },
+      el('option', { value: '' }, 'Semua tipe node'),
+      ...Object.entries(TOPO_TYPE_LABEL).map(([v, label]) => el('option', { value: v }, label)));
+    const node = el('div', { class: 'card stack topology-card' },
+      el('div', { class: 'toolbar topology-toolbar' },
+        el('strong', {}, 'Peta Attack Surface'), summaryLbl, sevSel, typeSel,
+        btn('−', { size: 'sm', title: 'Perkecil', 'aria-label': 'Perkecil graph', onclick: () => zoom(0.8) }),
+        btn('+', { size: 'sm', title: 'Perbesar', 'aria-label': 'Perbesar graph', onclick: () => zoom(1.25) }),
+        btn('Reset view', { size: 'sm', onclick: () => { view = { k: 1, x: 0, y: 0 }; draw(); } }),
+        btn('Muat ulang', { size: 'sm', ico: 'refresh', onclick: () => refresh(true) })),
+      el('div', { class: 'topology-legend' },
+        ...Object.entries(TOPO_TYPE_LABEL).map(([v, label]) =>
+          el('span', { class: 'topology-legend-item' }, el('span', { class: `topology-swatch type-${v}` }), label)),
+        el('span', { class: 'muted small' }, 'Warna = severity terburuk terkait · klik node untuk detail · seret untuk geser')),
+      el('div', { class: 'topology-layout' }, stage, detail));
+
+    let data = null;
+    let selectedId = null;
+    let view = { k: 1, x: 0, y: 0 };
+    let loading = false;
+    let lastFetch = 0;
+    let currentLoader = loader;
+
+    sevSel.addEventListener('change', draw);
+    typeSel.addEventListener('change', draw);
+
+    function zoom(factor) {
+      view.k = Math.max(0.45, Math.min(2.6, view.k * factor));
+      draw();
+    }
+
+    async function refresh(force = false) {
+      if (!currentLoader || loading) return;
+      if (!force && data && Date.now() - lastFetch < 3000) return;
+      loading = true;
+      try {
+        data = await currentLoader();
+        lastFetch = Date.now();
+        if (selectedId && !(data.nodes || []).some((n) => n.id === selectedId)) selectedId = null;
+        draw();
+      } catch (err) {
+        kids(stage, notice('error', err.message || 'Gagal memuat topology.'));
+        kids(detail, empty('Topology tidak tersedia', 'Pastikan scan atau laporan yang dipilih masih ada.'));
+      } finally {
+        loading = false;
+      }
+    }
+
+    function visibleGraph() {
+      const nodes = data.nodes || [];
+      const edges = data.edges || [];
+      const byId = new Map(nodes.map((n) => [n.id, n]));
+      const parents = new Map();
+      edges.forEach((e) => {
+        if (!parents.has(e.target)) parents.set(e.target, []);
+        parents.get(e.target).push(e.source);
+      });
+      let visible = new Set(nodes.map((n) => n.id));
+      if (sevSel.value || typeSel.value) {
+        visible = new Set();
+        nodes.forEach((n) => {
+          if (sevSel.value && n.severity !== sevSel.value) return;
+          if (typeSel.value && n.type !== typeSel.value) return;
+          const stack = [n.id];
+          while (stack.length) {
+            const id = stack.pop();
+            if (visible.has(id)) continue;
+            visible.add(id);
+            (parents.get(id) || []).forEach((p) => stack.push(p));
+          }
+        });
+        const target = nodes.find((n) => n.type === 'target');
+        if (target) visible.add(target.id);
+      }
+      return {
+        byId, parents,
+        nodes: nodes.filter((n) => visible.has(n.id)),
+        edges: edges.filter((e) => visible.has(e.source) && visible.has(e.target)),
+      };
+    }
+
+    function layout(graph) {
+      const layers = [[], [], [], []];
+      graph.nodes.forEach((n) => layers[TOPO_LAYER[n.type] ?? 2].push(n));
+      const order = new Map();
+      layers.forEach((layer, li) => {
+        layer.sort((a, b) => {
+          const pa = Math.min(...(graph.parents.get(a.id) || []).map((p) => order.get(p) ?? 999), 999);
+          const pb = Math.min(...(graph.parents.get(b.id) || []).map((p) => order.get(p) ?? 999), 999);
+          return pa - pb || (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9)
+            || a.label.localeCompare(b.label);
+        });
+        layer.forEach((n, i) => order.set(n.id, li * 10000 + i));
+      });
+      const maxLayer = Math.max(1, ...layers.map((l) => l.length));
+      const size = Math.max(680, Math.min(1400, maxLayer * 58));
+      const center = size / 2;
+      const radii = [0, size * 0.19, size * 0.345, size * 0.455];
+      const pos = new Map();
+      layers.forEach((layer, li) => {
+        layer.forEach((n, i) => {
+          if (li === 0) { pos.set(n.id, [center, center]); return; }
+          const angle = -Math.PI / 2 + (i / Math.max(1, layer.length)) * Math.PI * 2
+            + (li % 2 ? 0.18 : 0);
+          pos.set(n.id, [center + Math.cos(angle) * radii[li], center + Math.sin(angle) * radii[li]]);
+        });
+      });
+      return { size, pos };
+    }
+
+    function nodeRadius(n) {
+      const base = { target: 27, host: 17, ip: 14, service: 13, endpoint: 12, finding: 12, group: 16 }[n.type] || 12;
+      return base + (n.severity === 'CRITICAL' ? 4 : n.severity === 'HIGH' ? 2 : 0);
+    }
+
+    function drawDetail(graph) {
+      const selected = selectedId ? graph.byId.get(selectedId) : null;
+      if (!selected) {
+        const s = data.summary || {};
+        kids(detail,
+          el('h3', {}, 'Detail node'),
+          el('p', { class: 'muted small' }, 'Klik node pada graph untuk melihat tipe, severity, dan temuan terkaitnya.'),
+          stats([
+            ['Node', s.node_count ?? (data.nodes || []).length],
+            ['Relasi', s.edge_count ?? (data.edges || []).length],
+            ['Temuan', s.finding_total ?? 0],
+          ]),
+          s.truncated && Object.keys(s.truncated).length
+            ? notice('info', `Graph dibatasi ${s.max_nodes} node agar tetap terbaca. Node selebihnya diringkas sebagai grup "+N lainnya".`)
+            : null);
+        return;
+      }
+      const neighbors = [];
+      (data.edges || []).forEach((e) => {
+        if (e.source === selected.id && graph.byId.has(e.target)) neighbors.push([e.relation, graph.byId.get(e.target)]);
+        if (e.target === selected.id && graph.byId.has(e.source)) neighbors.push([e.relation, graph.byId.get(e.source)]);
+      });
+      const detailRows = Object.entries(selected.detail || {})
+        .filter(([, v]) => v !== '' && v != null)
+        .map(([k, v]) => [k.replace(/_/g, ' '), mono(String(v))]);
+      kids(detail,
+        el('div', { class: 'chips' },
+          el('span', { class: 'chip' }, TOPO_TYPE_LABEL[selected.type] || selected.type),
+          sevBadge(selected.severity)),
+        el('h3', { class: 'topology-detail-title' }, selected.label),
+        stats([['Temuan terkait', selected.finding_count || 0], ['Relasi', neighbors.length]]),
+        detailRows.length ? dataTable(['Properti', 'Nilai'], detailRows) : null,
+        section('Temuan terkait', (selected.findings || []).length,
+          (selected.findings || []).length
+            ? el('div', { class: 'stack topology-findings' }, selected.findings.map((f) =>
+              el('div', { class: 'topology-finding' }, sevBadge(f.severity),
+                el('div', {}, el('strong', {}, f.title),
+                  el('div', { class: 'muted small' }, [f.module, f.location].filter(Boolean).join(' · '))))))
+            : el('span', { class: 'muted small' }, 'Tidak ada temuan langsung pada node ini.')),
+        neighbors.length ? section('Node terhubung', neighbors.length,
+          el('div', { class: 'chips' }, neighbors.slice(0, 40).map(([, n]) =>
+            btn(n.label, { size: 'sm', title: TOPO_TYPE_LABEL[n.type] || n.type,
+              onclick: () => { selectedId = n.id; draw(); } })))) : null);
+    }
+
+    function draw() {
+      if (!data) { kids(stage, el('div', { class: 'skeleton' })); return; }
+      const s = data.summary || {};
+      summaryLbl.textContent = `${data.target || ''} · ${s.node_count ?? 0} node · ${s.edge_count ?? 0} relasi · ${s.finding_total ?? 0} temuan`;
+      if (!s.has_data) {
+        kids(stage, empty('Belum ada data topology',
+          'Jalankan scan dulu (subdomain, port, crawler, atau API) supaya peta attack surface bisa digambar dari hasil nyata.'));
+        kids(detail, el('h3', {}, 'Detail node'),
+          el('p', { class: 'muted small' }, 'Belum ada host, endpoint, layanan, atau temuan untuk ditampilkan.'),
+          linkBtn('Scan Baru', '#/new', { kind: 'primary', ico: 'plus' }));
+        return;
+      }
+      const graph = visibleGraph();
+      if (!graph.nodes.length) {
+        kids(stage, empty('Tidak ada node yang cocok dengan filter', 'Longgarkan filter severity atau tipe node.'));
+        drawDetail(graph);
+        return;
+      }
+      const { size, pos } = layout(graph);
+      const NS = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(NS, 'svg');
+      svg.setAttribute('viewBox', `0 0 ${size} ${size}`);
+      svg.setAttribute('class', 'topology-svg');
+      svg.setAttribute('role', 'img');
+      svg.setAttribute('aria-label', `Peta attack surface ${data.target || ''}: ${graph.nodes.length} node`);
+      const root = document.createElementNS(NS, 'g');
+      root.setAttribute('transform', `translate(${view.x} ${view.y}) scale(${view.k})`);
+      svg.append(root);
+      const mk = (tag, attrs, text) => {
+        const n = document.createElementNS(NS, tag);
+        Object.entries(attrs || {}).forEach(([k, v]) => n.setAttribute(k, String(v)));
+        if (text != null) n.textContent = text;
+        return n;
+      };
+      const neighborIds = new Set();
+      if (selectedId) {
+        neighborIds.add(selectedId);
+        graph.edges.forEach((e) => {
+          if (e.source === selectedId) neighborIds.add(e.target);
+          if (e.target === selectedId) neighborIds.add(e.source);
+        });
+      }
+      graph.edges.forEach((e) => {
+        const [x1, y1] = pos.get(e.source);
+        const [x2, y2] = pos.get(e.target);
+        const dim = selectedId && !(neighborIds.has(e.source) && neighborIds.has(e.target));
+        root.append(mk('line', {
+          x1, y1, x2, y2,
+          class: `topology-edge rel-${e.relation}${dim ? ' dim' : ''}`,
+        }));
+      });
+      graph.nodes.forEach((n) => {
+        const [x, y] = pos.get(n.id);
+        const r = nodeRadius(n);
+        const dim = selectedId && !neighborIds.has(n.id);
+        const g = mk('g', {
+          class: `topology-node type-${n.type} sev-${n.severity}${n.id === selectedId ? ' selected' : ''}${dim ? ' dim' : ''}`,
+          tabindex: '0', role: 'button',
+          'aria-label': `${TOPO_TYPE_LABEL[n.type] || n.type} ${n.label}, severity ${n.severity}, ${n.finding_count || 0} temuan`,
+        });
+        const title = mk('title', {}, `${n.label}\n${TOPO_TYPE_LABEL[n.type] || n.type} · ${n.severity} · ${n.finding_count || 0} temuan terkait`);
+        g.append(title);
+        if (n.type === 'finding') {
+          g.append(mk('polygon', { points: `${x},${y - r} ${x + r},${y} ${x},${y + r} ${x - r},${y}`, class: 'topology-shape' }));
+        } else if (n.type === 'service' || n.type === 'endpoint') {
+          g.append(mk('rect', { x: x - r, y: y - r * 0.78, width: r * 2, height: r * 1.56, rx: 5, class: 'topology-shape' }));
+        } else {
+          g.append(mk('circle', { cx: x, cy: y, r, class: 'topology-shape' }));
+        }
+        if (n.finding_count) {
+          g.append(mk('text', { x, y: y + 4, class: 'topology-count' }, String(n.finding_count)));
+        }
+        const label = n.label.length > 26 ? `${n.label.slice(0, 25)}…` : n.label;
+        g.append(mk('text', { x, y: y + r + 14, class: 'topology-label' }, label));
+        const pick = () => { selectedId = selectedId === n.id ? null : n.id; draw(); };
+        g.addEventListener('click', (ev) => { ev.stopPropagation(); pick(); });
+        g.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); }
+        });
+        root.append(g);
+      });
+      let drag = null;
+      svg.addEventListener('pointerdown', (ev) => {
+        drag = { x: ev.clientX, y: ev.clientY, vx: view.x, vy: view.y };
+        svg.setPointerCapture(ev.pointerId);
+      });
+      svg.addEventListener('pointermove', (ev) => {
+        if (!drag) return;
+        const rect = svg.getBoundingClientRect();
+        const scale = size / Math.max(1, rect.width);
+        view.x = drag.vx + (ev.clientX - drag.x) * scale;
+        view.y = drag.vy + (ev.clientY - drag.y) * scale;
+        root.setAttribute('transform', `translate(${view.x} ${view.y}) scale(${view.k})`);
+      });
+      const endDrag = () => { drag = null; };
+      svg.addEventListener('pointerup', endDrag);
+      svg.addEventListener('pointercancel', endDrag);
+      kids(stage, svg);
+      drawDetail(graph);
+    }
+
+    kids(stage, el('div', { class: 'skeleton' }));
+    return {
+      node,
+      refresh,
+      setLoader(next) { currentLoader = next; data = null; selectedId = null; view = { k: 1, x: 0, y: 0 }; refresh(true); },
+    };
+  }
+
+  function viewTopology(_m, life) {
+    const panel = TopologyPanel(null);
+    const sourceSel = el('select', { class: 'grow', 'aria-label': 'Pilih scan atau laporan untuk topology' },
+      el('option', { value: '' }, 'Memuat daftar scan & laporan…'));
+    app.append(el('div', { class: 'page' },
+      pageHead({
+        title: 'Attack Surface Topology',
+        sub: 'Peta interaktif target, subdomain, IP, layanan, endpoint/API, dan temuan dari hasil scan yang sudah ada.',
+        actions: [linkBtn('Scan Baru', '#/new', { kind: 'primary', ico: 'plus' })],
+      }),
+      el('div', { class: 'toolbar' }, el('span', { class: 'field-label' }, 'Sumber data'), sourceSel),
+      panel.node));
+
+    const loaders = new Map();
+    sourceSel.addEventListener('change', () => {
+      const loader = loaders.get(sourceSel.value);
+      if (loader) panel.setLoader(loader);
+    });
+    (async () => {
+      try {
+        const [jobsRes, repRes] = await Promise.all([
+          api('/api/jobs').catch(() => ({ jobs: [] })),
+          api('/api/reports').catch(() => ({ reports: [] })),
+        ]);
+        if (!life.alive) return;
+        const options = [];
+        (jobsRes.jobs || []).forEach((j) => {
+          const value = `job:${j.id}`;
+          loaders.set(value, () => api(`/api/jobs/${j.id}/topology`));
+          options.push(el('option', { value }, `Scan · ${j.domain || j.target} · ${STATUS_LABEL[j.status] || j.status}`));
+        });
+        (repRes.reports || []).filter((r) => r.files && r.files.json).forEach((r) => {
+          const value = `report:${r.files.json}`;
+          loaders.set(value, () => api(`/api/reports/${encodeURIComponent(r.files.json)}/topology`));
+          options.push(el('option', { value }, `Laporan · ${r.target || r.base} · ${r.scan_time || r.base}`));
+        });
+        if (!options.length) {
+          kids(sourceSel, el('option', { value: '' }, 'Belum ada scan atau laporan'));
+          panel.setLoader(async () => ({
+            target: '', nodes: [], edges: [],
+            summary: { has_data: false, node_count: 0, edge_count: 0, finding_total: 0 },
+          }));
+          return;
+        }
+        kids(sourceSel, ...options);
+        sourceSel.value = options[0].value;
+        panel.setLoader(loaders.get(sourceSel.value));
+      } catch (err) {
+        if (life.alive) kids(sourceSel, el('option', { value: '' }, err.message || 'Gagal memuat sumber data'));
+      }
+    })();
+  }
+
   // ================================================================== Results viewer
-  function ResultsViewer({ extraTabs = [], initialTab = 'findings', route = null } = {}) {
+  function ResultsViewer({ extraTabs = [], initialTab = 'findings', route = null, topologyLoader = null } = {}) {
     const wantTab = route && route.params.get('tab');
-    const validTabs = ['findings', 'modules', 'json', ...extraTabs.map((t) => t.id)];
+    const validTabs = ['findings', 'modules', ...(topologyLoader ? ['topology'] : []), 'json', ...extraTabs.map((t) => t.id)];
     if (wantTab && validTabs.includes(wantTab)) initialTab = wantTab;
     const S = {
       results: { modules: {}, findings: [], counts: {} },
@@ -1121,8 +1471,9 @@
     const node = el('div', { class: 'stack' }, covBox, sevCards, compBar, profBox, el('div', {}, tabsBar, host));
 
     const panels = { findings: FindingsPanel(S, () => drawSevCards(), openModule), modules: ModulesPanel(S), json: JsonPanel(S) };
+    if (topologyLoader) panels.topology = TopologyPanel(topologyLoader);
     for (const t of extraTabs) panels[t.id] = { node: t.node, refresh() {} };
-    const tabDefs = [{ id: 'findings', label: 'Temuan' }, { id: 'modules', label: 'Hasil Modul' }, ...extraTabs, { id: 'json', label: 'JSON' }];
+    const tabDefs = [{ id: 'findings', label: 'Temuan' }, { id: 'modules', label: 'Hasil Modul' }, ...(topologyLoader ? [{ id: 'topology', label: 'Topologi' }] : []), ...extraTabs, { id: 'json', label: 'JSON' }];
     const tabBtns = {};
     for (const t of tabDefs) {
       const count = el('span', { class: 'count', hidden: true });
@@ -1867,7 +2218,7 @@
     const diffHost = el('div');
     Promise.all([api(`/api/reports/${encodeURIComponent(name)}`), api('/api/reports').catch(() => ({ reports: [] }))]).then(([r, all]) => {
       if (!life.alive) return;
-      const viewer = ResultsViewer({ route: life });
+      const viewer = ResultsViewer({ route: life, topologyLoader: () => api(`/api/reports/${encodeURIComponent(name)}/topology`) });
       state.viewer = viewer;
       viewer.update(r.results);
       const others = (all.reports || []).filter((x) => x.files && x.files.json && x.files.json !== name);
@@ -2845,6 +3196,7 @@
       { group: 'Navigasi', label: 'Monitoring & Workspaces', sub: '#/monitor', run: () => { location.hash = '#/monitor'; } },
       { group: 'Navigasi', label: 'Katalog Template & Playground', sub: '#/templates', run: () => { location.hash = '#/templates'; } },
       { group: 'Navigasi', label: 'Hub · Plugins, HAR/Burp & Wordlists', sub: '#/hub', run: () => { location.hash = '#/hub'; } },
+      { group: 'Navigasi', label: 'Attack Surface Topology', sub: '#/topology', run: () => { location.hash = '#/topology'; } },
       { group: 'Aksi Cepat', label: 'Ganti Tema Gelap / Terang', sub: 'Toggle dark/light theme', run: () => toggleTheme() },
       { group: 'Aksi Cepat', label: 'Ekspor .websentinel-ignore.json', sub: 'Unduh baseline suppression dari Triage', run: () => exportIgnoreFromUi() },
       { group: 'Aksi Cepat', label: 'Pintasan Keyboard', sub: 'Tampilkan daftar shortcut', run: () => openModal(document.getElementById('shortcuts')) },
@@ -2968,7 +3320,7 @@
       if (e.key === 'Escape') e.target.blur();
       return;
     }
-    const go = { o: '#/overview', n: '#/new', s: '#/scans', r: '#/reports', t: '#/templates', m: '#/monitor', h: '#/hub' }[e.key.toLowerCase()];
+    const go = { o: '#/overview', n: '#/new', s: '#/scans', r: '#/reports', t: '#/templates', m: '#/monitor', h: '#/hub', g: '#/topology' }[e.key.toLowerCase()];
     if (go) { e.preventDefault(); location.hash = go; return; }
     if (e.key === '/') {
       const s = app.querySelector('[data-search]:not([hidden]), input[type=search]');
@@ -2976,7 +3328,7 @@
       return;
     }
     if (e.key === '?') { e.preventDefault(); openModal(scDlg); return; }
-    if (/^[1-4]$/.test(e.key) && state.viewer) { e.preventDefault(); state.viewer.setTabIndex(Number(e.key) - 1); }
+    if (/^[1-5]$/.test(e.key) && state.viewer) { e.preventDefault(); state.viewer.setTabIndex(Number(e.key) - 1); }
   });
 
   // Wire global shell controls safely

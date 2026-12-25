@@ -13,6 +13,9 @@ Upgrades in v4.0:
 
 import os
 import re
+import ipaddress
+import secrets
+import socket
 import sys
 import hmac
 import json
@@ -25,7 +28,7 @@ import webbrowser
 from datetime import datetime
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, unquote, quote
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
@@ -42,7 +45,8 @@ from core.coverage import assess_scan_coverage  # noqa: E402
 from core.scope import ScopePolicy, load_scope_file  # noqa: E402
 from core.issues import IssueExporter  # noqa: E402
 from core.auth import load_auth_profile  # noqa: E402
-from core.oast import OastClient  # noqa: E402
+from core.oast import OastClient, build_external_oast_client
+from core.nuclei_import import import_nuclei_templates  # noqa: E402
 from core.config_profile import export_ignore_from_triage  # noqa: E402
 from core.reporter import Reporter, render_workspace_report_html, render_workspace_report_markdown  # noqa: E402
 from core.diff import (  # noqa: E402
@@ -53,6 +57,7 @@ from core.diff import (  # noqa: E402
     summarize_diff_risk,
 )
 from core.storage import SentinelStore, compute_risk_score, DEFAULT_WORKSPACE, normalize_workspace  # noqa: E402
+from core.topology import build_topology  # noqa: E402
 from core.monitor import ScheduleRunner, evaluate_and_alert_diff, dispatch_workspace_digest  # noqa: E402
 from core.ui import print_info, print_kv_panel, print_success, print_warning, style, Colors  # noqa: E402
 from modules.templates_scanner import (  # noqa: E402
@@ -135,11 +140,13 @@ PRESETS = [
      "desc": "OpenAPI/GraphQL, template v4, DAST JSON & Access-Control / JWT audit."},
     {"id": "bounty", "name": "Bug Bounty", "modules": ["1", "4", "5", "6", "7", "9", "11", "12"], "profile": "bugbounty",
      "desc": "High-signal Bug Bounty: recon prioritas, takeover, JS secrets, DAST, BOLA/JWT tanpa noise N/A."},
+    {"id": "critical", "name": "Critical Hunt", "modules": ["1", "3", "4", "5", "6", "7", "9", "11", "12"], "profile": "critical",
+     "desc": "Berburu critical: template exposure critical/high, DAST prioritas (upload/mass assignment/prototype pollution), auth/BOLA, takeover & exploit chaining."},
     {"id": "full", "name": "Full Pipeline", "modules": list(MODULE_IDS), "profile": "appsec",
      "desc": "Seluruh modul 1-12 dengan korelasi hasil antar modul."},
 ]
 
-PROFILES = ("appsec", "bugbounty")
+PROFILES = ("appsec", "bugbounty", "critical")
 REPORT_FORMATS = ("all", "full", "json", "html", "md", "sarif", "junit", "csv", "sbom", "none")
 FINAL_STATES = ("done", "cancelled", "error")
 
@@ -475,19 +482,37 @@ class JobManager:
             job.domain, job.url = domain, url
             triage_map = self.store.get_triage_map() if self.store else {}
 
-            if opts.get("oast_url") or opts.get("oast_listen"):
-                oast_client = OastClient(
-                    oast_url=opts.get("oast_url"),
-                    poll_url=opts.get("oast_poll_url"),
-                    listen_addr=opts.get("oast_listen"),
-                    public_url=opts.get("oast_public_url"),
-                    proxy_url=opts.get("proxy"),
-                    timeout=opts["timeout"],
-                )
-                if oast_client.listen_url:
-                    print_info(f"OAST callback listener active at {oast_client.listen_url}")
-                elif oast_client.oast_url:
-                    print_info(f"OAST external callback configured: {oast_client.oast_url}")
+            _oast_server = opts.get("oast_server") or opts.get("oast_url")
+            if _oast_server or opts.get("oast_listen"):
+                if _oast_server and not opts.get("oast_listen"):
+                    oast_client = build_external_oast_client(
+                        server_url=_oast_server,
+                        poll_url=opts.get("oast_poll_url"),
+                        auth_token_env=opts.get("oast_token_env"),
+                        proxy_url=opts.get("proxy"),
+                        timeout=opts["timeout"],
+                    )
+                else:
+                    oast_client = OastClient(
+                        oast_url=_oast_server,
+                        poll_url=opts.get("oast_poll_url"),
+                        listen_addr=opts.get("oast_listen"),
+                        public_url=opts.get("oast_public_url"),
+                        proxy_url=opts.get("proxy"),
+                        timeout=opts["timeout"],
+                    )
+                _osum = oast_client.safe_summary()
+                if _osum.get("listen_url"):
+                    print_info(f"OAST callback listener active at {_osum['listen_url']}")
+                elif _osum.get("server_origin"):
+                    print_info(f"OAST external callback configured: {_osum['server_origin']}")
+            _extra_templates = []
+            _nuclei_summary = {}
+            if opts.get("nuclei_templates"):
+                _imp = import_nuclei_templates([opts["nuclei_templates"]])
+                _extra_templates = _imp.get("templates") or []
+                _nuclei_summary = _imp.get("summary") or {}
+                print_info(f"Nuclei import: {_nuclei_summary.get('imported',0)} imported, {_nuclei_summary.get('rejected',0)} rejected, {_nuclei_summary.get('duplicates',0)} duplicate(s).")
 
             scope_policy = load_scope_file(opts["scope_rules"]) if opts.get("scope_rules") else ScopePolicy()
             merged_exclude = list(opts.get("exclude") or [])
@@ -520,8 +545,8 @@ class JobManager:
                 exclude=merged_exclude,
                 scope_policy=scope_policy,
                 enable_blind=not opts.get("no_blind"),
-                max_sub_scan=opts.get("max_sub_scan", 15 if profile == "bugbounty" else 5),
-                max_pages=opts.get("max_pages", 60 if profile == "bugbounty" else 30),
+                max_sub_scan=opts.get("max_sub_scan", 15 if profile in ("bugbounty", "critical") else 5),
+                max_pages=opts.get("max_pages", 60 if profile in ("bugbounty", "critical") else 30),
                 max_scripts=opts.get("max_scripts", 40),
                 profile=profile,
                 workspace=workspace,
@@ -540,6 +565,10 @@ class JobManager:
                 csrf_active_probes=bool(opts.get("csrf_verify")),
                 session_replay_probes=bool(opts.get("session_replay")),
                 oast_client=oast_client,
+                auth_crawl=bool(opts.get("auth_crawl")) or (profile == "critical" and bool(opts.get("auth_profile") or opts.get("auth_profile_secondary"))),
+                critical_checks=not bool(opts.get("no_critical_checks")),
+                extra_templates=_extra_templates,
+                nuclei_import_summary=_nuclei_summary,
                 plugins_dir=self.plugins_dir,
                 cancel_event=job.cancel_event,
             )
@@ -606,6 +635,8 @@ class JobManager:
                 job.snapshot_results(ctx.reporter, ctx.telemetry.snapshot())
 
             job.current = None
+            sentinel.finalize_critical_hunt(ctx)
+            job.snapshot_results(ctx.reporter, ctx.telemetry.snapshot())
             if opts["format"] != "none" and ctx.reporter.report_data["modules"]:
                 job.saved_files = sentinel.export_reports(ctx)
                 for path in job.saved_files:
@@ -769,8 +800,8 @@ def parse_scan_request(payload: dict):
     timeout = _num("timeout", float, DEFAULT_TIMEOUT, 0.5, 120)
     delay = _num("delay", float, DEFAULT_DELAY, 0, 30)
 
-    default_max_pages = 60 if profile == "bugbounty" else 30
-    default_max_sub = 15 if profile == "bugbounty" else 5
+    default_max_pages = 60 if profile in ("bugbounty", "critical") else 30
+    default_max_sub = 15 if profile in ("bugbounty", "critical") else 5
     max_pages = _num("max_pages", int, default_max_pages, 1, 500)
     max_scripts = _num("max_scripts", int, 40, 1, 200)
 
@@ -829,8 +860,16 @@ def parse_scan_request(payload: dict):
         return [x.strip() for x in str(val or "").split(",") if x.strip()]
 
     tags = _csv_list(payload.get("tags"))
-    template_packs = resolve_template_packs(_csv_list(payload.get("template_packs")))
+    _pack_names = _csv_list(payload.get("template_packs"))
     severity = _csv_list(payload.get("severity"))
+    if profile == "critical":
+        if not severity:
+            severity = ["critical", "high"]
+        if not _pack_names:
+            _pack_names = ["quick-wins", "secrets-vcs", "cloud-devops", "api-graphql"]
+        if not wordlist_profile and not wordlist:
+            wordlist_profile = "quick"
+    template_packs = resolve_template_packs(_pack_names)
 
     no_blind = bool(payload.get("no_blind"))
     raw_sub = payload.get("max_sub_scan")
@@ -858,6 +897,11 @@ def parse_scan_request(payload: dict):
     oast_url = _opt_url("oast_url", "OAST URL")
     oast_poll_url = _opt_url("oast_poll_url", "OAST Poll URL")
     oast_public_url = _opt_url("oast_public_url", "OAST Public URL")
+    oast_server = _opt_url("oast_server", "OAST Server") or oast_url
+    oast_token_env = str(payload.get("oast_token_env") or "").strip() or None
+    if oast_token_env and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", oast_token_env):
+        raise ValueError("OAST Token Env harus berupa nama variabel lingkungan yang valid.")
+    nuclei_templates = str(payload.get("nuclei_templates") or "").strip() or None
     oast_listen = str(payload.get("oast_listen") or "").strip() or None
     if oast_listen and not re.match(r"^[A-Za-z0-9.\-_\[\]]+:\d{1,5}$", oast_listen):
         raise ValueError("OAST Listen harus berformat host:port (contoh: 127.0.0.1:8899).")
@@ -916,6 +960,11 @@ def parse_scan_request(payload: dict):
         "oast_poll_url": oast_poll_url,
         "oast_listen": oast_listen,
         "oast_public_url": oast_public_url,
+        "oast_server": oast_server,
+        "oast_token_env": oast_token_env,
+        "nuclei_templates": nuclei_templates,
+        "auth_crawl": bool(payload.get("auth_crawl")),
+        "no_critical_checks": bool(payload.get("no_critical_checks")),
         "import_subdomains": import_subdomains,
         "import_urls": import_urls,
         "import_har": import_har,
@@ -1044,6 +1093,16 @@ class ReportStore:
             },
         }
 
+    def topology(self, name: str):
+        detail = self.detail(name)
+        if detail is None:
+            return None
+        graph = build_topology(detail.get("target") or name,
+                               detail["results"].get("modules") or {},
+                               detail["results"].get("findings") or [])
+        graph["source"] = {"kind": "report", "name": name, "scan_time": detail.get("scan_time")}
+        return graph
+
     def diff(self, name: str, other: str):
         base_data, base_findings = self._findings_for(name, include_suppressed=False)
         other_data, other_findings = self._findings_for(other, include_suppressed=False)
@@ -1154,6 +1213,152 @@ def load_template_catalog(custom_dir: str = None) -> list:
     return items
 
 
+
+# ---------------------------------------------------------------------------
+# Dashboard bind / Host-header safety (localhost default, explicit LAN mode)
+# ---------------------------------------------------------------------------
+_LAN_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "100.64.0.0/10", "fc00::/7", "fe80::/10",
+))
+_LOCAL_HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+local$")
+
+
+def _ip_literal(value):
+    try:
+        return ipaddress.ip_address(str(value).strip().strip("[]"))
+    except ValueError:
+        return None
+
+
+def _is_loopback_bind(host) -> bool:
+    h = str(host or "").strip().lower()
+    if h in ("localhost",):
+        return True
+    ip = _ip_literal(h)
+    return bool(ip and ip.is_loopback)
+
+
+def _is_wildcard_bind(host) -> bool:
+    return str(host or "").strip().lower() in ("0.0.0.0", "::", "")
+
+
+def _is_lan_bind(host) -> bool:
+    """True when the bind address can be reached from another device."""
+    return _is_wildcard_bind(host) or not _is_loopback_bind(host)
+
+
+def _parse_host_header(host_header):
+    """Return (hostname, port|None) for a Host header, or (None, None)."""
+    raw = str(host_header or "").strip().lower()
+    if not raw or any(c in raw for c in " /\\@"):
+        return None, None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return None, None
+        hostname, rest = raw[1:end], raw[end + 1:]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return None, None
+            return hostname, int(rest[1:])
+        return hostname, None
+    if raw.count(":") == 1:
+        hostname, _, port = raw.partition(":")
+        if not port.isdigit():
+            return None, None
+        return hostname.rstrip("."), int(port)
+    if ":" in raw:  # bare IPv6 literal without brackets/port
+        return raw, None
+    return raw.rstrip("."), None
+
+
+def host_header_allowed(host_header, server_port, bind_host="127.0.0.1") -> bool:
+    """Validate Host against the bind mode (DNS-rebinding guard).
+
+    Localhost-only binds accept loopback names only. LAN binds additionally
+    accept private/link-local IP literals (wildcard bind), the exact bound
+    address (specific bind), and ``*.local`` mDNS names -- always with the
+    dashboard port. Public domain names are never accepted, so a rebinding
+    site (``evil.example.com``) cannot reach the dashboard through a browser.
+    """
+    hostname, port = _parse_host_header(host_header)
+    if not hostname or port != int(server_port):
+        return False
+    bind = str(bind_host or "").strip().lower().strip("[]")
+    if hostname in ("localhost", "127.0.0.1", "::1"):
+        return True
+    if hostname == bind:
+        return True
+    if not _is_lan_bind(bind_host):
+        return False
+    if _LOCAL_HOST_RE.match(hostname):
+        return True
+    ip = _ip_literal(hostname)
+    if ip is None:
+        return False
+    if ip.is_loopback:
+        return True
+    # A specific bind only serves that address; other private Host values
+    # cannot legitimately arrive, so do not widen the allowlist for them.
+    if not _is_wildcard_bind(bind_host):
+        return False
+    return any(ip in net for net in _LAN_NETWORKS if ip.version == net.version)
+
+
+def _pick_lan_ip(candidates):
+    """Pick the first private IPv4 candidate (pure helper, unit-tested)."""
+    fallback = None
+    for cand in candidates or []:
+        ip = _ip_literal(cand)
+        if ip is None or ip.is_loopback or ip.is_unspecified:
+            continue
+        if ip.version == 4 and any(ip in net for net in _LAN_NETWORKS if net.version == 4):
+            return str(ip)
+        if fallback is None and ip.version == 4:
+            fallback = str(ip)
+    return fallback
+
+
+def detect_lan_ip():
+    """Best-effort primary LAN IPv4 via stdlib only; None when unknown."""
+    candidates = []
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))  # no packet is sent for UDP connect
+            candidates.append(sock.getsockname()[0])
+        finally:
+            sock.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            candidates.append(info[4][0])
+    except OSError:
+        pass
+    return _pick_lan_ip(candidates)
+
+
+def dashboard_urls(bind_host, port, auth_token=None, lan_ip=None):
+    """Return (local_url, lan_url|None); token only embedded in the LAN URL."""
+    port = int(port)
+    local_url = f"http://127.0.0.1:{port}/"
+    lan_url = None
+    if _is_lan_bind(bind_host):
+        host_for_url = None
+        bind_ip = _ip_literal(bind_host)
+        if bind_ip is not None and not bind_ip.is_unspecified and not bind_ip.is_loopback:
+            host_for_url = f"[{bind_ip}]" if bind_ip.version == 6 else str(bind_ip)
+        elif lan_ip:
+            host_for_url = str(lan_ip)
+        if host_for_url:
+            lan_url = f"http://{host_for_url}:{port}/"
+            if auth_token:
+                lan_url += "?token=" + quote(str(auth_token), safe="")
+    return local_url, lan_url
+
+
 # ---------------------------------------------------------------------------
 # HTTP layer
 # ---------------------------------------------------------------------------
@@ -1170,6 +1375,8 @@ class DashboardServer(ThreadingHTTPServer):
         custom_templates_dir: str,
         auth_token: str = None,
         scheduler: ScheduleRunner = None,
+        auth_token_generated: bool = False,
+        lan_ip: str = None,
     ):
         super().__init__(address, DashboardHandler)
         self.manager = manager
@@ -1179,11 +1386,16 @@ class DashboardServer(ThreadingHTTPServer):
         self.auth_token = auth_token or None
         self.scheduler = scheduler
         host, port = self.server_address[0], self.server_address[1]
-        self.lan_mode = address[0] in ("0.0.0.0", "::", "")
+        self.bind_host = str(address[0])
+        self.lan_mode = _is_lan_bind(address[0])
+        self.auth_token_generated = bool(auth_token_generated)
         self.allowed_hosts = {
             f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}", f"{address[0]}:{port}".lower(),
         }
-        self.public_url = f"http://{'127.0.0.1' if self.lan_mode else address[0]}:{port}/"
+        detected = lan_ip if lan_ip is not None else (detect_lan_ip() if self.lan_mode else None)
+        self.local_url, self.lan_url = dashboard_urls(address[0], port, self.auth_token, lan_ip=detected)
+        # The URL a phone should open in LAN mode; localhost URL otherwise.
+        self.public_url = self.lan_url or self.local_url
 
     def server_close(self):
         if self.scheduler:
@@ -1224,9 +1436,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._json(status, {"error": message})
 
     def _host_ok(self) -> bool:
-        if self.server.lan_mode:
-            return True
-        return (self.headers.get("Host") or "").lower() in self.server.allowed_hosts
+        return host_header_allowed(
+            self.headers.get("Host"), self.server.server_address[1], self.server.bind_host)
 
     def _auth_ok(self, qs: dict = None) -> bool:
         expected = self.server.auth_token
@@ -1240,6 +1451,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             candidate = self.headers.get("X-API-Token").strip()
         elif qs and qs.get("token"):
             candidate = str(qs["token"][0]).strip()
+        if not candidate:
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == "ws_ui_token":
+                    candidate = unquote(value).strip()
+                    break
         if not candidate:
             return False
         return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
@@ -1308,6 +1525,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         try:
             if path in ("/", "/index.html"):
+                if qs.get("token") and self.server.auth_token and self._auth_ok(qs):
+                    # Exchange the one-time URL token for an HttpOnly cookie and
+                    # redirect to a clean URL so the token leaves the address
+                    # bar / browser history on the phone.
+                    return self._send_bytes(302, b"", "text/plain; charset=utf-8", extra={
+                        "Location": "/",
+                        "Set-Cookie": (
+                            "ws_ui_token=" + quote(self.server.auth_token, safe="")
+                            + "; Path=/; HttpOnly; SameSite=Strict"
+                        ),
+                    })
                 return self._static("index.html")
             if path.startswith("/static/"):
                 return self._static(unquote(path[len("/static/"):]))
@@ -1353,6 +1581,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     return self._error(404, "Scan tidak ditemukan.")
                 since = _int(qs.get("since", ["0"])[0], 0)
                 return self._stream_job_sse(job, since=since)
+
+            m = re.match(r"^/api/jobs/([a-f0-9]{12})/topology$", path)
+            if m:
+                job = self.server.manager.get(m.group(1))
+                if not job:
+                    return self._error(404, "Scan tidak ditemukan (server mungkin sudah di-restart).")
+                with job._lock:
+                    results = job.results
+                graph = build_topology(job.url or job.target,
+                                       results.get("modules") or {},
+                                       results.get("findings") or [])
+                graph["source"] = {"kind": "job", "id": job.id, "status": job.status}
+                return self._json(200, graph)
 
             m = re.match(r"^/api/jobs/([a-f0-9]{12})$", path)
             if m:
@@ -1486,6 +1727,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "reports": self.server.reports.list(),
                     "dir": self.server.reports.output_dir,
                 })
+            m = re.match(r"^/api/reports/([^/]+)/topology$", path)
+            if m:
+                graph = self.server.reports.topology(unquote(m.group(1)))
+                if not graph:
+                    return self._error(404, "Laporan tidak ditemukan atau bukan .json.")
+                return self._json(200, graph)
             m = re.match(r"^/api/reports/([^/]+)/diff/export$", path)
             if m:
                 other = qs.get("other", [""])[0]
@@ -1814,7 +2061,7 @@ def _submit_schedule_job(manager: JobManager, sched: dict) -> ScanJob:
     opts.setdefault("timeout", DEFAULT_TIMEOUT)
     opts.setdefault("delay", DEFAULT_DELAY)
     opts.setdefault("format", "all")
-    opts.setdefault("max_pages", 60 if opts["profile"] == "bugbounty" else 30)
+    opts.setdefault("max_pages", 60 if opts["profile"] in ("bugbounty", "critical") else 30)
     opts.setdefault("max_scripts", 40)
     job = ScanJob(
         target=sched["target"],
@@ -1846,8 +2093,17 @@ def create_server(
     plugins_dir: str = None,
     max_concurrent: int = 2,
     start_scheduler: bool = True,
+    lan: bool = False,
 ) -> DashboardServer:
-    """Build (but don't start) the dashboard server. Tries successive ports if busy."""
+    """Build (but don't start) the dashboard server. Tries successive ports if busy.
+
+    ``lan=True`` is the easy phone-access mode: a loopback/default host is
+    upgraded to ``0.0.0.0`` so other devices on the same Wi-Fi can connect.
+    Any LAN-reachable bind without a configured token gets a freshly
+    generated one -- the dashboard is never silently open on the LAN.
+    """
+    if lan and _is_loopback_bind(host):
+        host = "0.0.0.0"
     output_dir = os.path.abspath(output_dir)
     os.makedirs(output_dir, exist_ok=True)
     custom_tpl_dir = os.path.join(output_dir, "custom_templates")
@@ -1859,6 +2115,10 @@ def create_server(
     )
     reports = ReportStore(output_dir, store=store)
     effective_token = auth_token or os.environ.get("WEBSENTINEL_UI_TOKEN") or None
+    token_generated = False
+    if _is_lan_bind(host) and not effective_token:
+        effective_token = secrets.token_urlsafe(18)
+        token_generated = True
 
     scheduler = ScheduleRunner(store, lambda sched: _submit_schedule_job(manager, sched), poll_interval=15.0)
     if start_scheduler:
@@ -1875,6 +2135,7 @@ def create_server(
                 custom_templates_dir=custom_tpl_dir,
                 auth_token=effective_token,
                 scheduler=scheduler,
+                auth_token_generated=token_generated,
             )
         except OSError as exc:
             last_err = exc
@@ -1891,25 +2152,41 @@ def serve(
     auth_token: str = None,
     db_path: str = None,
     plugins_dir: str = None,
+    lan: bool = False,
 ):
-    httpd = create_server(host, port, output_dir, auth_token=auth_token, db_path=db_path, plugins_dir=plugins_dir)
-    url = httpd.public_url
-    auth_status = (
-        style("ACTIVE (Authorization: Bearer <token>)", Colors.GREEN)
-        if httpd.auth_token
-        else (style("OPEN ON LAN — set --auth-token!", Colors.YELLOW) if httpd.lan_mode else style("Localhost only", Colors.GRAY))
-    )
-    print_kv_panel(
-        f"Web-Sentinel Dashboard v{UI_VERSION}",
-        [
-            ("URL", style(url, Colors.CYAN, Colors.BOLD)),
-            ("Reports Dir", httpd.reports.output_dir),
-            ("SQLite DB", httpd.store.db_path),
-            ("API Auth", auth_status),
-            ("Control", "Press Ctrl+C to stop server"),
-        ],
-        accent=Colors.CYAN,
-    )
+    httpd = create_server(host, port, output_dir, auth_token=auth_token, db_path=db_path,
+                          plugins_dir=plugins_dir, lan=lan)
+    url = httpd.local_url
+    if httpd.auth_token:
+        url += "?token=" + quote(httpd.auth_token, safe="")
+    if httpd.lan_mode:
+        auth_status = style(
+            "ACTIVE (auto-generated token, see Phone URL below)" if httpd.auth_token_generated
+            else "ACTIVE (Authorization: Bearer <token>)", Colors.GREEN)
+    elif httpd.auth_token:
+        auth_status = style("ACTIVE (Authorization: Bearer <token>)", Colors.GREEN)
+    else:
+        auth_status = style("Localhost only", Colors.GRAY)
+    rows = [("Local URL", style(httpd.local_url, Colors.CYAN, Colors.BOLD))]
+    if httpd.lan_mode:
+        phone = httpd.lan_url or (
+            f"http://<IP-LAN-laptop>:{httpd.server_address[1]}/"
+            + ("?token=" + quote(httpd.auth_token, safe="") if httpd.auth_token else ""))
+        rows.append(("Phone URL", style(phone, Colors.CYAN, Colors.BOLD)))
+        rows.append(("Phone access", "Open Phone URL on Android/iPhone (same Wi-Fi as this computer); "
+                                     "allow the firewall prompt if Windows/macOS asks"))
+        if not httpd.lan_url:
+            rows.append(("LAN IP", "Could not auto-detect; replace <IP-LAN-laptop> with this computer's Wi-Fi IP"))
+    rows += [
+        ("Reports Dir", httpd.reports.output_dir),
+        ("SQLite DB", httpd.store.db_path),
+        ("API Auth", auth_status),
+        ("Control", "Press Ctrl+C to stop server"),
+    ]
+    print_kv_panel(f"Web-Sentinel Dashboard v{UI_VERSION}", rows, accent=Colors.CYAN)
+    if httpd.lan_mode:
+        print_warning("LAN mode: anyone on this Wi-Fi who has the Phone URL/token can use the dashboard. "
+                      "Keep the token private; stop the server when done.")
     if open_browser:
         threading.Timer(0.6, lambda: _open_browser(url)).start()
     try:
@@ -1932,13 +2209,14 @@ def main():
 
     parser = argparse.ArgumentParser(description="Web-Sentinel Web Dashboard v2")
     parser.add_argument("--host", default="127.0.0.1", help="Alamat bind (default: 127.0.0.1)")
+    parser.add_argument("--lan", action="store_true", help="Mode LAN: bind 0.0.0.0 agar bisa dibuka dari HP satu Wi-Fi (token otomatis dibuat bila belum ada)")
     parser.add_argument("--port", type=int, default=8765, help="Port dashboard (default: 8765)")
     parser.add_argument("-o", "--output", default="reports", help="Direktori laporan (default: reports)")
     parser.add_argument("--db", default=None, help="Path SQLite database")
     parser.add_argument("--auth-token", default=None, help="Token autentikasi opsional")
     parser.add_argument("--no-browser", action="store_true", help="Jangan buka browser otomatis")
     args = parser.parse_args()
-    serve(args.host, args.port, args.output, open_browser=not args.no_browser, auth_token=args.auth_token, db_path=args.db)
+    serve(args.host, args.port, args.output, open_browser=not args.no_browser, auth_token=args.auth_token, db_path=args.db, lan=args.lan)
 
 
 if __name__ == "__main__":
